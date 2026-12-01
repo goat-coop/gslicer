@@ -264,6 +264,7 @@ void main() {
             GL.clear_color(0.13f, 0.14f, 0.17f, 1.0f)
             GL.clear(GL.COLOR_BUFFER_BIT | GL.DEPTH_BUFFER_BIT)
             GL.enable(GL.DEPTH_TEST)
+            GL.depth_func(GL.LESS)
 
             if _grid_dirty
                 _grid_vertex_count = _upload_buffer(_grid_vbo, _grid_data, GL.STATIC_DRAW)
@@ -291,12 +292,15 @@ void main() {
                 GL.draw_arrays(GL.LINES, 0, _grid_vertex_count)
 
             if _show_mesh and _mesh_vertex_count > 0
+                GL.enable(GL.CULL_FACE)
+                GL.cull_face(GL.BACK)
                 GL.use_program(_mesh_program)
                 GL.uniform_matrix_4fv(_mesh_mvp_loc, 1, false, mvp)
                 GL.uniform_3f(_mesh_color_loc, 0.85f, 0.55f, 0.25f)
                 GL.uniform_3f(_mesh_light_dir_loc, 0.4f, 0.6f, 0.8f)
                 GL.bind_vertex_array(_mesh_vao)
                 GL.draw_arrays(GL.TRIANGLES, 0, _mesh_vertex_count)
+                GL.disable(GL.CULL_FACE)
 
             if _toolpath_vertex_count > 0
                 GL.use_program(_line_program)

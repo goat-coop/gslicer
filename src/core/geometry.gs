@@ -784,7 +784,10 @@ namespace GSlicer
             var safe_aspect = aspect > 1.0e-12 ? aspect : 1.0
             var fov_rad = fov_deg * Math.PI / 180.0
             var f = 1.0 / Math.tan(fov_rad * 0.5)
-            var nf = 1.0 / (near_plane - far_plane)
+            // Scale near/far with camera distance to preserve depth-buffer precision.
+            var eff_near = Math.fmax(near_plane, distance * 0.05)
+            var eff_far = Math.fmax(eff_near + 100.0, Math.fmin(far_plane, Math.fmax(distance * 6.0, 500.0)))
+            var nf = 1.0 / (eff_near - eff_far)
             var m = new array of float[16]
             var i = 0
             while i < 16
@@ -792,9 +795,9 @@ namespace GSlicer
                 i++
             m[0] = (float) (f / safe_aspect)
             m[5] = (float) f
-            m[10] = (float) ((far_plane + near_plane) * nf)
+            m[10] = (float) ((eff_far + eff_near) * nf)
             m[11] = -1.0f
-            m[14] = (float) (2.0 * far_plane * near_plane * nf)
+            m[14] = (float) (2.0 * eff_far * eff_near * nf)
             return m
 
         /**

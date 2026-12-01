@@ -6,6 +6,9 @@ namespace GL {
     public const uint COLOR_BUFFER_BIT;
     public const uint DEPTH_BUFFER_BIT;
     public const uint DEPTH_TEST;
+    public const uint LESS;
+    public const uint CULL_FACE;
+    public const uint BACK;
     public const uint BLEND;
     public const uint SRC_ALPHA;
     public const uint ONE_MINUS_SRC_ALPHA;
@@ -41,6 +44,12 @@ namespace GL {
 
     [CCode (cname = "glDisable")]
     public void disable (uint cap);
+
+    [CCode (cname = "glDepthFunc")]
+    public void depth_func (uint func);
+
+    [CCode (cname = "glCullFace")]
+    public void cull_face (uint mode);
 
     [CCode (cname = "glViewport")]
     public void viewport (int x, int y, int width, int height);
