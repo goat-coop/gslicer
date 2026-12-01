@@ -13,23 +13,37 @@ gobject_dep = dependency('gobject-2.0')
 gio_dep = dependency('gio-2.0')
 gee_dep = dependency('gee-0.8')
 gtk4_dep = dependency('gtk4')
+epoxy_dep = dependency('epoxy')
 
 valac_doctest = find_program('valac-0.58', 'valac')
 
+vapi_dir = meson.project_source_root() / 'vapi'
+
 core_sources = files(
     'src/core/geometry.gs',
+    'src/core/stl.gs',
+    'src/core/settings.gs',
+)
+
+ui_sources = files(
+    'src/ui/viewport.gs',
 )
 
 executable(
     'gslicer',
-    core_sources + files('src/main.gs'),
+    core_sources + ui_sources + files('src/main.gs'),
     dependencies: [
         glib_dep,
         gobject_dep,
         gio_dep,
         gee_dep,
         gtk4_dep,
+        epoxy_dep,
         m_dep,
+    ],
+    vala_args: [
+        '--vapidir=' + vapi_dir,
+        '--pkg=epoxy',
     ],
     install: true,
 )
@@ -45,6 +59,8 @@ test(
         '--pkg=gee-0.8',
         '-X', '-lm',
         meson.project_source_root() / 'src/core/geometry.gs',
+        meson.project_source_root() / 'src/core/stl.gs',
+        meson.project_source_root() / 'src/core/settings.gs',
     ],
     protocol: 'tap',
     timeout: 120,
