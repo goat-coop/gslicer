@@ -23,6 +23,8 @@ core_sources = files(
     'src/core/geometry.gs',
     'src/core/stl.gs',
     'src/core/settings.gs',
+    'src/core/slicer.gs',
+    'src/core/gcode.gs',
 )
 
 ui_sources = files(
@@ -61,6 +63,8 @@ test(
         meson.project_source_root() / 'src/core/geometry.gs',
         meson.project_source_root() / 'src/core/stl.gs',
         meson.project_source_root() / 'src/core/settings.gs',
+        meson.project_source_root() / 'src/core/slicer.gs',
+        meson.project_source_root() / 'src/core/gcode.gs',
     ],
     protocol: 'tap',
     timeout: 120,
