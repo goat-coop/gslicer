@@ -19,6 +19,14 @@ valac_doctest = find_program('valac-0.58', 'valac')
 
 vapi_dir = meson.project_source_root() / 'vapi'
 
+core_deps = [
+    glib_dep,
+    gobject_dep,
+    gio_dep,
+    gee_dep,
+    m_dep,
+]
+
 core_sources = files(
     'src/core/geometry.gs',
     'src/core/stl.gs',
@@ -29,19 +37,15 @@ core_sources = files(
 
 ui_sources = files(
     'src/ui/viewport.gs',
+    'src/ui/window.gs',
 )
 
-executable(
+gslicer_exe = executable(
     'gslicer',
     core_sources + ui_sources + files('src/main.gs'),
-    dependencies: [
-        glib_dep,
-        gobject_dep,
-        gio_dep,
-        gee_dep,
+    dependencies: core_deps + [
         gtk4_dep,
         epoxy_dep,
-        m_dep,
     ],
     vala_args: [
         '--vapidir=' + vapi_dir,
@@ -68,4 +72,31 @@ test(
     ],
     protocol: 'tap',
     timeout: 120,
+)
+
+test_core_exe = executable(
+    'test_core_pipeline',
+    core_sources + files('tests/test_core_pipeline.gs'),
+    dependencies: core_deps,
+    install: false,
+)
+
+test(
+    'integration-core-pipeline',
+    test_core_exe,
+    timeout: 60,
+)
+
+test_cli_exe = executable(
+    'test_cli_integration',
+    core_sources + files('tests/test_cli_integration.gs'),
+    dependencies: core_deps,
+    install: false,
+)
+
+test(
+    'integration-cli',
+    test_cli_exe,
+    args: [gslicer_exe.full_path()],
+    timeout: 60,
 )
