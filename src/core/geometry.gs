@@ -547,14 +547,37 @@ namespace GSlicer
          * }}}
          */
         def center_on_bed(bed_width : double, bed_depth : double)
+            center_on_bed_with_origin(bed_width, bed_depth, false)
+
+        /**
+         * Centers the mesh on a corner-origin or center-origin print bed and rests Z min at 0.
+         *
+         * {{{ #!genie
+         * uses GSlicer
+         * var mesh = new Mesh()
+         * mesh.add_triangle(Triangle(Vec3(0.0, 0.0, 5.0), Vec3(10.0, 0.0, 5.0), Vec3(0.0, 20.0, 15.0)))
+         * mesh.center_on_bed_with_origin(150.0, 150.0, true)
+         * var b = mesh.bounds()
+         * assert(Math.fabs(b.center().x) < 1.0e-6)
+         * assert(Math.fabs(b.center().y) < 1.0e-6)
+         * assert(Math.fabs(b.min.z) < 1.0e-6)
+         * mesh.center_on_bed_with_origin(150.0, 150.0, false)
+         * b = mesh.bounds()
+         * assert(Math.fabs(b.center().x - 75.0) < 1.0e-6)
+         * assert(Math.fabs(b.center().y - 75.0) < 1.0e-6)
+         * }}}
+         */
+        def center_on_bed_with_origin(bed_width : double, bed_depth : double, center_origin : bool)
             if triangles.size == 0
                 return
             var b = bounds()
             if not b.valid
                 return
             var c = b.center()
-            var dx = (bed_width * 0.5) - c.x
-            var dy = (bed_depth * 0.5) - c.y
+            var target_x = center_origin ? 0.0 : (bed_width * 0.5)
+            var target_y = center_origin ? 0.0 : (bed_depth * 0.5)
+            var dx = target_x - c.x
+            var dy = target_y - c.y
             var dz = -b.min.z
             translate(Vec3(dx, dy, dz))
 
@@ -640,7 +663,25 @@ namespace GSlicer
          * }}}
          */
         def reset(bed_width : double, bed_depth : double)
-            target = Vec3(bed_width * 0.5, bed_depth * 0.5, 0.0)
+            reset_with_origin(bed_width, bed_depth, false)
+
+        /**
+         * Resets camera target, angles, and distance for corner-origin or center-origin beds.
+         *
+         * {{{ #!genie
+         * uses GSlicer
+         * var cam = new CameraState()
+         * cam.reset_with_origin(150.0, 150.0, true)
+         * assert(cam.target.approx_eq(Vec3(0.0, 0.0, 0.0)))
+         * cam.reset_with_origin(150.0, 150.0, false)
+         * assert(cam.target.approx_eq(Vec3(75.0, 75.0, 0.0)))
+         * }}}
+         */
+        def reset_with_origin(bed_width : double, bed_depth : double, center_origin : bool)
+            if center_origin
+                target = Vec3(0.0, 0.0, 0.0)
+            else
+                target = Vec3(bed_width * 0.5, bed_depth * 0.5, 0.0)
             yaw = -Math.PI / 4.0
             pitch = 0.61
             distance = Math.fmax(bed_width, bed_depth) * 1.8

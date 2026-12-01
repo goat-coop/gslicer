@@ -83,6 +83,16 @@ namespace GSlicer
          * assert(gcode.contains("G1 E0.80000 F2100"))
          * var expected_e = 20.0 * settings.extrusion_per_mm(0.2, profile.filament_diameter)
          * assert(Math.fabs(GCodeEmitter.estimate_filament_mm(gcode) - expected_e) < 1.0e-3)
+         *
+         * var ff = new PrinterProfile()
+         * ff.dialect = GCodeDialect.FLASHFORGE_GX
+         * ff.start_gcode = "M118 X{bound_x} Y{bound_y} Z{bound_z} T0\nM104 S{hotend_temp} T0\n"
+         * ff.end_gcode = "M104 S0 T0\n"
+         * var ff_gcode = GCodeEmitter.emit(layers, ff, settings)
+         * assert(not ff_gcode.contains("G0 "))
+         * assert(ff_gcode.contains("G1 Z0.200 F1200"))
+         * assert(ff_gcode.contains("G1 X10.000 Y10.000 F7200"))
+         * assert(ff_gcode.contains("M118 X20.00 Y20.00 Z0.20 T0"))
          * }}}
          */
         def static emit(layers : list of (SliceLayer), profile : PrinterProfile, settings : SliceSettings) : string
@@ -92,11 +102,28 @@ namespace GSlicer
             sb.append("; Layer height: " + format_num(settings.layer_height) + " mm\n")
             sb.append(@"; Infill: $(settings.infill_percent)%\n")
 
-            var start_gcode = profile.format_start_gcode()
+            max_abs_x : double = 0.0
+            max_abs_y : double = 0.0
+            max_z : double = 0.0
+            for var layer in layers
+                if layer.z > max_z
+                    max_z = layer.z
+                if layer.toolpaths == null
+                    continue
+                for var seg in layer.toolpaths
+                    if seg == null
+                        continue
+                    var s = (!) seg
+                    max_abs_x = Math.fmax(max_abs_x, Math.fmax(Math.fabs(s.start.x), Math.fabs(s.end.x)))
+                    max_abs_y = Math.fmax(max_abs_y, Math.fmax(Math.fabs(s.start.y), Math.fabs(s.end.y)))
+
+            var start_gcode = profile.format_start_gcode_with_bounds(max_abs_x, max_abs_y, max_z)
             sb.append(start_gcode)
             if start_gcode.length > 0 and not start_gcode.has_suffix("\n")
                 sb.append("\n")
 
+            var use_g1_travel = (profile.dialect == GCodeDialect.FLASHFORGE_GX)
+            var travel_cmd = use_g1_travel ? "G1" : "G0"
             cur_x : double = 0.0
             cur_y : double = 0.0
             retracted : bool = false
@@ -106,7 +133,7 @@ namespace GSlicer
 
             for var layer in layers
                 var z_str = format_num(layer.z)
-                sb.append(@";LAYER:$(layer.index)\n;Z:$z_str\nG0 Z$z_str F1200\n")
+                sb.append(@";LAYER:$(layer.index)\n;Z:$z_str\n$travel_cmd Z$z_str F1200\n")
                 var e_per_mm = settings.extrusion_per_mm(layer.height, profile.filament_diameter)
                 if layer.toolpaths == null
                     continue
@@ -119,12 +146,12 @@ namespace GSlicer
                         if not retracted and settings.retract_length > 0.0 and d > 1.0
                             _emit_retract(sb, -settings.retract_length, retract_f)
                             retracted = true
-                        _emit_travel(sb, s.end, travel_f)
+                        _emit_travel(sb, s.end, travel_f, travel_cmd)
                         cur_x = s.end.x
                         cur_y = s.end.y
                     else
                         if (cur_x - s.start.x).abs() > 1.0e-4 or (cur_y - s.start.y).abs() > 1.0e-4
-                            _emit_travel(sb, s.start, travel_f)
+                            _emit_travel(sb, s.start, travel_f, travel_cmd)
                             cur_x = s.start.x
                             cur_y = s.start.y
                         if retracted and settings.retract_length > 0.0
@@ -141,10 +168,47 @@ namespace GSlicer
             sb.append(profile.format_end_gcode())
             return sb.str
 
-        def static _emit_travel(sb : GLib.StringBuilder, pt : Vec2, feedrate : int)
+        /**
+         * Estimates total print duration in seconds from sliced toolpaths and speeds.
+         *
+         * {{{ #!genie
+         * uses GLib, Gee, GSlicer
+         * var empty = new list of SliceLayer
+         * assert(GCodeEmitter.estimate_print_time_sec(empty, new SliceSettings()) == 0)
+         * var layer = new SliceLayer(0, 0.2, 0.2)
+         * layer.toolpaths.add(ToolpathSegment(Vec2(0.0, 0.0), Vec2(50.0, 0.0), MoveKind.PERIMETER))
+         * var layers = new list of SliceLayer
+         * layers.add(layer)
+         * var t = GCodeEmitter.estimate_print_time_sec(layers, new SliceSettings())
+         * assert(t >= 1)
+         * }}}
+         */
+        def static estimate_print_time_sec(layers : list of (SliceLayer), settings : SliceSettings) : int
+            if layers.size == 0
+                return 0
+            total_sec : double = 0.0
+            var print_v = settings.print_speed > 0.0 ? settings.print_speed : 50.0
+            var travel_v = settings.travel_speed > 0.0 ? settings.travel_speed : 120.0
+            for var layer in layers
+                total_sec += 0.5
+                if layer.toolpaths == null
+                    continue
+                for var seg in layer.toolpaths
+                    if seg == null
+                        continue
+                    var s = (!) seg
+                    var dist = s.start.distance_to(s.end)
+                    if s.kind == MoveKind.TRAVEL
+                        total_sec += dist / travel_v
+                    else
+                        total_sec += dist / print_v
+            var rounded = (int) Math.ceil(total_sec)
+            return rounded > 0 ? rounded : 1
+
+        def static _emit_travel(sb : GLib.StringBuilder, pt : Vec2, feedrate : int, travel_cmd : string)
             var x_str = format_num(pt.x)
             var y_str = format_num(pt.y)
-            sb.append(@"G0 X$x_str Y$y_str F$feedrate\n")
+            sb.append(@"$travel_cmd X$x_str Y$y_str F$feedrate\n")
 
         def static _emit_extrude(sb : GLib.StringBuilder, pt : Vec2, e_val : double, feedrate : int)
             var x_str = format_num(pt.x)

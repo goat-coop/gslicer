@@ -5,6 +5,58 @@ uses GLib
 namespace GSlicer
 
     /**
+     * Coordinate origin convention for a printer build plate.
+     *
+     * {{{ #!genie
+     * uses GSlicer
+     * assert(OriginMode.CORNER != OriginMode.CENTER)
+     * }}}
+     */
+    enum OriginMode
+        CORNER
+        CENTER
+
+
+    /**
+     * Firmware G-code dialect emitted by GCodeEmitter.
+     *
+     * {{{ #!genie
+     * uses GSlicer
+     * assert(GCodeDialect.REPRAP != GCodeDialect.FLASHFORGE_GX)
+     * }}}
+     */
+    enum GCodeDialect
+        REPRAP
+        FLASHFORGE_GX
+
+
+    /**
+     * Exported print file container format.
+     *
+     * {{{ #!genie
+     * uses GSlicer
+     * assert(OutputFormat.GCODE != OutputFormat.GX)
+     * }}}
+     */
+    enum OutputFormat
+        GCODE
+        GX
+
+
+    /**
+     * Network transport backend used to communicate with a printer.
+     *
+     * {{{ #!genie
+     * uses GSlicer
+     * assert(PrinterTransport.NONE != PrinterTransport.FLASHFORGE_TCP)
+     * }}}
+     */
+    enum PrinterTransport
+        NONE
+        FLASHFORGE_TCP
+
+
+    /**
      * Printer hardware profile and start/end G-code templates.
      *
      * {{{ #!genie
@@ -18,18 +70,32 @@ namespace GSlicer
      * assert(p.filament_diameter == 1.75)
      * assert(p.hotend_temp == 205)
      * assert(p.bed_temp == 60)
+     * assert(p.origin_mode == OriginMode.CORNER)
+     * assert(p.dialect == GCodeDialect.REPRAP)
+     * assert(p.output_format == OutputFormat.GCODE)
+     * assert(p.transport == PrinterTransport.NONE)
      * assert(p.validate())
      * }}}
      */
     class PrinterProfile : Object
+        prop id : string = "reprap-diy"
         prop name : string = "RepRapFirmware DIY"
+        prop model : string = "reprap-generic"
         prop bed_width : double = 150.0
         prop bed_depth : double = 150.0
         prop bed_height : double = 150.0
+        prop origin_mode : OriginMode = OriginMode.CORNER
+        prop dialect : GCodeDialect = GCodeDialect.REPRAP
+        prop output_format : OutputFormat = OutputFormat.GCODE
+        prop transport : PrinterTransport = PrinterTransport.NONE
+        prop host : string = ""
+        prop port : int = 0
         prop nozzle_diameter : double = 0.4
         prop filament_diameter : double = 1.75
         prop hotend_temp : int = 205
         prop bed_temp : int = 60
+        prop max_hotend_temp : int = 300
+        prop max_bed_temp : int = 120
         prop start_gcode : string
         prop end_gcode : string
 
@@ -48,7 +114,7 @@ namespace GSlicer
             end_gcode = "M104 S0\nM140 S0\nG91\nG1 Z5 F600\nG90\nG1 X0 Y{bed_depth} F3000\nM84\n"
 
         /**
-         * Returns true when all physical dimensions and temperatures are valid.
+         * Returns true when all physical dimensions, ports, and temperatures are valid.
          *
          * {{{ #!genie
          * uses GSlicer
@@ -62,6 +128,12 @@ namespace GSlicer
          * assert(p.validate())
          * p.bed_temp = -1
          * assert(not p.validate())
+         * p.bed_temp = 60
+         * p.port = 70000
+         * assert(not p.validate())
+         * p.port = 8899
+         * p.hotend_temp = 350
+         * assert(not p.validate())
          * }}}
          */
         def validate() : bool
@@ -69,9 +141,97 @@ namespace GSlicer
                 return false
             if nozzle_diameter <= 0.0 or filament_diameter <= 0.0
                 return false
+            if max_hotend_temp < 0 or max_bed_temp < 0
+                return false
             if hotend_temp < 0 or bed_temp < 0
                 return false
+            if hotend_temp > max_hotend_temp or bed_temp > max_bed_temp
+                return false
+            if port < 0 or port > 65535
+                return false
             return true
+
+        /**
+         * Returns true when this printer places coordinate (0, 0) at the center of the bed.
+         *
+         * {{{ #!genie
+         * uses GSlicer
+         * var p = new PrinterProfile()
+         * assert(not p.uses_center_origin())
+         * p.origin_mode = OriginMode.CENTER
+         * assert(p.uses_center_origin())
+         * }}}
+         */
+        def uses_center_origin() : bool
+            return origin_mode == OriginMode.CENTER
+
+        /**
+         * Returns the preferred output file extension (".gcode" or ".gx").
+         *
+         * {{{ #!genie
+         * uses GSlicer
+         * var p = new PrinterProfile()
+         * assert(p.file_extension() == ".gcode")
+         * p.output_format = OutputFormat.GX
+         * assert(p.file_extension() == ".gx")
+         * }}}
+         */
+        def file_extension() : string
+            return output_format == OutputFormat.GX ? ".gx" : ".gcode"
+
+        /**
+         * Returns true when a network transport, non-empty host, and valid port are configured.
+         *
+         * {{{ #!genie
+         * uses GSlicer
+         * var p = new PrinterProfile()
+         * assert(not p.has_network())
+         * p.transport = PrinterTransport.FLASHFORGE_TCP
+         * p.host = "192.168.1.50"
+         * p.port = 8899
+         * assert(p.has_network())
+         * }}}
+         */
+        def has_network() : bool
+            return transport != PrinterTransport.NONE and host.strip().length > 0 and port > 0
+
+        /**
+         * Returns an independent copy of this PrinterProfile.
+         *
+         * {{{ #!genie
+         * uses GSlicer
+         * var p = new PrinterProfile()
+         * p.name = "Copy Source"
+         * p.hotend_temp = 215
+         * var c = p.clone()
+         * c.name = "Mutated"
+         * assert(p.name == "Copy Source")
+         * assert(c.hotend_temp == 215)
+         * }}}
+         */
+        def clone() : PrinterProfile
+            var copy = new PrinterProfile()
+            copy.id = id
+            copy.name = name
+            copy.model = model
+            copy.bed_width = bed_width
+            copy.bed_depth = bed_depth
+            copy.bed_height = bed_height
+            copy.origin_mode = origin_mode
+            copy.dialect = dialect
+            copy.output_format = output_format
+            copy.transport = transport
+            copy.host = host
+            copy.port = port
+            copy.nozzle_diameter = nozzle_diameter
+            copy.filament_diameter = filament_diameter
+            copy.hotend_temp = hotend_temp
+            copy.bed_temp = bed_temp
+            copy.max_hotend_temp = max_hotend_temp
+            copy.max_bed_temp = max_bed_temp
+            copy.start_gcode = start_gcode
+            copy.end_gcode = end_gcode
+            return copy
 
         /**
          * Formats start_gcode by substituting bed and temperature placeholders.
@@ -93,7 +253,24 @@ namespace GSlicer
          * }}}
          */
         def format_start_gcode() : string
-            return _format_gcode(start_gcode)
+            return format_start_gcode_with_bounds(0.0, 0.0, 0.0)
+
+        /**
+         * Formats start_gcode substituting bed, temperature, and model bounding-box placeholders.
+         *
+         * {{{ #!genie
+         * uses GSlicer
+         * var p = new PrinterProfile()
+         * p.start_gcode = "M118 X{bound_x} Y{bound_y} Z{bound_z} T0"
+         * assert(p.format_start_gcode_with_bounds(12.5, 25.0, 10.25) == "M118 X12.50 Y25.00 Z10.25 T0")
+         * }}}
+         */
+        def format_start_gcode_with_bounds(bound_x : double, bound_y : double, bound_z : double) : string
+            var result = _format_gcode(start_gcode)
+            result = result.replace("{bound_x}", _format_num(bound_x, "%.2f"))
+            result = result.replace("{bound_y}", _format_num(bound_y, "%.2f"))
+            result = result.replace("{bound_z}", _format_num(bound_z, "%.2f"))
+            return result
 
         /**
          * Formats end_gcode by substituting bed and temperature placeholders.
@@ -110,16 +287,92 @@ namespace GSlicer
         def format_end_gcode() : string
             return _format_gcode(end_gcode)
 
+        /**
+         * Serializes OriginMode to its config string ("corner" or "center").
+         *
+         * {{{ #!genie
+         * uses GSlicer
+         * assert(PrinterProfile.origin_mode_to_string(OriginMode.CENTER) == "center")
+         * assert(PrinterProfile.origin_mode_from_string("center") == OriginMode.CENTER)
+         * assert(PrinterProfile.origin_mode_from_string("corner") == OriginMode.CORNER)
+         * }}}
+         */
+        def static origin_mode_to_string(mode : OriginMode) : string
+            return mode == OriginMode.CENTER ? "center" : "corner"
+
+        /**
+         * Parses OriginMode from a config string, defaulting to CORNER.
+         */
+        def static origin_mode_from_string(raw : string) : OriginMode
+            return raw.strip().ascii_down() == "center" ? OriginMode.CENTER : OriginMode.CORNER
+
+        /**
+         * Serializes GCodeDialect to its config string ("reprap" or "flashforge-gx").
+         *
+         * {{{ #!genie
+         * uses GSlicer
+         * assert(PrinterProfile.dialect_to_string(GCodeDialect.FLASHFORGE_GX) == "flashforge-gx")
+         * assert(PrinterProfile.dialect_from_string("flashforge-gx") == GCodeDialect.FLASHFORGE_GX)
+         * assert(PrinterProfile.dialect_from_string("reprap") == GCodeDialect.REPRAP)
+         * }}}
+         */
+        def static dialect_to_string(dialect : GCodeDialect) : string
+            return dialect == GCodeDialect.FLASHFORGE_GX ? "flashforge-gx" : "reprap"
+
+        /**
+         * Parses GCodeDialect from a config string, defaulting to REPRAP.
+         */
+        def static dialect_from_string(raw : string) : GCodeDialect
+            return raw.strip().ascii_down() == "flashforge-gx" ? GCodeDialect.FLASHFORGE_GX : GCodeDialect.REPRAP
+
+        /**
+         * Serializes OutputFormat to its config string ("gcode" or "gx").
+         *
+         * {{{ #!genie
+         * uses GSlicer
+         * assert(PrinterProfile.output_format_to_string(OutputFormat.GX) == "gx")
+         * assert(PrinterProfile.output_format_from_string("gx") == OutputFormat.GX)
+         * assert(PrinterProfile.output_format_from_string("gcode") == OutputFormat.GCODE)
+         * }}}
+         */
+        def static output_format_to_string(fmt : OutputFormat) : string
+            return fmt == OutputFormat.GX ? "gx" : "gcode"
+
+        /**
+         * Parses OutputFormat from a config string, defaulting to GCODE.
+         */
+        def static output_format_from_string(raw : string) : OutputFormat
+            return raw.strip().ascii_down() == "gx" ? OutputFormat.GX : OutputFormat.GCODE
+
+        /**
+         * Serializes PrinterTransport to its config string ("none" or "flashforge-tcp").
+         *
+         * {{{ #!genie
+         * uses GSlicer
+         * assert(PrinterProfile.transport_to_string(PrinterTransport.FLASHFORGE_TCP) == "flashforge-tcp")
+         * assert(PrinterProfile.transport_from_string("flashforge-tcp") == PrinterTransport.FLASHFORGE_TCP)
+         * assert(PrinterProfile.transport_from_string("none") == PrinterTransport.NONE)
+         * }}}
+         */
+        def static transport_to_string(transport : PrinterTransport) : string
+            return transport == PrinterTransport.FLASHFORGE_TCP ? "flashforge-tcp" : "none"
+
+        /**
+         * Parses PrinterTransport from a config string, defaulting to NONE.
+         */
+        def static transport_from_string(raw : string) : PrinterTransport
+            return raw.strip().ascii_down() == "flashforge-tcp" ? PrinterTransport.FLASHFORGE_TCP : PrinterTransport.NONE
+
         def _format_gcode(template : string) : string
             var result = template.replace("{bed_temp}", bed_temp.to_string())
             result = result.replace("{hotend_temp}", hotend_temp.to_string())
-            result = result.replace("{bed_width}", _format_dim(bed_width))
-            result = result.replace("{bed_depth}", _format_dim(bed_depth))
+            result = result.replace("{bed_width}", _format_num(bed_width, "%.1f"))
+            result = result.replace("{bed_depth}", _format_num(bed_depth, "%.1f"))
             return result
 
-        def _format_dim(val : double) : string
+        def _format_num(val : double, fmt : string) : string
             buf : array of char = new array of char[double.DTOSTR_BUF_SIZE]
-            formatted : unowned string = val.format(buf, "%.1f")
+            formatted : unowned string = val.format(buf, fmt)
             return formatted
 
     /**
