@@ -1172,22 +1172,20 @@ namespace GSlicer
 
             counter : uint32 = 0U
             var offset = 0
-            var raw_chunk_size = 1024
+            var raw_chunk_size = FlashForge.PACKET_PAYLOAD_SIZE
             while offset < data.length
                 var remaining = data.length - offset
+                var chunk_len = remaining > raw_chunk_size ? raw_chunk_size : remaining
                 if use_raw_upload
-                    var chunk_len = remaining > raw_chunk_size ? raw_chunk_size : remaining
                     var raw_chunk = data[offset : offset + chunk_len]
                     written : size_t = 0
                     yield ((!) _dout).write_all_async(raw_chunk, Priority.DEFAULT, cancellable, out written)
                     if written != chunk_len
                         raise new FlashForgeError.TRANSFER_FAILED("Short write on raw chunk %u".printf(counter))
                     yield ((!) _dout).flush_async(Priority.DEFAULT, cancellable)
-                    // Pace ~10 KB/s so the Adventurer 3 Wi-Fi/UART buffer does not overflow.
-                    Thread.usleep(95000)
-                    offset += chunk_len
+                    // Pace ~79 KB/s non-blockingly so the Adventurer 3 Wi-Fi/UART buffer does not overflow.
+                    yield delay_ms_async(45, cancellable)
                 else
-                    var chunk_len = remaining > FlashForge.PACKET_PAYLOAD_SIZE ? FlashForge.PACKET_PAYLOAD_SIZE : remaining
                     var pkt = FlashForge.build_data_packet(counter, data, offset, chunk_len)
                     written : size_t = 0
                     yield ((!) _dout).write_all_async(pkt, Priority.DEFAULT, cancellable, out written)
@@ -1196,7 +1194,7 @@ namespace GSlicer
                     var ack = yield _read_until_ok_async(cancellable)
                     if ack.ascii_down().contains("error") or ack.ascii_down().contains("resend")
                         raise new FlashForgeError.TRANSFER_FAILED("Packet %u rejected: %s".printf(counter, ack))
-                    offset += chunk_len
+                offset += chunk_len
                 counter++
                 if progress_cb != null
                     progress_cb((int64) offset, (int64) data.length)

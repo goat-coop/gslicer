@@ -33,6 +33,7 @@ core_deps = [
 ]
 
 core_sources = files(
+    'src/core/async_utils.vala',
     'src/core/geometry.gs',
     'src/core/stl.gs',
     'src/core/settings.gs',
@@ -69,6 +70,7 @@ test(
         '--pkg=gio-2.0',
         '--pkg=gee-0.8',
         '-X', '-lm',
+        meson.project_source_root() / 'src/core/async_utils.vala',
         meson.project_source_root() / 'src/core/geometry.gs',
         meson.project_source_root() / 'src/core/stl.gs',
         meson.project_source_root() / 'src/core/settings.gs',

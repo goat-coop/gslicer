@@ -645,53 +645,48 @@ namespace GSlicer
          * }}}
          */
         def static slice_mesh(mesh : Mesh, settings : SliceSettings) : list of SliceLayer
-            var layers = new list of SliceLayer
-            if mesh.triangle_count() == 0 or not settings.validate()
-                return layers
-            var b = mesh.bounds()
-            if not b.valid
-                return layers
+            var job = new SliceJob(mesh, settings)
+            while not job.is_finished()
+                job.step_layer()
+            return job.layers
 
-            var i = 0
-            while true
-                var slice_z = b.min.z + settings.first_layer_height * 0.5 + (double) i * settings.layer_height
-                if slice_z >= b.max.z - 1.0e-6
-                    break
+        /**
+         * Slices a single horizontal layer from a pre-filtered triangle list.
+         */
+        def static slice_layer_triangles(triangles : list of (Triangle?), index : int, slice_z : double, print_z : double, layer_h : double, settings : SliceSettings) : SliceLayer
+            var layer = new SliceLayer(index, print_z, layer_h)
+            var segs = new list of Segment2D?
+            for var boxed_tri in triangles
+                var tri = (!) boxed_tri
+                seg : Segment2D
+                if intersect_triangle_z(tri, slice_z, out seg)
+                    segs.add(seg)
+            layer.contours = stitch_contours(segs)
 
-                var print_z = b.min.z + settings.first_layer_height + (double) i * settings.layer_height
-                var layer_h = i == 0 ? settings.first_layer_height : settings.layer_height
-                var layer = new SliceLayer(i, print_z, layer_h)
+            var infill_bounds = new list of Polyline2D
+            for var contour in layer.contours
+                var outer_inset = offset_contour_inward(contour, 0.5 * settings.extrusion_width)
+                var current = outer_inset != null ? (!) outer_inset : contour
+                layer.perimeters.add(current)
 
-                var segs = slice_mesh_at_z(mesh, slice_z)
-                layer.contours = stitch_contours(segs)
+                var last_valid = current
+                var p = 1
+                while p < settings.perimeters
+                    var next_p = offset_contour_inward(last_valid, settings.extrusion_width)
+                    if next_p == null
+                        break
+                    last_valid = (!) next_p
+                    layer.perimeters.add(last_valid)
+                    p++
+                infill_bounds.add(last_valid)
 
-                var infill_bounds = new list of Polyline2D
-                for var contour in layer.contours
-                    var outer_inset = offset_contour_inward(contour, 0.5 * settings.extrusion_width)
-                    var current = outer_inset != null ? (!) outer_inset : contour
-                    layer.perimeters.add(current)
+            if settings.infill_percent > 0
+                var targets = layer.perimeters.size > 0 ? infill_bounds : layer.contours
+                var angle = (index % 2 == 0) ? 45.0 : 135.0
+                layer.infill = generate_rectilinear_infill(targets, settings.infill_spacing(), angle)
 
-                    var last_valid = current
-                    var p = 1
-                    while p < settings.perimeters
-                        var next_p = offset_contour_inward(last_valid, settings.extrusion_width)
-                        if next_p == null
-                            break
-                        last_valid = (!) next_p
-                        layer.perimeters.add(last_valid)
-                        p++
-                    infill_bounds.add(last_valid)
-
-                if settings.infill_percent > 0
-                    var targets = layer.perimeters.size > 0 ? infill_bounds : layer.contours
-                    var angle = (i % 2 == 0) ? 45.0 : 135.0
-                    layer.infill = generate_rectilinear_infill(targets, settings.infill_spacing(), angle)
-
-                _build_layer_toolpaths(layer)
-                layers.add(layer)
-                i++
-
-            return layers
+            _build_layer_toolpaths(layer)
+            return layer
 
         def static _interp_edge_z(p : Vec3, q : Vec3, z : double) : Vec2
             var dz = q.z - p.z
@@ -798,3 +793,170 @@ namespace GSlicer
                 layer.toolpaths.add(ToolpathSegment(seg.a, seg.b, MoveKind.INFILL))
                 cur_pos = seg.b
                 has_pos = true
+
+
+    /**
+     * Incremental Z-binned slicer job that yields to the GLib MainLoop between layers.
+     *
+     * Pre-bins mesh triangles by Z-layer overlap so each layer only tests intersecting
+     * triangles, and slices within a ~12 ms per-tick budget via Idle.add so GTK/D-Bus
+     * remain responsive on large models.
+     *
+     * {{{ #!genie
+     * uses GLib, Gee, GSlicer
+     * init
+     *     var cube = StlParser.build_unit_cube(10.0)
+     *     var settings = new SliceSettings()
+     *     var job = new SliceJob(cube, settings)
+     *     assert(job.total_layers == 50)
+     *     var h = new SliceHarness(job)
+     *     assert(h.run() == 50)
+     *
+     * class SliceHarness : Object
+     *     _loop : MainLoop
+     *     _count : int = 0
+     *     construct(job : SliceJob)
+     *         _loop = new MainLoop()
+     *         job.finished.connect(on_done)
+     *         job.start()
+     *     def on_done(layers : list of SliceLayer)
+     *         _count = layers.size
+     *         _loop.quit()
+     *     def run() : int
+     *         _loop.run()
+     *         return _count
+     * }}}
+     */
+    class SliceJob : Object
+        event progress(completed_layers : int, total_layers : int)
+        event finished(layers : list of SliceLayer)
+
+        prop layers : list of SliceLayer
+        prop total_layers : int = 0
+        prop current_index : int = 0
+        prop cancelled : bool = false
+
+        _settings : SliceSettings
+        _bins : list of Gee.ArrayList of Triangle?
+        _slice_zs : list of double?
+        _print_zs : list of double?
+        _layer_heights : list of double?
+        _idle_id : uint = 0
+
+        /**
+         * Prepares Z-layer metadata and bins triangles by their Z span.
+         */
+        construct(mesh : Mesh, settings : SliceSettings)
+            layers = new list of SliceLayer
+            _settings = settings
+            _bins = new list of Gee.ArrayList of Triangle?
+            _slice_zs = new list of double?
+            _print_zs = new list of double?
+            _layer_heights = new list of double?
+
+            if mesh.triangle_count() == 0 or not settings.validate()
+                return
+            var b = mesh.bounds()
+            if not b.valid
+                return
+
+            var z0 = b.min.z + settings.first_layer_height * 0.5
+            var i = 0
+            while true
+                var slice_z = z0 + (double) i * settings.layer_height
+                if slice_z >= b.max.z - 1.0e-6
+                    break
+                var print_z = b.min.z + settings.first_layer_height + (double) i * settings.layer_height
+                var layer_h = i == 0 ? settings.first_layer_height : settings.layer_height
+                _slice_zs.add(slice_z)
+                _print_zs.add(print_z)
+                _layer_heights.add(layer_h)
+                _bins.add(new list of Triangle?)
+                i++
+
+            total_layers = _bins.size
+            if total_layers == 0
+                return
+
+            var lh = settings.layer_height
+            for var boxed_tri in mesh.triangles
+                var tri = (!) boxed_tri
+                var t_min = Math.fmin(tri.v0.z, Math.fmin(tri.v1.z, tri.v2.z))
+                var t_max = Math.fmax(tri.v0.z, Math.fmax(tri.v1.z, tri.v2.z))
+                var first_idx = (int) Math.floor((t_min - z0) / lh)
+                var last_idx = (int) Math.ceil((t_max - z0) / lh)
+                if first_idx < 0
+                    first_idx = 0
+                if last_idx >= total_layers
+                    last_idx = total_layers - 1
+                var bi = first_idx
+                while bi <= last_idx
+                    _bins.get(bi).add(tri)
+                    bi++
+
+        /**
+         * Returns true when all layers have been sliced or the job was cancelled.
+         */
+        def is_finished() : bool
+            return cancelled or current_index >= total_layers
+
+        /**
+         * Synchronously slices the next pending layer; returns true if more layers remain.
+         */
+        def step_layer() : bool
+            if cancelled or current_index >= total_layers
+                return false
+            var idx = current_index
+            var layer = Slicer.slice_layer_triangles(
+                _bins.get(idx),
+                idx,
+                (!) _slice_zs.get(idx),
+                (!) _print_zs.get(idx),
+                (!) _layer_heights.get(idx),
+                _settings)
+            layers.add(layer)
+            current_index++
+            return current_index < total_layers
+
+        /**
+         * Schedules incremental slicing on the GLib MainLoop via Idle.add.
+         */
+        def start()
+            if _idle_id != 0
+                return
+            if is_finished()
+                _idle_id = Idle.add(_emit_immediate_finish)
+                return
+            _idle_id = Idle.add(_on_idle)
+
+        /**
+         * Cancels any scheduled Idle callback and marks the job cancelled.
+         */
+        def cancel()
+            cancelled = true
+            if _idle_id != 0
+                Source.remove(_idle_id)
+                _idle_id = 0
+
+        def _emit_immediate_finish() : bool
+            _idle_id = 0
+            if not cancelled
+                finished(layers)
+            return false
+
+        def _on_idle() : bool
+            if cancelled
+                _idle_id = 0
+                return false
+            var deadline = get_monotonic_time() + 12000
+            while current_index < total_layers
+                step_layer()
+                if get_monotonic_time() >= deadline
+                    break
+            progress(current_index, total_layers)
+            if current_index >= total_layers
+                _idle_id = 0
+                finished(layers)
+                return false
+            return true
+

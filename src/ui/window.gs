@@ -20,6 +20,7 @@ namespace GSlicer
         _gcode : string = ""
         _syncing_ui : bool = false
         _busy_network : bool = false
+        _slice_job : SliceJob? = null
 
         _printer_dropdown : Gtk.DropDown
         _printer_ids : list of string
@@ -230,8 +231,10 @@ namespace GSlicer
 
         def _update_action_sensitivity()
             var has_gcode = _gcode.length > 0
-            _export_btn.sensitive = has_gcode
-            _print_btn.sensitive = has_gcode and _profile.has_network() and not _busy_network
+            var slicing = _slice_job != null
+            _slice_btn.sensitive = _mesh != null and not slicing
+            _export_btn.sensitive = has_gcode and not slicing
+            _print_btn.sensitive = has_gcode and _profile.has_network() and not _busy_network and not slicing
             _status_btn.sensitive = _profile.has_network() and not _busy_network
 
         def _on_printer_dropdown_changed(pspec : ParamSpec)
@@ -294,6 +297,9 @@ namespace GSlicer
             _update_status(null)
 
         def _clear_slice_state()
+            if _slice_job != null
+                ((!) _slice_job).cancel()
+                _slice_job = null
             _layers.clear()
             _gcode = ""
             _show_toolpaths_check.active = false
@@ -325,17 +331,32 @@ namespace GSlicer
             _settings.infill_percent = _infill_spin.get_value_as_int()
 
         def _slice_current_mesh()
-            if _mesh == null
+            if _mesh == null or _slice_job != null
                 return
             _on_settings_changed()
             if not _settings.validate() or not _profile.validate()
                 _update_status("Invalid printer or slice settings.")
                 return
 
-            _layers = Slicer.slice_mesh((!) _mesh, _settings)
+            _clear_slice_state()
+            var job = new SliceJob((!) _mesh, _settings)
+            _slice_job = job
+            _update_action_sensitivity()
+            _update_status(@"Slicing 0 / $(job.total_layers) layers…")
+            job.progress.connect(_on_slice_progress)
+            job.finished.connect(_on_slice_finished)
+            job.start()
+
+        def _on_slice_progress(done : int, total : int)
+            _update_status(@"Slicing $done / $total layers…")
+
+        def _on_slice_finished(layers : list of SliceLayer)
+            _slice_job = null
+            _layers = layers
             if _layers.size == 0
                 _clear_slice_state()
                 _viewport.set_show_mesh(true)
+                _update_action_sensitivity()
                 _update_status("No layers generated for current settings.")
                 return
 
