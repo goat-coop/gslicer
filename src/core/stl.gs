@@ -80,7 +80,7 @@ namespace GSlicer
          * var buf = new array of uint8[8]
          * StlParser.write_float_le(buf, 2, -12.375f)
          * var val = StlParser.read_float_le(buf, 2)
-         * assert(Math.fabs(val - (-12.375f)) < 1e-6)
+         * assert(Math.fabs(val - (-12.375f)) < 1.0e-6)
          * }}}
          */
         def static read_float_le(data : array of uint8, offset : int) : float
@@ -97,7 +97,7 @@ namespace GSlicer
          * var buf = new array of uint8[4]
          * StlParser.write_float_le(buf, 0, 1.0f)
          * assert(buf[0] == 0x00 and buf[1] == 0x00 and buf[2] == 0x80 and buf[3] == 0x3F)
-         * assert(Math.fabs(StlParser.read_float_le(buf, 0) - 1.0f) < 1e-6)
+         * assert(Math.fabs(StlParser.read_float_le(buf, 0) - 1.0f) < 1.0e-6)
          * }}}
          */
         def static write_float_le(data : array of uint8, offset : int, val : float)
@@ -133,7 +133,7 @@ namespace GSlicer
             var required = (uint64) 84 + (uint64) count * 50
             if (uint64) data.length < required
                 raise new StlError.TRUNCATED_FILE(
-                    "Binary STL truncated: expected %llu bytes, got %d".printf(required, data.length))
+                    "Binary STL truncated: expected %s bytes, got %d".printf(required.to_string(), data.length))
 
             var mesh = new Mesh(name)
             i : uint32 = 0
@@ -144,7 +144,7 @@ namespace GSlicer
                 var v1 = _read_vec3_le(data, offset + 24)
                 var v2 = _read_vec3_le(data, offset + 36)
                 var tri = Triangle.with_normal(v0, v1, v2, n)
-                if tri.normal.length() <= 1e-6
+                if tri.normal.length() <= 1.0e-6
                     tri.normal = tri.compute_normal()
                 mesh.add_triangle(tri)
                 i++
@@ -240,13 +240,16 @@ namespace GSlicer
                         if tokens.length != 1 or kw != "endfacet"
                             raise new StlError.MALFORMED_ASCII("Expected 'endfacet' after 'endloop'")
                         var tri = Triangle.with_normal(verts[0], verts[1], verts[2], cur_normal)
-                        if tri.normal.length() <= 1e-6
+                        if tri.normal.length() <= 1.0e-6
                             tri.normal = tri.compute_normal()
                         mesh.add_triangle(tri)
                         state = _AsciiState.IN_SOLID
 
                     when _AsciiState.AFTER_ENDSOLID
                         raise new StlError.MALFORMED_ASCII("Unexpected content after 'endsolid': " + tokens[0])
+
+                    default
+                        pass
 
             if state != _AsciiState.AFTER_ENDSOLID
                 raise new StlError.MALFORMED_ASCII("Incomplete ASCII STL: missing 'endsolid'")
@@ -365,7 +368,7 @@ namespace GSlicer
             for var tri in mesh.triangles
                 var offset = 84 + idx * 50
                 var n = tri.normal
-                if n.length() <= 1e-12
+                if n.length() <= 1.0e-12
                     n = tri.compute_normal()
                 _write_vec3_le(data, offset, n)
                 _write_vec3_le(data, offset + 12, tri.v0)
@@ -423,7 +426,12 @@ namespace GSlicer
             for var part in parts
                 if part.length > 0
                     tokens.add(part)
-            return tokens.to_array()
+            var arr = new array of string[tokens.size]
+            i : int = 0
+            while i < tokens.size
+                arr[i] = tokens.get(i)
+                i++
+            return arr
 
         def static _parse_double(token : string) : double raises StlError
             val : double = 0.0

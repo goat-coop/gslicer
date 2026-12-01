@@ -195,7 +195,7 @@ namespace GSlicer
          * var e = s.extrusion_per_mm(0.2, 1.75)
          * var r = 1.75 / 2.0
          * var expected = (0.42 * 0.2) / (Math.PI * r * r)
-         * assert(Math.fabs(e - expected) < 1e-12)
+         * assert(Math.fabs(e - expected) < 1.0e-12)
          * }}}
          */
         def extrusion_per_mm(layer_h : double, filament_diameter : double) : double
@@ -210,11 +210,11 @@ namespace GSlicer
          * {{{ #!genie
          * uses GSlicer
          * var s = new SliceSettings()
-         * assert(Math.fabs(s.infill_spacing() - 2.1) < 1e-12)
+         * assert(Math.fabs(s.infill_spacing() - 2.1) < 1.0e-12)
          * s.infill_percent = 0
          * assert(s.infill_spacing() == 0.0)
          * s.infill_percent = 100
-         * assert(Math.fabs(s.infill_spacing() - 0.42) < 1e-12)
+         * assert(Math.fabs(s.infill_spacing() - 0.42) < 1.0e-12)
          * }}}
          */
         def infill_spacing() : double

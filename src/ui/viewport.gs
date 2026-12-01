@@ -311,8 +311,8 @@ void main() {
         def _rebuild_grid_data()
             var w = (float) _bed_width
             var d = (float) _bed_depth
-            var nx = (int) Math.floor((_bed_width - 1e-6) / 10.0)
-            var ny = (int) Math.floor((_bed_depth - 1e-6) / 10.0)
+            var nx = (int) Math.floor((_bed_width - 1.0e-6) / 10.0)
+            var ny = (int) Math.floor((_bed_depth - 1.0e-6) / 10.0)
             if nx < 0
                 nx = 0
             if ny < 0

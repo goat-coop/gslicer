@@ -82,7 +82,7 @@ namespace GSlicer
          * assert(gcode.contains("G1 E-0.80000 F2100"))
          * assert(gcode.contains("G1 E0.80000 F2100"))
          * var expected_e = 20.0 * settings.extrusion_per_mm(0.2, profile.filament_diameter)
-         * assert(Math.fabs(GCodeEmitter.estimate_filament_mm(gcode) - expected_e) < 1e-3)
+         * assert(Math.fabs(GCodeEmitter.estimate_filament_mm(gcode) - expected_e) < 1.0e-3)
          * }}}
          */
         def static emit(layers : list of (SliceLayer), profile : PrinterProfile, settings : SliceSettings) : string
@@ -123,7 +123,7 @@ namespace GSlicer
                         cur_x = s.end.x
                         cur_y = s.end.y
                     else
-                        if (cur_x - s.start.x).abs() > 1e-4 or (cur_y - s.start.y).abs() > 1e-4
+                        if (cur_x - s.start.x).abs() > 1.0e-4 or (cur_y - s.start.y).abs() > 1.0e-4
                             _emit_travel(sb, s.start, travel_f)
                             cur_x = s.start.x
                             cur_y = s.start.y
@@ -131,7 +131,7 @@ namespace GSlicer
                             _emit_retract(sb, settings.retract_length, retract_f)
                             retracted = false
                         var seg_len = s.start.distance_to(s.end)
-                        if seg_len > 1e-6
+                        if seg_len > 1.0e-6
                             var e_val = seg_len * e_per_mm
                             _emit_extrude(sb, s.end, e_val, print_f)
                             cur_x = s.end.x
@@ -190,7 +190,7 @@ namespace GSlicer
          *     "G10 P0 S200 ; ignore G10\n"
          * )
          * var total = GCodeEmitter.estimate_filament_mm(sample)
-         * assert(Math.fabs(total - 2.0) < 1e-6)
+         * assert(Math.fabs(total - 2.0) < 1.0e-6)
          * assert(GCodeEmitter.estimate_filament_mm("") == 0.0)
          * }}}
          */

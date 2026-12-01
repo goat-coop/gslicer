@@ -75,7 +75,7 @@ namespace GSlicer
          * {{{ #!genie
          * uses GSlicer
          * var d = Vec2(2.0, 3.0).dot(Vec2(4.0, -1.0))
-         * assert(Math.fabs(d - 5.0) < 1e-9)
+         * assert(Math.fabs(d - 5.0) < 1.0e-9)
          * }}}
          */
         def dot(o : Vec2) : double
@@ -86,7 +86,7 @@ namespace GSlicer
          *
          * {{{ #!genie
          * uses GSlicer
-         * assert(Math.fabs(Vec2(3.0, 4.0).length() - 5.0) < 1e-9)
+         * assert(Math.fabs(Vec2(3.0, 4.0).length() - 5.0) < 1.0e-9)
          * }}}
          */
         def length() : double
@@ -98,7 +98,7 @@ namespace GSlicer
          * {{{ #!genie
          * uses GSlicer
          * var d = Vec2(1.0, 1.0).distance_to(Vec2(4.0, 5.0))
-         * assert(Math.fabs(d - 5.0) < 1e-9)
+         * assert(Math.fabs(d - 5.0) < 1.0e-9)
          * }}}
          */
         def distance_to(o : Vec2) : double
@@ -109,11 +109,11 @@ namespace GSlicer
          *
          * {{{ #!genie
          * uses GSlicer
-         * assert(Vec2(1.0, 2.0).approx_eq(Vec2(1.0 + 1e-8, 2.0 - 1e-8)))
+         * assert(Vec2(1.0, 2.0).approx_eq(Vec2(1.0 + 1.0e-8, 2.0 - 1.0e-8)))
          * assert(not Vec2(1.0, 2.0).approx_eq(Vec2(1.1, 2.0)))
          * }}}
          */
-        def approx_eq(o : Vec2, eps : double = 1e-6) : bool
+        def approx_eq(o : Vec2, eps : double = 1.0e-6) : bool
             return Math.fabs(x - o.x) <= eps and Math.fabs(y - o.y) <= eps
 
 
@@ -189,7 +189,7 @@ namespace GSlicer
          * {{{ #!genie
          * uses GSlicer
          * var d = Vec3(1.0, 2.0, 3.0).dot(Vec3(4.0, -5.0, 6.0))
-         * assert(Math.fabs(d - 12.0) < 1e-9)
+         * assert(Math.fabs(d - 12.0) < 1.0e-9)
          * }}}
          */
         def dot(o : Vec3) : double
@@ -215,14 +215,14 @@ namespace GSlicer
          *
          * {{{ #!genie
          * uses GSlicer
-         * assert(Math.fabs(Vec3(2.0, 3.0, 6.0).length() - 7.0) < 1e-9)
+         * assert(Math.fabs(Vec3(2.0, 3.0, 6.0).length() - 7.0) < 1.0e-9)
          * }}}
          */
         def length() : double
             return Math.sqrt(x * x + y * y + z * z)
 
         /**
-         * Returns a unit vector in the same direction, or zero if length <= 1e-12.
+         * Returns a unit vector in the same direction, or zero if length <= 1.0e-12.
          *
          * {{{ #!genie
          * uses GSlicer
@@ -232,7 +232,7 @@ namespace GSlicer
          */
         def normalized() : Vec3
             var len = length()
-            if len <= 1e-12
+            if len <= 1.0e-12
                 return Vec3()
             return Vec3(x / len, y / len, z / len)
 
@@ -241,11 +241,11 @@ namespace GSlicer
          *
          * {{{ #!genie
          * uses GSlicer
-         * assert(Vec3(1.0, 2.0, 3.0).approx_eq(Vec3(1.0, 2.0 + 1e-8, 3.0)))
+         * assert(Vec3(1.0, 2.0, 3.0).approx_eq(Vec3(1.0, 2.0 + 1.0e-8, 3.0)))
          * assert(not Vec3(1.0, 2.0, 3.0).approx_eq(Vec3(1.0, 2.1, 3.0)))
          * }}}
          */
-        def approx_eq(o : Vec3, eps : double = 1e-6) : bool
+        def approx_eq(o : Vec3, eps : double = 1.0e-6) : bool
             return Math.fabs(x - o.x) <= eps and \
                 Math.fabs(y - o.y) <= eps and \
                 Math.fabs(z - o.z) <= eps
@@ -420,7 +420,7 @@ namespace GSlicer
          * {{{ #!genie
          * uses GSlicer
          * var tri = Triangle(Vec3(0.0, 0.0, 0.0), Vec3(3.0, 0.0, 0.0), Vec3(0.0, 4.0, 0.0))
-         * assert(Math.fabs(tri.area() - 6.0) < 1e-9)
+         * assert(Math.fabs(tri.area() - 6.0) < 1.0e-9)
          * }}}
          */
         def area() : double
@@ -541,9 +541,9 @@ namespace GSlicer
          * mesh.add_triangle(Triangle(Vec3(0.0, 0.0, 5.0), Vec3(10.0, 0.0, 5.0), Vec3(0.0, 20.0, 15.0)))
          * mesh.center_on_bed(150.0, 150.0)
          * var b = mesh.bounds()
-         * assert(Math.fabs(b.center().x - 75.0) < 1e-6)
-         * assert(Math.fabs(b.center().y - 75.0) < 1e-6)
-         * assert(Math.fabs(b.min.z) < 1e-6)
+         * assert(Math.fabs(b.center().x - 75.0) < 1.0e-6)
+         * assert(Math.fabs(b.center().y - 75.0) < 1.0e-6)
+         * assert(Math.fabs(b.min.z) < 1.0e-6)
          * }}}
          */
         def center_on_bed(bed_width : double, bed_depth : double)
@@ -568,9 +568,9 @@ namespace GSlicer
          * mesh.add_triangle(Triangle.with_normal(Vec3(0.0, 0.0, 0.0), Vec3(1.0, 0.0, 0.0), Vec3(0.0, 1.0, 0.0), Vec3()))
          * var buf = mesh.to_vertex_normal_buffer()
          * assert(buf.length == 18)
-         * assert(Math.fabs(buf[5] - 1.0f) < 1e-6)
-         * assert(Math.fabs(buf[6] - 1.0f) < 1e-6)
-         * assert(Math.fabs(buf[17] - 1.0f) < 1e-6)
+         * assert(Math.fabs(buf[5] - 1.0f) < 1.0e-6)
+         * assert(Math.fabs(buf[6] - 1.0f) < 1.0e-6)
+         * assert(Math.fabs(buf[17] - 1.0f) < 1.0e-6)
          * }}}
          */
         def to_vertex_normal_buffer() : array of float
@@ -579,7 +579,7 @@ namespace GSlicer
             var idx = 0
             for var tri in triangles
                 var n = tri.normal
-                if n.length() <= 1e-12
+                if n.length() <= 1.0e-12
                     n = tri.compute_normal()
                 idx = _write_vertex_normal(buf, idx, tri.v0, n)
                 idx = _write_vertex_normal(buf, idx, tri.v1, n)
@@ -621,7 +621,7 @@ namespace GSlicer
          * uses GSlicer
          * var cam = new CameraState(200.0, 100.0)
          * assert(cam.target.approx_eq(Vec3(100.0, 50.0, 0.0)))
-         * assert(Math.fabs(cam.distance - 360.0) < 1e-6)
+         * assert(Math.fabs(cam.distance - 360.0) < 1.0e-6)
          * }}}
          */
         construct(bed_width : double = 150.0, bed_depth : double = 150.0)
@@ -636,7 +636,7 @@ namespace GSlicer
          * cam.orbit(50.0, 50.0)
          * cam.reset(150.0, 150.0)
          * assert(cam.target.approx_eq(Vec3(75.0, 75.0, 0.0)))
-         * assert(Math.fabs(cam.pitch - 0.61) < 1e-9)
+         * assert(Math.fabs(cam.pitch - 0.61) < 1.0e-9)
          * }}}
          */
         def reset(bed_width : double, bed_depth : double)
@@ -656,7 +656,7 @@ namespace GSlicer
          * assert(cam.yaw != y0)
          * assert(cam.pitch <= 1.50 and cam.pitch >= -1.50)
          * cam.orbit(0.0, -20000.0)
-         * assert(Math.fabs(cam.pitch - (-1.50)) < 1e-9)
+         * assert(Math.fabs(cam.pitch - (-1.50)) < 1.0e-9)
          * }}}
          */
         def orbit(delta_x : double, delta_y : double)
@@ -680,7 +680,7 @@ namespace GSlicer
             var eye = eye_position()
             var forward = target.sub(eye).normalized()
             var right = forward.cross(Vec3(0.0, 0.0, 1.0)).normalized()
-            if right.length() <= 1e-12
+            if right.length() <= 1.0e-12
                 right = Vec3(1.0, 0.0, 0.0)
             var up = right.cross(forward).normalized()
             var pan_scale = distance * 0.0015
@@ -697,9 +697,9 @@ namespace GSlicer
          * cam.zoom(-1.0)
          * assert(cam.distance < d0)
          * cam.zoom(-1000.0)
-         * assert(Math.fabs(cam.distance - 10.0) < 1e-9)
+         * assert(Math.fabs(cam.distance - 10.0) < 1.0e-9)
          * cam.zoom(1000.0)
-         * assert(Math.fabs(cam.distance - 1500.0) < 1e-9)
+         * assert(Math.fabs(cam.distance - 1500.0) < 1.0e-9)
          * }}}
          */
         def zoom(scroll_dy : double)
@@ -737,15 +737,15 @@ namespace GSlicer
          * cam.distance = 10.0
          * var v = cam.view_matrix()
          * assert(v.length == 16)
-         * assert(Math.fabs(v[14] - (-10.0f)) < 1e-5)
-         * assert(Math.fabs(v[15] - 1.0f) < 1e-6)
+         * assert(Math.fabs(v[14] - (-10.0f)) < 1.0e-5)
+         * assert(Math.fabs(v[15] - 1.0f) < 1.0e-6)
          * }}}
          */
         def view_matrix() : array of float
             var eye = eye_position()
             var f = target.sub(eye).normalized()
             var s = f.cross(Vec3(0.0, 0.0, 1.0)).normalized()
-            if s.length() <= 1e-12
+            if s.length() <= 1.0e-12
                 s = Vec3(1.0, 0.0, 0.0)
             var u = s.cross(f).normalized()
             var m = new array of float[16]
@@ -776,12 +776,12 @@ namespace GSlicer
          * var p0 = cam.projection_matrix(0.0)
          * var p1 = cam.projection_matrix(1.0)
          * assert(p0.length == 16)
-         * assert(Math.fabs(p0[0] - p1[0]) < 1e-6)
-         * assert(Math.fabs(p1[11] - (-1.0f)) < 1e-6)
+         * assert(Math.fabs(p0[0] - p1[0]) < 1.0e-6)
+         * assert(Math.fabs(p1[11] - (-1.0f)) < 1.0e-6)
          * }}}
          */
         def projection_matrix(aspect : double) : array of float
-            var safe_aspect = aspect > 1e-12 ? aspect : 1.0
+            var safe_aspect = aspect > 1.0e-12 ? aspect : 1.0
             var fov_rad = fov_deg * Math.PI / 180.0
             var f = 1.0 / Math.tan(fov_rad * 0.5)
             var nf = 1.0 / (near_plane - far_plane)
@@ -829,9 +829,9 @@ namespace GSlicer
          * }
          * var r = CameraState.mat4_multiply(id, t)
          * assert(r.length == 16)
-         * assert(Math.fabs(r[12] - 5.0f) < 1e-6)
-         * assert(Math.fabs(r[13] - 6.0f) < 1e-6)
-         * assert(Math.fabs(r[14] - 7.0f) < 1e-6)
+         * assert(Math.fabs(r[12] - 5.0f) < 1.0e-6)
+         * assert(Math.fabs(r[13] - 6.0f) < 1.0e-6)
+         * assert(Math.fabs(r[14] - 7.0f) < 1.0e-6)
          * }}}
          */
         def static mat4_multiply(a : array of float, b : array of float) : array of float

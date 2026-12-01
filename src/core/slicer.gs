@@ -41,7 +41,7 @@ namespace GSlicer
          * {{{ #!genie
          * uses GSlicer
          * var seg = Segment2D(Vec2(1.0, 2.0), Vec2(4.0, 6.0))
-         * assert(Math.fabs(seg.length() - 5.0) < 1e-9)
+         * assert(Math.fabs(seg.length() - 5.0) < 1.0e-9)
          * }}}
          */
         def length() : double
@@ -89,9 +89,9 @@ namespace GSlicer
          * p.points.add(Vec2(10.0, 0.0))
          * p.points.add(Vec2(10.0, 10.0))
          * p.points.add(Vec2(0.0, 10.0))
-         * assert(Math.fabs(p.length() - 30.0) < 1e-9)
+         * assert(Math.fabs(p.length() - 30.0) < 1.0e-9)
          * p.closed = true
-         * assert(Math.fabs(p.length() - 40.0) < 1e-9)
+         * assert(Math.fabs(p.length() - 40.0) < 1.0e-9)
          * }}}
          */
         def length() : double
@@ -121,13 +121,13 @@ namespace GSlicer
          * ccw.points.add(Vec2(10.0, 5.0))
          * ccw.points.add(Vec2(0.0, 5.0))
          * ccw.closed = true
-         * assert(Math.fabs(ccw.signed_area() - 50.0) < 1e-9)
+         * assert(Math.fabs(ccw.signed_area() - 50.0) < 1.0e-9)
          * var cw = new Polyline2D()
          * cw.points.add(Vec2(0.0, 0.0))
          * cw.points.add(Vec2(0.0, 5.0))
          * cw.points.add(Vec2(10.0, 5.0))
          * cw.points.add(Vec2(10.0, 0.0))
-         * assert(Math.fabs(cw.signed_area() - (-50.0)) < 1e-9)
+         * assert(Math.fabs(cw.signed_area() - (-50.0)) < 1.0e-9)
          * }}}
          */
         def signed_area() : double
@@ -199,8 +199,8 @@ namespace GSlicer
      * uses GSlicer
      * var layer = new SliceLayer(2, 0.6, 0.2)
      * assert(layer.index == 2)
-     * assert(Math.fabs(layer.z - 0.6) < 1e-9)
-     * assert(Math.fabs(layer.height - 0.2) < 1e-9)
+     * assert(Math.fabs(layer.z - 0.6) < 1.0e-9)
+     * assert(Math.fabs(layer.height - 0.2) < 1.0e-9)
      * assert(layer.contours.size == 0)
      * }}}
      */
@@ -245,9 +245,9 @@ namespace GSlicer
          * layer.toolpaths.add(ToolpathSegment(Vec2(5.0, 5.0), Vec2(8.0, 5.0), MoveKind.INFILL))
          * var buf = layer.to_line_buffer()
          * assert(buf.length == 36)
-         * assert(Math.fabs(buf[3] - 1.0f) < 1e-5 and Math.fabs(buf[4] - 0.55f) < 1e-5)
-         * assert(Math.fabs(buf[15] - 0.45f) < 1e-5)
-         * assert(Math.fabs(buf[27] - 0.2f) < 1e-5 and Math.fabs(buf[28] - 0.85f) < 1e-5)
+         * assert(Math.fabs(buf[3] - 1.0f) < 1.0e-5 and Math.fabs(buf[4] - 0.55f) < 1.0e-5)
+         * assert(Math.fabs(buf[15] - 0.45f) < 1.0e-5)
+         * assert(Math.fabs(buf[27] - 0.2f) < 1.0e-5 and Math.fabs(buf[28] - 0.85f) < 1.0e-5)
          * }}}
          */
         def to_line_buffer() : array of float
@@ -305,7 +305,7 @@ namespace GSlicer
          * var tri = Triangle(Vec3(0.0, 0.0, 0.0), Vec3(10.0, 0.0, 0.0), Vec3(0.0, 10.0, 10.0))
          * seg : Segment2D
          * assert(Slicer.intersect_triangle_z(tri, 5.0, out seg))
-         * assert(Math.fabs(seg.length() - 5.0) < 1e-6)
+         * assert(Math.fabs(seg.length() - 5.0) < 1.0e-6)
          * assert(not Slicer.intersect_triangle_z(tri, 0.0, out seg))
          * assert(not Slicer.intersect_triangle_z(tri, 10.0, out seg))
          * }}}
@@ -337,7 +337,7 @@ namespace GSlicer
             var p0 = _interp_edge_z(iso, o1, z)
             var p1 = _interp_edge_z(iso, o2, z)
             seg = Segment2D(p0, p1)
-            return seg.length() > 1e-7
+            return seg.length() > 1.0e-7
 
         /**
          * Collects all 2D intersection segments of a mesh at height z.
@@ -373,10 +373,10 @@ namespace GSlicer
          * var poly = contours.get(0)
          * assert(poly.closed)
          * assert(poly.points.size == 4)
-         * assert(Math.fabs(poly.length() - 40.0) < 1e-6)
+         * assert(Math.fabs(poly.length() - 40.0) < 1.0e-6)
          * }}}
          */
-        def static stitch_contours(segments : list of (Segment2D?), eps : double = 1e-4) : list of Polyline2D
+        def static stitch_contours(segments : list of (Segment2D?), eps : double = 1.0e-4) : list of Polyline2D
             var contours = new list of Polyline2D
             var count = segments.size
             if count == 0
@@ -411,7 +411,7 @@ namespace GSlicer
                     best_next : Vec2 = Vec2()
                     _find_best_match(segments, used, end_pt, eps, out best_idx, out best_dist, out best_next)
 
-                    if poly.points.size >= 4 and close_dist <= eps and (best_idx < 0 or close_dist <= best_dist + 1e-9)
+                    if poly.points.size >= 4 and close_dist <= eps and (best_idx < 0 or close_dist <= best_dist + 1.0e-9)
                         break
                     if best_idx < 0
                         break
@@ -458,7 +458,7 @@ namespace GSlicer
          * var inset = Slicer.offset_contour_inward(sq, 1.0)
          * assert(inset != null)
          * assert(inset.closed)
-         * assert(Math.fabs(inset.signed_area() - 64.0) < 1e-6)
+         * assert(Math.fabs(inset.signed_area() - 64.0) < 1.0e-6)
          * assert(Slicer.offset_contour_inward(sq, 6.0) == null)
          * }}}
          */
@@ -467,7 +467,7 @@ namespace GSlicer
                 return null
 
             var area = contour.signed_area()
-            if Math.fabs(area) <= 1e-9
+            if Math.fabs(area) <= 1.0e-9
                 return null
 
             var pts = _normalized_ccw_points(contour, area < 0.0)
@@ -489,7 +489,7 @@ namespace GSlicer
                 var e2 = next_pt.sub(curr_pt)
                 var l1 = e1.length()
                 var l2 = e2.length()
-                if l1 <= 1e-12 or l2 <= 1e-12
+                if l1 <= 1.0e-12 or l2 <= 1.0e-12
                     return null
 
                 // For a CCW polygon, the inward normal lies to the left of each directed edge.
@@ -499,12 +499,12 @@ namespace GSlicer
                 var bisector = n1.add(n2)
                 var b_len = bisector.length()
                 offset_vec : Vec2
-                if b_len <= 1e-12
+                if b_len <= 1.0e-12
                     offset_vec = n1.scale(distance)
                 else
                     var b_unit = Vec2(bisector.x / b_len, bisector.y / b_len)
                     var denom = b_unit.dot(n1)
-                    var miter_len = denom > 1e-6 ? (distance / denom) : max_miter
+                    var miter_len = denom > 1.0e-6 ? (distance / denom) : max_miter
                     if miter_len > max_miter
                         miter_len = max_miter
                     offset_vec = b_unit.scale(miter_len)
@@ -513,7 +513,7 @@ namespace GSlicer
                 i++
 
             var result_area = result.signed_area()
-            if result_area <= 1e-4 or result_area >= Math.fabs(area)
+            if result_area <= 1.0e-4 or result_area >= Math.fabs(area)
                 return null
 
             // Reject inside-out double inversions where all edges reverse direction.
@@ -524,13 +524,13 @@ namespace GSlicer
                 var orig_b = (!) pts.get((i + 1) % n)
                 var orig_dir = orig_b.sub(orig_a)
                 var orig_len = orig_dir.length()
-                if orig_len > 1e-12
+                if orig_len > 1.0e-12
                     var new_a = (!) result.points.get(i)
                     var new_b = (!) result.points.get((i + 1) % n)
                     var new_edge = new_b.sub(new_a)
                     dot_sum += (orig_dir.x * new_edge.x + orig_dir.y * new_edge.y) / orig_len
                 i++
-            if dot_sum <= 1e-6
+            if dot_sum <= 1.0e-6
                 return null
             return result
 
@@ -611,7 +611,7 @@ namespace GSlicer
                 while k + 1 < crossings.size
                     var x0 = (!) crossings.get(k)
                     var x1 = (!) crossings.get(k + 1)
-                    if x1 - x0 > 1e-4
+                    if x1 - x0 > 1.0e-4
                         var a = _rotate_vec2(Vec2(x0, scan_y), cos_a, sin_a)
                         var b = _rotate_vec2(Vec2(x1, scan_y), cos_a, sin_a)
                         result.add(Segment2D(a, b))
@@ -636,7 +636,7 @@ namespace GSlicer
          * assert(layers.size == 20)
          * var first = layers.get(0)
          * assert(first.index == 0)
-         * assert(Math.fabs(first.z - 1.0) < 1e-6)
+         * assert(Math.fabs(first.z - 1.0) < 1.0e-6)
          * assert(first.contours.size == 1)
          * assert(first.perimeters.size == 2)
          * assert(first.infill.size > 0)
@@ -655,7 +655,7 @@ namespace GSlicer
             var i = 0
             while true
                 var slice_z = b.min.z + settings.first_layer_height * 0.5 + (double) i * settings.layer_height
-                if slice_z >= b.max.z - 1e-6
+                if slice_z >= b.max.z - 1.0e-6
                     break
 
                 var print_z = b.min.z + settings.first_layer_height + (double) i * settings.layer_height
@@ -695,7 +695,7 @@ namespace GSlicer
 
         def static _interp_edge_z(p : Vec3, q : Vec3, z : double) : Vec2
             var dz = q.z - p.z
-            if Math.fabs(dz) <= 1e-12
+            if Math.fabs(dz) <= 1.0e-12
                 return Vec2(p.x, p.y)
             var t = (z - p.z) / dz
             return Vec2(p.x + t * (q.x - p.x), p.y + t * (q.y - p.y))
@@ -741,12 +741,12 @@ namespace GSlicer
                     clean.add(pt)
                 else
                     var prev = (!) clean.get(clean.size - 1)
-                    if prev.distance_to(pt) > 1e-9
+                    if prev.distance_to(pt) > 1.0e-9
                         clean.add(pt)
             if clean.size >= 2
                 var first = (!) clean.get(0)
                 var last = (!) clean.get(clean.size - 1)
-                if first.distance_to(last) <= 1e-9
+                if first.distance_to(last) <= 1.0e-9
                     clean.remove_at(clean.size - 1)
             return clean
 
@@ -773,7 +773,7 @@ namespace GSlicer
                 if perim.points.size < 2
                     continue
                 var p0 = (!) perim.points.get(0)
-                if has_pos and cur_pos.distance_to(p0) > 1e-4
+                if has_pos and cur_pos.distance_to(p0) > 1.0e-4
                     layer.toolpaths.add(ToolpathSegment(cur_pos, p0, MoveKind.TRAVEL))
 
                 var k = 0
@@ -793,7 +793,7 @@ namespace GSlicer
 
             for var boxed_seg in layer.infill
                 var seg = (!) boxed_seg
-                if has_pos and cur_pos.distance_to(seg.a) > 1e-4
+                if has_pos and cur_pos.distance_to(seg.a) > 1.0e-4
                     layer.toolpaths.add(ToolpathSegment(cur_pos, seg.a, MoveKind.TRAVEL))
                 layer.toolpaths.add(ToolpathSegment(seg.a, seg.b, MoveKind.INFILL))
                 cur_pos = seg.b
