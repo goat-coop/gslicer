@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<gresources>
+  <gresource prefix="/org/gslicer/web">
+    <file>viewport.html</file>
+  </gresource>
+</gresources>

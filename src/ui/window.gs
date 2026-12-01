@@ -7,19 +7,30 @@ uses Gtk
 namespace GSlicer
 
     /**
-     * Main application window hosting the 3D viewport, slicing parameters, and layer preview.
+     * Main application window hosting the WebGL 3D viewport, printer controls, and slicer sidebar.
      */
     class MainWindow : Gtk.ApplicationWindow
 
+        _store : PrinterStore
         _profile : PrinterProfile
         _settings : SliceSettings
         _viewport : Viewport
         _mesh : Mesh? = null
         _layers : list of SliceLayer
         _gcode : string = ""
+        _syncing_ui : bool = false
+        _busy_network : bool = false
+
+        _printer_dropdown : Gtk.DropDown
+        _printer_ids : list of string
+        _printer_info_label : Gtk.Label
+        _status_btn : Gtk.Button
+        _print_btn : Gtk.Button
 
         _bed_x_spin : Gtk.SpinButton
         _bed_y_spin : Gtk.SpinButton
+        _hotend_spin : Gtk.SpinButton
+        _bed_temp_spin : Gtk.SpinButton
         _layer_height_spin : Gtk.SpinButton
         _perimeters_spin : Gtk.SpinButton
         _infill_spin : Gtk.SpinButton
@@ -32,18 +43,27 @@ namespace GSlicer
         _status_label : Gtk.Label
 
         /**
-         * Builds the header bar, 3D viewport, and right-hand slicing controls sidebar.
+         * Builds the header bar, WebGL 3D viewport, printer selector, and slicing sidebar.
          */
         construct(app : Gtk.Application)
             application = app
             title = "GSlicer"
-            default_width = 1100
-            default_height = 720
+            default_width = 1140
+            default_height = 740
 
-            _profile = new PrinterProfile()
+            _store = new PrinterStore()
+            try
+                _store.load()
+            except e : GLib.Error
+                warning("Failed to load printer configuration: %s", e.message)
+
+            _profile = _store.get_active_printer().clone()
             _settings = new SliceSettings()
             _layers = new list of SliceLayer
+            _printer_ids = new list of string
+
             _viewport = new Viewport()
+            _viewport.set_bed_size(_profile.bed_width, _profile.bed_depth, _profile.bed_height, _profile.origin_mode)
 
             var header = new Gtk.HeaderBar()
             var open_btn = new Gtk.Button.with_label("Open STL…")
@@ -57,7 +77,19 @@ namespace GSlicer
             header.pack_start(demo_btn)
             header.pack_start(reset_btn)
 
-            _export_btn = new Gtk.Button.with_label("Export G-code…")
+            _printer_dropdown = new Gtk.DropDown.from_strings({ _profile.name })
+            _printer_dropdown.notify["selected"].connect(_on_printer_dropdown_changed)
+            var printers_btn = new Gtk.Button.with_label("Printers…")
+            printers_btn.clicked.connect(_on_configure_printers_clicked)
+            header.pack_start(_printer_dropdown)
+            header.pack_start(printers_btn)
+
+            _print_btn = new Gtk.Button.with_label("Print")
+            _print_btn.sensitive = false
+            _print_btn.clicked.connect(_on_print_clicked)
+            header.pack_end(_print_btn)
+
+            _export_btn = new Gtk.Button.with_label("Export…")
             _export_btn.sensitive = false
             _export_btn.clicked.connect(_on_export_clicked)
             header.pack_end(_export_btn)
@@ -70,16 +102,33 @@ namespace GSlicer
             root.append(new Gtk.Separator(Gtk.Orientation.VERTICAL))
 
             var sidebar = new Gtk.Box(Gtk.Orientation.VERTICAL, 8)
-            sidebar.width_request = 270
+            sidebar.width_request = 285
             sidebar.margin_start = 12
             sidebar.margin_end = 12
             sidebar.margin_top = 12
             sidebar.margin_bottom = 12
 
+            var printer_row = new Gtk.Box(Gtk.Orientation.HORIZONTAL, 6)
+            _printer_info_label = new Gtk.Label("")
+            _printer_info_label.xalign = 0.0f
+            _printer_info_label.hexpand = true
+            _printer_info_label.wrap = true
+            _status_btn = new Gtk.Button.with_label("Status")
+            _status_btn.clicked.connect(_on_printer_status_clicked)
+            printer_row.append(_printer_info_label)
+            printer_row.append(_status_btn)
+            sidebar.append(printer_row)
+            sidebar.append(new Gtk.Separator(Gtk.Orientation.HORIZONTAL))
+
             _bed_x_spin = _create_spin_row(sidebar, "Bed Width (mm)", 50.0, 500.0, 10.0, 0, _profile.bed_width)
             _bed_y_spin = _create_spin_row(sidebar, "Bed Depth (mm)", 50.0, 500.0, 10.0, 0, _profile.bed_depth)
             _bed_x_spin.value_changed.connect(_on_bed_size_changed)
             _bed_y_spin.value_changed.connect(_on_bed_size_changed)
+
+            _hotend_spin = _create_spin_row(sidebar, "Nozzle Temp (°C)", 0.0, (double) _profile.max_hotend_temp, 5.0, 0, (double) _profile.hotend_temp)
+            _bed_temp_spin = _create_spin_row(sidebar, "Bed Temp (°C)", 0.0, (double) _profile.max_bed_temp, 5.0, 0, (double) _profile.bed_temp)
+            _hotend_spin.value_changed.connect(_on_printer_temps_changed)
+            _bed_temp_spin.value_changed.connect(_on_printer_temps_changed)
 
             _layer_height_spin = _create_spin_row(sidebar, "Layer Height (mm)", 0.05, 0.80, 0.05, 2, _settings.layer_height)
             _perimeters_spin = _create_spin_row(sidebar, "Perimeters", 1.0, 10.0, 1.0, 0, (double) _settings.perimeters)
@@ -120,6 +169,8 @@ namespace GSlicer
             root.append(sidebar)
             set_child(root)
 
+            _refresh_printer_controls()
+
         /**
          * Loads an STL file from disk, centers it on the print bed, and displays it.
          */
@@ -143,6 +194,82 @@ namespace GSlicer
             parent.append(row)
             return spin
 
+        def _refresh_printer_controls()
+            _syncing_ui = true
+            _printer_ids.clear()
+            var names = new array of string[_store.printers.size]
+            active_idx : uint = 0
+            var i = 0
+            for var p in _store.printers
+                _printer_ids.add(p.id)
+                names[i] = p.name
+                if p.id == _store.active_printer_id
+                    active_idx = (uint) i
+                i++
+            _printer_dropdown.set_model(new Gtk.StringList(names))
+            _printer_dropdown.set_selected(active_idx)
+
+            _profile = _store.get_active_printer().clone()
+            _bed_x_spin.set_value(_profile.bed_width)
+            _bed_y_spin.set_value(_profile.bed_depth)
+            _hotend_spin.set_range(0.0, (double) _profile.max_hotend_temp)
+            _hotend_spin.set_value((double) _profile.hotend_temp)
+            _bed_temp_spin.set_range(0.0, (double) _profile.max_bed_temp)
+            _bed_temp_spin.set_value((double) _profile.bed_temp)
+            _viewport.set_bed_size(_profile.bed_width, _profile.bed_depth, _profile.bed_height, _profile.origin_mode)
+            _syncing_ui = false
+
+            _update_printer_summary()
+            _update_action_sensitivity()
+
+        def _update_printer_summary()
+            var orig = _profile.uses_center_origin() ? "Center" : "Corner"
+            var net = _profile.has_network() ? @"$(_profile.host):$(_profile.port)" : "No IP set"
+            _printer_info_label.label = @"$(_profile.file_extension()) · $orig · $net"
+            _status_btn.sensitive = _profile.has_network() and not _busy_network
+
+        def _update_action_sensitivity()
+            var has_gcode = _gcode.length > 0
+            _export_btn.sensitive = has_gcode
+            _print_btn.sensitive = has_gcode and _profile.has_network() and not _busy_network
+            _status_btn.sensitive = _profile.has_network() and not _busy_network
+
+        def _on_printer_dropdown_changed(pspec : ParamSpec)
+            if _syncing_ui
+                return
+            var sel = _printer_dropdown.get_selected()
+            if sel >= (uint) _printer_ids.size
+                return
+            var id = _printer_ids.get((int) sel)
+            if id == _profile.id
+                return
+            _store.set_active_printer(id)
+            try
+                _store.save()
+            except e : GLib.Error
+                warning("Failed to persist active printer: %s", e.message)
+            _refresh_printer_controls()
+            _recenter_existing_mesh(null)
+
+        def _on_configure_printers_clicked()
+            var dlg = new PrinterDialog(self, _store)
+            dlg.printers_changed.connect(_on_printers_changed)
+            dlg.present()
+
+        def _on_printers_changed()
+            _refresh_printer_controls()
+            _recenter_existing_mesh(null)
+
+        def _recenter_existing_mesh(note : string?)
+            if _mesh == null
+                return
+            var m = (!) _mesh
+            m.center_on_bed_with_origin(_profile.bed_width, _profile.bed_depth, _profile.uses_center_origin())
+            _clear_slice_state()
+            _viewport.set_mesh(m)
+            _viewport.set_show_mesh(true)
+            _update_status(note)
+
         def _on_open_clicked()
             _pick_open_stl.begin()
 
@@ -158,7 +285,7 @@ namespace GSlicer
             _apply_loaded_mesh(cube)
 
         def _apply_loaded_mesh(mesh : Mesh)
-            mesh.center_on_bed(_profile.bed_width, _profile.bed_depth)
+            mesh.center_on_bed_with_origin(_profile.bed_width, _profile.bed_depth, _profile.uses_center_origin())
             _mesh = mesh
             _clear_slice_state()
             _slice_btn.sensitive = true
@@ -169,25 +296,27 @@ namespace GSlicer
         def _clear_slice_state()
             _layers.clear()
             _gcode = ""
-            _export_btn.sensitive = false
             _show_toolpaths_check.active = false
             _layer_scale.sensitive = false
             _layer_scale.set_range(0.0, 1.0)
             _layer_scale.set_value(0.0)
             _layer_label.label = "Layer: -"
             _viewport.set_toolpath_buffer(new array of float[0])
+            _update_action_sensitivity()
 
         def _on_bed_size_changed()
+            if _syncing_ui
+                return
             _profile.bed_width = _bed_x_spin.get_value()
             _profile.bed_depth = _bed_y_spin.get_value()
-            _viewport.set_bed_size(_profile.bed_width, _profile.bed_depth)
-            if _mesh != null
-                var m = (!) _mesh
-                m.center_on_bed(_profile.bed_width, _profile.bed_depth)
-                _clear_slice_state()
-                _viewport.set_mesh(m)
-                _viewport.set_show_mesh(true)
-                _update_status(null)
+            _viewport.set_bed_size(_profile.bed_width, _profile.bed_depth, _profile.bed_height, _profile.origin_mode)
+            _recenter_existing_mesh(null)
+
+        def _on_printer_temps_changed()
+            if _syncing_ui
+                return
+            _profile.hotend_temp = _hotend_spin.get_value_as_int()
+            _profile.bed_temp = _bed_temp_spin.get_value_as_int()
 
         def _on_settings_changed()
             _settings.layer_height = _layer_height_spin.get_value()
@@ -211,7 +340,7 @@ namespace GSlicer
                 return
 
             _gcode = GCodeEmitter.emit(_layers, _profile, _settings)
-            _export_btn.sensitive = true
+            _update_action_sensitivity()
             if _layers.size > 1
                 _layer_scale.set_range(0.0, (double) (_layers.size - 1))
                 _layer_scale.set_value(0.0)
@@ -274,11 +403,67 @@ namespace GSlicer
             sb.append(@"Bounds: $sx × $sy × $sz_str mm")
             if _layers.size > 0
                 var fil_mm = GCodeEmitter.estimate_filament_mm(_gcode)
+                var est_sec = GCodeEmitter.estimate_print_time_sec(_layers, _settings)
+                var mins = est_sec / 60
+                var secs = est_sec % 60
                 sb.append(@"\nLayers: $(_layers.size)")
                 sb.append("\nFilament: %s mm".printf(GCodeEmitter.format_num(fil_mm, "%.1f")))
+                sb.append(@"\nEst. time: $(mins)m $(secs)s")
             if note != null and ((!) note).length > 0
                 sb.append("\n" + (!) note)
             _status_label.label = sb.str
+
+        def _build_gx_payload() : array of uint8
+            var meta = FlashForge.build_gx_metadata(_layers, _gcode, _profile, _settings)
+            var centered = _profile.uses_center_origin()
+            return FlashForge.encode_gx(_gcode, meta, _mesh, _profile.bed_width, _profile.bed_depth, centered)
+
+        def _on_printer_status_clicked()
+            if not _profile.has_network() or _busy_network
+                return
+            _busy_network = true
+            _update_action_sensitivity()
+            _update_status(@"Querying $(_profile.host):$(_profile.port)…")
+            _poll_printer_status.begin()
+
+        def async _poll_printer_status()
+            var client = new FlashForgeClient(_profile.host, _profile.port)
+            try
+                var st = yield client.fetch_status_once_async()
+                var msg = @"Printer: $(st.machine_status) | E0 $(st.nozzle_temp)/$(st.nozzle_target)°C | Bed $(st.bed_temp)/$(st.bed_target)°C"
+                if st.total_bytes > 0
+                    msg += " | %.0f%%".printf(st.progress_percent())
+                _update_status(msg)
+            except e : GLib.Error
+                _update_status("Status check failed: " + e.message)
+            finally
+                _busy_network = false
+                _update_action_sensitivity()
+
+        def _on_print_clicked()
+            if _gcode.length == 0 or not _profile.has_network() or _busy_network
+                return
+            var payload = _build_gx_payload()
+            var filename = _default_gcode_filename()
+            _busy_network = true
+            _update_action_sensitivity()
+            _update_status(@"Uploading $filename to $(_profile.host):$(_profile.port)…")
+            _send_to_printer.begin(filename, payload)
+
+        def _on_upload_progress(sent : int64, total : int64)
+            var pct = total > 0 ? ((int) ((sent * 100) / total)) : 0
+            _update_status(@"Uploading: $pct%")
+
+        def async _send_to_printer(filename : string, payload : array of uint8)
+            var client = new FlashForgeClient(_profile.host, _profile.port)
+            try
+                var remote = yield client.send_gx_once_async(filename, payload, true, _on_upload_progress)
+                _update_status(@"Printing $remote on $(_profile.name)")
+            except e : GLib.Error
+                _update_status("Print upload failed: " + e.message)
+            finally
+                _busy_network = false
+                _update_action_sensitivity()
 
         def async _pick_open_stl()
             var dialog = new Gtk.FileDialog()
@@ -306,14 +491,14 @@ namespace GSlicer
             if _gcode.length == 0
                 return
             var dialog = new Gtk.FileDialog()
-            dialog.title = "Export G-code"
+            dialog.title = _profile.output_format == OutputFormat.GX ? "Export FlashForge .gx" : "Export G-code"
             dialog.initial_name = _default_gcode_filename()
 
             var filters = new GLib.ListStore(typeof(Gtk.FileFilter))
             var gcode_filter = new Gtk.FileFilter()
-            gcode_filter.set_filter_name("G-code Files (*.gcode, *.gx)")
-            gcode_filter.add_pattern("*.gcode")
+            gcode_filter.set_filter_name("Print Files (*.gx, *.gcode)")
             gcode_filter.add_pattern("*.gx")
+            gcode_filter.add_pattern("*.gcode")
             filters.append(gcode_filter)
             dialog.filters = filters
             dialog.default_filter = gcode_filter
@@ -322,18 +507,23 @@ namespace GSlicer
                 var file = yield dialog.save(self, null)
                 var path = file.get_path()
                 if path != null
-                    GCodeEmitter.write_file((!) path, _gcode)
-                    _update_status("Exported: " + Path.get_basename((!) path))
+                    var p = (!) path
+                    if _profile.output_format == OutputFormat.GX or p.ascii_down().has_suffix(".gx")
+                        FlashForge.write_gx_file(p, _build_gx_payload())
+                    else
+                        GCodeEmitter.write_file(p, _gcode)
+                    _update_status("Exported: " + Path.get_basename(p))
             except e : Gtk.DialogError
                 pass
             except e : GLib.Error
                 _update_status("Export failed: " + e.message)
 
         def _default_gcode_filename() : string
+            var ext = _profile.file_extension()
             if _mesh == null
-                return "output.gcode"
+                return "output" + ext
             var base_name = ((!) _mesh).name
             var lower = base_name.ascii_down()
             if lower.has_suffix(".stl") and base_name.length > 4
-                return base_name.substring(0, base_name.length - 4) + ".gcode"
-            return "output.gcode"
+                return base_name.substring(0, base_name.length - 4) + ext
+            return "output" + ext
