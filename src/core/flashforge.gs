@@ -1047,8 +1047,9 @@ namespace GSlicer
     class FlashForgeClient : Object
         prop host : string = ""
         prop port : int = FlashForge.DEFAULT_PORT
-        prop timeout_sec : uint = 10
+        prop timeout_sec : uint = 30
         prop connected : bool = false
+        prop use_raw_upload : bool = false
 
         _conn : SocketConnection? = null
         _din : DataInputStream? = null
@@ -1088,6 +1089,10 @@ namespace GSlicer
             if reply.ascii_down().contains("control failed")
                 yield disconnect_async(cancellable)
                 raise new FlashForgeError.PROTOCOL_ERROR("Printer refused control session (~M601 S1)")
+            // Adventurer 3 firmware (e.g. v1.2.5) replying "Control Success V2.1." expects raw
+            // unframed byte streaming after ~M28 with no 0x5A5AA5A5 header or per-packet ok ACK.
+            if reply.ascii_down().contains("v2.1")
+                use_raw_upload = true
 
         /**
          * Releases host control via ~M602 and closes the TCP connection.
@@ -1167,18 +1172,31 @@ namespace GSlicer
 
             counter : uint32 = 0U
             var offset = 0
+            var raw_chunk_size = 1024
             while offset < data.length
                 var remaining = data.length - offset
-                var chunk_len = remaining > FlashForge.PACKET_PAYLOAD_SIZE ? FlashForge.PACKET_PAYLOAD_SIZE : remaining
-                var pkt = FlashForge.build_data_packet(counter, data, offset, chunk_len)
-                written : size_t = 0
-                yield ((!) _dout).write_all_async(pkt, Priority.DEFAULT, cancellable, out written)
-                if written != pkt.length
-                    raise new FlashForgeError.TRANSFER_FAILED("Short write on packet %u".printf(counter))
-                var ack = yield _read_until_ok_async(cancellable)
-                if ack.ascii_down().contains("error") or ack.ascii_down().contains("resend")
-                    raise new FlashForgeError.TRANSFER_FAILED("Packet %u rejected: %s".printf(counter, ack))
-                offset += chunk_len
+                if use_raw_upload
+                    var chunk_len = remaining > raw_chunk_size ? raw_chunk_size : remaining
+                    var raw_chunk = data[offset : offset + chunk_len]
+                    written : size_t = 0
+                    yield ((!) _dout).write_all_async(raw_chunk, Priority.DEFAULT, cancellable, out written)
+                    if written != chunk_len
+                        raise new FlashForgeError.TRANSFER_FAILED("Short write on raw chunk %u".printf(counter))
+                    yield ((!) _dout).flush_async(Priority.DEFAULT, cancellable)
+                    // Pace ~10 KB/s so the Adventurer 3 Wi-Fi/UART buffer does not overflow.
+                    Thread.usleep(95000)
+                    offset += chunk_len
+                else
+                    var chunk_len = remaining > FlashForge.PACKET_PAYLOAD_SIZE ? FlashForge.PACKET_PAYLOAD_SIZE : remaining
+                    var pkt = FlashForge.build_data_packet(counter, data, offset, chunk_len)
+                    written : size_t = 0
+                    yield ((!) _dout).write_all_async(pkt, Priority.DEFAULT, cancellable, out written)
+                    if written != pkt.length
+                        raise new FlashForgeError.TRANSFER_FAILED("Short write on packet %u".printf(counter))
+                    var ack = yield _read_until_ok_async(cancellable)
+                    if ack.ascii_down().contains("error") or ack.ascii_down().contains("resend")
+                        raise new FlashForgeError.TRANSFER_FAILED("Packet %u rejected: %s".printf(counter, ack))
+                    offset += chunk_len
                 counter++
                 if progress_cb != null
                     progress_cb((int64) offset, (int64) data.length)

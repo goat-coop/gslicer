@@ -11,6 +11,7 @@ namespace GSlicerTest
         prop service : SocketService
         prop port : uint16 = 0
         prop auto_start_on_m23 : bool = true
+        prop raw_v21_mode : bool = false
         prop machine_status : string = "READY"
         prop uploaded_name : string = ""
         prop uploaded_bytes : array of uint8 = new array of uint8[0]
@@ -50,7 +51,10 @@ namespace GSlicerTest
                     commands_seen.add(cmd)
 
                     if cmd == "~M601 S1"
-                        yield _write_str(dout, "CMD M601 Received.\r\nControl Success.\r\nok\r\n")
+                        if raw_v21_mode
+                            yield _write_str(dout, "CMD M601 Received.\r\nControl Success V2.1.\r\nok\r\n")
+                        else
+                            yield _write_str(dout, "CMD M601 Received.\r\nControl Success.\r\nok\r\n")
                     else if cmd == "~M602"
                         yield _write_str(dout, "CMD M602 Received.\r\nControl Release.\r\nok\r\n")
                         break
@@ -85,28 +89,33 @@ namespace GSlicerTest
                         yield _write_str(dout, "CMD M28 Received.\r\nok\r\n")
 
                         var assembled = new array of uint8[expected_size]
-                        var got = 0
-                        expected_counter : uint32 = 0U
-                        packets_received = 0
-                        while got < expected_size
-                            var pkt = new array of uint8[FlashForge.PACKET_SIZE]
+                        if raw_v21_mode
                             read_n : size_t = 0
-                            var ok_read = yield din.read_all_async(pkt, Priority.DEFAULT, null, out read_n)
-                            if not ok_read or read_n != FlashForge.PACKET_SIZE
-                                yield _write_str(dout, "error\r\n")
-                                break
-                            counter : uint32 = 0U
-                            plen : uint32 = 0U
-                            crc : uint32 = 0U
-                            var valid = FlashForge.parse_data_packet_header(pkt, out counter, out plen, out crc)
-                            assert(valid)
-                            assert(counter == expected_counter)
-                            assert(got + (int) plen <= expected_size)
-                            GLib.Memory.copy(&assembled[got], &pkt[16], (size_t) plen)
-                            got += (int) plen
-                            expected_counter++
-                            packets_received++
-                            yield _write_str(dout, "N0000 ok\r\n")
+                            var ok_raw = yield din.read_all_async(assembled, Priority.DEFAULT, null, out read_n)
+                            assert(ok_raw and (int) read_n == expected_size)
+                        else
+                            var got = 0
+                            expected_counter : uint32 = 0U
+                            packets_received = 0
+                            while got < expected_size
+                                var pkt = new array of uint8[FlashForge.PACKET_SIZE]
+                                read_n : size_t = 0
+                                var ok_read = yield din.read_all_async(pkt, Priority.DEFAULT, null, out read_n)
+                                if not ok_read or read_n != FlashForge.PACKET_SIZE
+                                    yield _write_str(dout, "error\r\n")
+                                    break
+                                counter : uint32 = 0U
+                                plen : uint32 = 0U
+                                crc : uint32 = 0U
+                                var valid = FlashForge.parse_data_packet_header(pkt, out counter, out plen, out crc)
+                                assert(valid)
+                                assert(counter == expected_counter)
+                                assert(got + (int) plen <= expected_size)
+                                GLib.Memory.copy(&assembled[got], &pkt[16], (size_t) plen)
+                                got += (int) plen
+                                expected_counter++
+                                packets_received++
+                                yield _write_str(dout, "N0000 ok\r\n")
                         uploaded_bytes = assembled
                     else if cmd == "~M29"
                         yield _write_str(dout, "CMD M29 Received.\r\nDone saving file.\r\nok\r\n")
@@ -299,6 +308,26 @@ init : int
             printerr("M24 fallback test failed: %s\n", (!) runner2.err_msg)
             return 1
         assert(srv.m24_count == 1)
+
+        // 4. Test Control Success V2.1. raw unframed streaming (as on Adventurer 3 v1.2.5)
+        srv.raw_v21_mode = true
+        srv.auto_start_on_m23 = true
+        srv.machine_status = "READY"
+        srv.uploaded_bytes = new array of uint8[0]
+        var small_gx = FlashForge.encode_gx("G28\nM132 X Y Z A B\n", meta)
+        var client_v21 = new FlashForgeClient("127.0.0.1", (int) srv.port)
+        var loop3 = new MainLoop()
+        var runner3 = new _FlowRunner(loop3, client_v21, small_gx)
+        runner3.run()
+        if runner3.async_err != null
+            printerr("V2.1 raw upload test failed: %s\n", (!) runner3.async_err)
+            return 1
+        assert(client_v21.use_raw_upload)
+        assert(srv.uploaded_bytes.length == small_gx.length)
+        var ri = 0
+        while ri < small_gx.length
+            assert(srv.uploaded_bytes[ri] == small_gx[ri])
+            ri++
     except e : GLib.Error
         printerr("FAIL: %s\n", e.message)
         ok = false
