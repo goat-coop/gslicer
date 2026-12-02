@@ -733,6 +733,170 @@ impl Slicer {
         result
     }
 
+    /// Generates rectilinear infill with 100% solid top/bottom skins for regions exposed to `neighbor_slices`.
+    ///
+    /// Areas covered by every slice in `neighbor_slices` receive `sparse_spacing` (when `> 0.0`),
+    /// while any area uncovered by at least one neighbor receives solid `solid_spacing` infill
+    /// expanded by `solid_spacing` under adjacent walls for anchoring.
+    ///
+    /// ```
+    /// use gslicer_core::{Polyline2D, Segment2D, Slicer, Vec2};
+    /// let mut sq = Polyline2D::new();
+    /// sq.closed = true;
+    /// sq.points = vec![
+    ///     Vec2::new(0.0, 0.0),
+    ///     Vec2::new(20.0, 0.0),
+    ///     Vec2::new(20.0, 10.0),
+    ///     Vec2::new(0.0, 10.0),
+    /// ];
+    /// // Neighbor only covers the left half [0..10], so the right half [10..20] is an exposed roof.
+    /// let nbr = vec![
+    ///     Segment2D::new(Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0)),
+    ///     Segment2D::new(Vec2::new(10.0, 0.0), Vec2::new(10.0, 10.0)),
+    ///     Segment2D::new(Vec2::new(10.0, 10.0), Vec2::new(0.0, 10.0)),
+    ///     Segment2D::new(Vec2::new(0.0, 10.0), Vec2::new(0.0, 0.0)),
+    /// ];
+    /// let segs = Slicer::generate_rectilinear_infill_with_skins(&[sq], &[&nbr], 0.5, 2.5, 0.0);
+    /// let left_segs = segs.iter().filter(|s| (s.a.x + s.b.x) * 0.5 < 9.0).count();
+    /// let right_segs = segs.iter().filter(|s| (s.a.x + s.b.x) * 0.5 > 11.0).count();
+    /// assert!(right_segs > left_segs * 3);
+    /// ```
+    pub fn generate_rectilinear_infill_with_skins(
+        contours: &[Polyline2D],
+        neighbor_slices: &[&[Segment2D]],
+        solid_spacing: f64,
+        sparse_spacing: f64,
+        angle_deg: f64,
+    ) -> Vec<Segment2D> {
+        if contours.is_empty() || solid_spacing <= 0.0 {
+            return Vec::new();
+        }
+        if sparse_spacing > 0.0 && sparse_spacing <= solid_spacing + 1.0e-6 {
+            return Self::generate_rectilinear_infill(contours, solid_spacing, angle_deg);
+        }
+        if neighbor_slices.is_empty() {
+            return if sparse_spacing > 0.0 {
+                Self::generate_rectilinear_infill(contours, sparse_spacing, angle_deg)
+            } else {
+                Vec::new()
+            };
+        }
+
+        let rad = angle_deg * PI / 180.0;
+        let cos_a = rad.cos();
+        let sin_a = rad.sin();
+
+        let mut layer_edges: Vec<(Vec2, Vec2)> = Vec::new();
+        let mut min_y = f64::INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for poly in contours {
+            if !poly.closed || poly.points.len() < 3 {
+                continue;
+            }
+            let rpoly: Vec<Vec2> = poly
+                .points
+                .iter()
+                .map(|&p| {
+                    let rp = rotate_vec2(p, cos_a, -sin_a);
+                    min_y = min_y.min(rp.y);
+                    max_y = max_y.max(rp.y);
+                    rp
+                })
+                .collect();
+            for i in 0..rpoly.len() {
+                layer_edges.push((rpoly[i], rpoly[(i + 1) % rpoly.len()]));
+            }
+        }
+        if layer_edges.is_empty() || !min_y.is_finite() || !max_y.is_finite() {
+            return Vec::new();
+        }
+
+        let rotated_neighbors: Vec<Vec<(Vec2, Vec2)>> = neighbor_slices
+            .iter()
+            .map(|segs| {
+                segs.iter()
+                    .map(|s| {
+                        (
+                            rotate_vec2(s.a, cos_a, -sin_a),
+                            rotate_vec2(s.b, cos_a, -sin_a),
+                        )
+                    })
+                    .collect()
+            })
+            .collect();
+
+        // Pass A: 100% solid skin where at least one neighbor does not cover this layer.
+        let mut skin_segs = Vec::new();
+        let y0_solid = min_y + solid_spacing * 0.5;
+        if y0_solid < max_y {
+            let num_solid = (((max_y - y0_solid) / solid_spacing).ceil() as usize).max(1);
+            let layer_rows = collect_scanline_crossings(&layer_edges, y0_solid, solid_spacing, num_solid);
+            let nbr_rows: Vec<Vec<Vec<f64>>> = rotated_neighbors
+                .iter()
+                .map(|edges| collect_scanline_crossings(edges, y0_solid, solid_spacing, num_solid))
+                .collect();
+
+            for (k, crossings) in layer_rows.iter().enumerate() {
+                let scan_y = y0_solid + (k as f64) * solid_spacing;
+                if scan_y >= max_y {
+                    break;
+                }
+                let layer_ivs = crossings_to_intervals(crossings);
+                if layer_ivs.is_empty() {
+                    continue;
+                }
+                let skin = split_scanline_skin(&layer_ivs, &nbr_rows, k, solid_spacing);
+                for (x0, x1) in skin {
+                    if x1 - x0 > 1.0e-4 {
+                        let a = rotate_vec2(Vec2::new(x0, scan_y), cos_a, sin_a);
+                        let b = rotate_vec2(Vec2::new(x1, scan_y), cos_a, sin_a);
+                        skin_segs.push(Segment2D::new(a, b));
+                    }
+                }
+            }
+        }
+
+        // Pass B: sparse interior infill strictly outside the solid skin region.
+        let mut sparse_segs = Vec::new();
+        if sparse_spacing > 0.0 {
+            let y0_sparse = min_y + sparse_spacing * 0.5;
+            if y0_sparse < max_y {
+                let num_sparse = (((max_y - y0_sparse) / sparse_spacing).ceil() as usize).max(1);
+                let layer_rows =
+                    collect_scanline_crossings(&layer_edges, y0_sparse, sparse_spacing, num_sparse);
+                let nbr_rows: Vec<Vec<Vec<f64>>> = rotated_neighbors
+                    .iter()
+                    .map(|edges| {
+                        collect_scanline_crossings(edges, y0_sparse, sparse_spacing, num_sparse)
+                    })
+                    .collect();
+
+                for (k, crossings) in layer_rows.iter().enumerate() {
+                    let scan_y = y0_sparse + (k as f64) * sparse_spacing;
+                    if scan_y >= max_y {
+                        break;
+                    }
+                    let layer_ivs = crossings_to_intervals(crossings);
+                    if layer_ivs.is_empty() {
+                        continue;
+                    }
+                    let skin = split_scanline_skin(&layer_ivs, &nbr_rows, k, solid_spacing);
+                    let sparse_ivs = subtract_intervals(&layer_ivs, &skin);
+                    for (x0, x1) in sparse_ivs {
+                        if x1 - x0 > 1.0e-4 {
+                            let a = rotate_vec2(Vec2::new(x0, scan_y), cos_a, sin_a);
+                            let b = rotate_vec2(Vec2::new(x1, scan_y), cos_a, sin_a);
+                            sparse_segs.push(Segment2D::new(a, b));
+                        }
+                    }
+                }
+            }
+        }
+
+        sparse_segs.extend(skin_segs);
+        sparse_segs
+    }
+
     /// Slices a 3D mesh synchronously into ordered `SliceLayer` toolpaths.
     ///
     /// ```
@@ -769,6 +933,8 @@ impl Slicer {
     ) -> SliceLayer {
         Self::slice_layer_with_supports(
             triangles,
+            None,
+            &[],
             index,
             usize::MAX,
             slice_z,
@@ -782,6 +948,8 @@ impl Slicer {
     #[allow(clippy::too_many_arguments)]
     fn slice_layer_with_supports(
         triangles: &[Triangle],
+        pre_sliced: Option<&[Segment2D]>,
+        neighbor_slices: &[&[Segment2D]],
         index: usize,
         total_layers: usize,
         slice_z: f64,
@@ -791,13 +959,15 @@ impl Slicer {
         support_plan: Option<&SupportPlan>,
     ) -> SliceLayer {
         let mut layer = SliceLayer::new(index, print_z, layer_h);
-        let mut segs = Vec::new();
-        for tri in triangles {
-            if let Some(seg) = Self::intersect_triangle_z(tri, slice_z) {
-                segs.push(seg);
+        let owned_segs;
+        let segs = match pre_sliced {
+            Some(s) => s,
+            None => {
+                owned_segs = slice_bin_segments(triangles, slice_z);
+                &owned_segs
             }
-        }
-        layer.contours = Self::stitch_contours(&segs, 1.0e-4)
+        };
+        layer.contours = Self::stitch_contours(segs, 1.0e-4)
             .into_iter()
             .map(|c| Self::simplify_contour(&c, 0.025))
             .collect();
@@ -850,19 +1020,25 @@ impl Slicer {
             && index >= total_layers.saturating_sub(settings.top_solid_layers);
         let is_solid_layer = is_bottom_solid || is_top_solid;
 
-        if is_solid_layer || settings.infill_percent > 0 {
-            let targets = if layer.perimeters.is_empty() {
-                &layer.contours
-            } else {
-                &infill_bounds
-            };
-            let spacing = if is_solid_layer {
-                settings.extrusion_width
-            } else {
-                settings.infill_spacing()
-            };
-            let angle = if index % 2 == 0 { 45.0 } else { 135.0 };
-            layer.infill = Self::generate_rectilinear_infill(targets, spacing, angle);
+        let targets = if layer.perimeters.is_empty() {
+            &layer.contours
+        } else {
+            &infill_bounds
+        };
+        let angle = if index % 2 == 0 { 45.0 } else { 135.0 };
+        if is_solid_layer {
+            layer.infill = Self::generate_rectilinear_infill(targets, settings.extrusion_width, angle);
+        } else if !neighbor_slices.is_empty() {
+            layer.infill = Self::generate_rectilinear_infill_with_skins(
+                targets,
+                neighbor_slices,
+                settings.extrusion_width,
+                settings.infill_spacing(),
+                angle,
+            );
+        } else if settings.infill_percent > 0 {
+            layer.infill =
+                Self::generate_rectilinear_infill(targets, settings.infill_spacing(), angle);
         }
 
         if let Some(plan) = support_plan {
@@ -904,6 +1080,7 @@ impl Slicer {
 pub struct SliceJob {
     settings: SliceSettings,
     bins: Vec<Vec<Triangle>>,
+    raw_slices: Vec<Option<Vec<Segment2D>>>,
     slice_zs: Vec<f64>,
     print_zs: Vec<f64>,
     layer_heights: Vec<f64>,
@@ -918,6 +1095,7 @@ impl SliceJob {
         let mut job = Self {
             settings: settings.clone(),
             bins: Vec::new(),
+            raw_slices: Vec::new(),
             slice_zs: Vec::new(),
             print_zs: Vec::new(),
             layer_heights: Vec::new(),
@@ -951,6 +1129,7 @@ impl SliceJob {
             job.print_zs.push(print_z);
             job.layer_heights.push(layer_h);
             job.bins.push(Vec::new());
+            job.raw_slices.push(None);
             i += 1;
         }
 
@@ -1000,17 +1179,55 @@ impl SliceJob {
         self.current_index >= self.bins.len()
     }
 
+    fn ensure_raw_slice(&mut self, layer_idx: usize) {
+        if self.raw_slices[layer_idx].is_none() {
+            self.raw_slices[layer_idx] = Some(slice_bin_segments(
+                &self.bins[layer_idx],
+                self.slice_zs[layer_idx],
+            ));
+        }
+    }
+
     /// Slices the next pending layer; returns true if more layers remain.
     pub fn step_layer(&mut self) -> bool {
         if self.is_finished() {
             return false;
         }
         let idx = self.current_index;
+        let total = self.bins.len();
+        self.ensure_raw_slice(idx);
+
+        let is_bottom_solid = idx < self.settings.bottom_solid_layers;
+        let is_top_solid = self.settings.top_solid_layers > 0
+            && idx >= total.saturating_sub(self.settings.top_solid_layers);
+        let is_global_solid = is_bottom_solid || is_top_solid;
+
+        let mut neighbor_indices = Vec::new();
+        if !is_global_solid
+            && (self.settings.bottom_solid_layers > 0 || self.settings.top_solid_layers > 0)
+        {
+            let start = idx.saturating_sub(self.settings.bottom_solid_layers);
+            let end = (idx + self.settings.top_solid_layers).min(total - 1);
+            for k in start..=end {
+                if k != idx {
+                    self.ensure_raw_slice(k);
+                    neighbor_indices.push(k);
+                }
+            }
+        }
+
+        let neighbor_slices: Vec<&[Segment2D]> = neighbor_indices
+            .iter()
+            .filter_map(|&k| self.raw_slices[k].as_deref())
+            .collect();
+
         let plan = (self.settings.support_type != SupportType::None).then_some(&self.support_plan);
         let layer = Slicer::slice_layer_with_supports(
             &self.bins[idx],
+            self.raw_slices[idx].as_deref(),
+            &neighbor_slices,
             idx,
-            self.bins.len(),
+            total,
             self.slice_zs[idx],
             self.print_zs[idx],
             self.layer_heights[idx],
@@ -1018,6 +1235,9 @@ impl SliceJob {
             plan,
         );
         self.layers.push(layer);
+        if idx >= self.settings.bottom_solid_layers {
+            self.raw_slices[idx - self.settings.bottom_solid_layers] = None;
+        }
         self.current_index += 1;
         !self.is_finished()
     }
@@ -1179,6 +1399,150 @@ fn offset_contour_directed(
         return None;
     }
     Some(result)
+}
+
+fn slice_bin_segments(triangles: &[Triangle], z: f64) -> Vec<Segment2D> {
+    let mut segs = Vec::new();
+    for tri in triangles {
+        if let Some(seg) = Slicer::intersect_triangle_z(tri, z) {
+            segs.push(seg);
+        }
+    }
+    segs
+}
+
+fn collect_scanline_crossings(
+    edges: &[(Vec2, Vec2)],
+    scan_y0: f64,
+    spacing: f64,
+    num_scans: usize,
+) -> Vec<Vec<f64>> {
+    let mut rows = vec![Vec::new(); num_scans];
+    if num_scans == 0 || spacing <= 0.0 {
+        return rows;
+    }
+    for &(p0, p1) in edges {
+        let y_lo = p0.y.min(p1.y);
+        let y_hi = p0.y.max(p1.y);
+        if y_hi - y_lo <= 1.0e-12 {
+            continue;
+        }
+        let k_start = (((y_lo - scan_y0) / spacing).floor().max(0.0) as usize).saturating_sub(1);
+        let k_end = ((((y_hi - scan_y0) / spacing).ceil().max(0.0) as usize) + 1).min(num_scans - 1);
+        let dx = p1.x - p0.x;
+        let dy = p1.y - p0.y;
+        for (k, row) in rows.iter_mut().enumerate().take(k_end + 1).skip(k_start) {
+            let y = scan_y0 + (k as f64) * spacing;
+            if (p0.y <= y && p1.y > y) || (p1.y <= y && p0.y > y) {
+                row.push(p0.x + ((y - p0.y) / dy) * dx);
+            }
+        }
+    }
+    for row in &mut rows {
+        row.sort_by(|a, b| a.total_cmp(b));
+    }
+    rows
+}
+
+fn crossings_to_intervals(sorted_crossings: &[f64]) -> Vec<(f64, f64)> {
+    let mut ivs = Vec::with_capacity(sorted_crossings.len() / 2);
+    for pair in sorted_crossings.chunks_exact(2) {
+        if pair[1] - pair[0] > 1.0e-4 {
+            ivs.push((pair[0], pair[1]));
+        }
+    }
+    ivs
+}
+
+fn intersect_intervals(a: &[(f64, f64)], b: &[(f64, f64)]) -> Vec<(f64, f64)> {
+    let mut out = Vec::new();
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < a.len() && j < b.len() {
+        let start = a[i].0.max(b[j].0);
+        let end = a[i].1.min(b[j].1);
+        if end - start > 1.0e-5 {
+            out.push((start, end));
+        }
+        if a[i].1 < b[j].1 {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    out
+}
+
+fn subtract_intervals(a: &[(f64, f64)], b: &[(f64, f64)]) -> Vec<(f64, f64)> {
+    let mut out = Vec::new();
+    let mut j = 0usize;
+    for &(mut start, end) in a {
+        while j < b.len() && b[j].1 <= start + 1.0e-6 {
+            j += 1;
+        }
+        let mut k = j;
+        while k < b.len() && b[k].0 < end - 1.0e-6 {
+            if b[k].0 > start + 1.0e-5 {
+                out.push((start, b[k].0));
+            }
+            if b[k].1 >= end - 1.0e-6 {
+                start = end;
+                break;
+            }
+            start = b[k].1;
+            k += 1;
+        }
+        if end - start > 1.0e-5 {
+            out.push((start, end));
+        }
+    }
+    out
+}
+
+fn expand_and_clamp_intervals(
+    skin: &[(f64, f64)],
+    bounds: &[(f64, f64)],
+    expand: f64,
+) -> Vec<(f64, f64)> {
+    if skin.is_empty() || bounds.is_empty() {
+        return Vec::new();
+    }
+    let mut expanded: Vec<(f64, f64)> = skin
+        .iter()
+        .map(|&(a, b)| (a - expand, b + expand))
+        .collect();
+    expanded.sort_by(|x, y| x.0.total_cmp(&y.0));
+    let mut merged: Vec<(f64, f64)> = Vec::with_capacity(expanded.len());
+    for (a, b) in expanded {
+        if let Some(last) = merged.last_mut() {
+            if a <= last.1 + 1.0e-6 {
+                last.1 = last.1.max(b);
+                continue;
+            }
+        }
+        merged.push((a, b));
+    }
+    intersect_intervals(&merged, bounds)
+}
+
+fn split_scanline_skin(
+    layer_ivs: &[(f64, f64)],
+    nbr_rows: &[Vec<Vec<f64>>],
+    scan_idx: usize,
+    solid_spacing: f64,
+) -> Vec<(f64, f64)> {
+    let mut interior = layer_ivs.to_vec();
+    for rows in nbr_rows {
+        if interior.is_empty() {
+            break;
+        }
+        let n_ivs = crossings_to_intervals(&rows[scan_idx]);
+        interior = intersect_intervals(&interior, &n_ivs);
+    }
+    let raw_skin: Vec<(f64, f64)> = subtract_intervals(layer_ivs, &interior)
+        .into_iter()
+        .filter(|&(a, b)| b - a >= solid_spacing * 0.5)
+        .collect();
+    expand_and_clamp_intervals(&raw_skin, layer_ivs, solid_spacing)
 }
 
 fn rotate_vec2(p: Vec2, cos_a: f64, sin_a: f64) -> Vec2 {

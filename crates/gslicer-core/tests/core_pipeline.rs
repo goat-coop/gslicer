@@ -615,3 +615,64 @@ fn contour_simplification_removes_collinear_micro_segments() {
     );
     assert!((simplified.signed_area() - orig_area).abs() / orig_area < 0.01);
 }
+
+#[test]
+fn intermediate_roof_and_overhang_underside_get_solid_skins() {
+    let mut mesh = Mesh::new("stepped_roof");
+    // Lower base with exposed flat deck at z=10 across x=[10..30]
+    add_box(&mut mesh, Vec3::new(0.0, 0.0, 0.0), Vec3::new(30.0, 10.0, 10.0));
+    // Vertical pillar on left x=[0..10], z=[10..20]
+    add_box(&mut mesh, Vec3::new(0.0, 0.0, 10.0), Vec3::new(10.0, 10.0, 20.0));
+    // Upper overhang roof x=[10..30], z=[16..20] (exposed underside at z=16, top at z=20)
+    add_box(&mut mesh, Vec3::new(10.0, 0.0, 16.0), Vec3::new(30.0, 10.0, 20.0));
+
+    let mut settings = SliceSettings::default();
+    settings.layer_height = 1.0;
+    settings.first_layer_height = 1.0;
+    settings.infill_percent = 20;
+    settings.bottom_solid_layers = 3;
+    settings.top_solid_layers = 3;
+
+    let layers = Slicer::slice_mesh(&mesh, &settings);
+    assert_eq!(layers.len(), 20);
+
+    let infill_count_in_x = |layer_idx: usize, x_lo: f64, x_hi: f64| -> usize {
+        layers[layer_idx]
+            .infill
+            .iter()
+            .filter(|s| {
+                let mx = (s.a.x + s.b.x) * 0.5;
+                mx >= x_lo && mx <= x_hi
+            })
+            .count()
+    };
+
+    // Deep interior base layer 5 (z=6) stays sparse across x=[12..28].
+    let sparse_mid = infill_count_in_x(5, 12.0, 28.0);
+    assert!(sparse_mid > 0);
+
+    // Intermediate deck/roof layers 7, 8, 9 (z=8,9,10) get 100% solid top skin on x=[12..28],
+    // while the covered pillar interior (x=[1..8] on layer 8) stays sparse.
+    for idx in [7usize, 8, 9] {
+        let deck_count = infill_count_in_x(idx, 12.0, 28.0);
+        assert!(
+            deck_count > sparse_mid * 3,
+            "Intermediate roof layer {idx} ({deck_count}) should be solid vs sparse ({sparse_mid})"
+        );
+    }
+    let pillar_mid_x = infill_count_in_x(5, 2.0, 7.0);
+    let pillar_deck_x = infill_count_in_x(8, 2.0, 7.0);
+    assert!(
+        pillar_deck_x <= pillar_mid_x + 2,
+        "Covered pillar core at layer 8 ({pillar_deck_x}) should remain sparse like layer 5 ({pillar_mid_x})"
+    );
+
+    // Overhang underside layers 16, 17, 18 (z=17,18,19) get 100% solid bottom skin on x=[12..28].
+    for idx in [16usize, 17, 18] {
+        let overhang_count = infill_count_in_x(idx, 12.0, 28.0);
+        assert!(
+            overhang_count > sparse_mid * 3,
+            "Overhang underside layer {idx} ({overhang_count}) should be solid vs sparse ({sparse_mid})"
+        );
+    }
+}
