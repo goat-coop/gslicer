@@ -534,6 +534,8 @@ namespace GSlicer
                 _append_unique_dir(dirs, seen, Path.build_filename(exe_dir, "drivers"))
                 var parent_dir = Path.get_dirname(exe_dir)
                 _append_unique_dir(dirs, seen, Path.build_filename(parent_dir, "drivers"))
+                _append_unique_dir(dirs, seen, Path.build_filename(parent_dir, "lib64", "gslicer", "drivers"))
+                _append_unique_dir(dirs, seen, Path.build_filename(parent_dir, "lib", "gslicer", "drivers"))
             except
                 pass
 

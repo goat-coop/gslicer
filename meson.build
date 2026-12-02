@@ -19,7 +19,9 @@ webkitgtk_dep = dependency('webkitgtk-6.0')
 
 valac_doctest = find_program('valac-0.58', 'valac')
 
-drivers_install_dir = get_option('prefix') / get_option('libdir') / 'gslicer' / 'drivers'
+core_install_libdir = get_option('prefix') / get_option('libdir')
+drivers_install_dir = core_install_libdir / 'gslicer' / 'drivers'
+gslicer_install_rpath = core_install_libdir + ':$ORIGIN/../' + get_option('libdir')
 
 gslicer_resources = gnome.compile_resources(
     'gslicer-resources',
@@ -78,6 +80,7 @@ gslicer_exe = executable(
         webkitgtk_dep,
     ],
     build_rpath: meson.project_build_root(),
+    install_rpath: gslicer_install_rpath,
     install: true,
 )
 
