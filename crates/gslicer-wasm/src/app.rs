@@ -360,6 +360,11 @@ impl FrontendApp {
             | "set-first-layer-speed" | "set-travel-speed" | "set-fan-speed" | "set-z-hop" => {
                 self.sync_material_dropdown(host);
             }
+            "set-retract-length" => {
+                let v = parse_f64(&host.dom_get_value("set-retract-length"), self.selected_retract_length);
+                self.selected_retract_length = v.clamp(0.0, 10.0);
+                self.sync_material_dropdown(host);
+            }
             "set-rot-x" | "set-rot-y" | "set-rot-z" | "set-pos-x" | "set-pos-y" => {
                 if self.mesh_loaded && !self.slicing {
                     self.apply_mesh_transform(host);
@@ -1455,6 +1460,11 @@ impl FrontendApp {
             .as_ref()
             .map_or(0.8, |p| p.default_retract_length);
         self.selected_retract_length = preset.effective_retract_length(default_retract);
+        host.dom_set_value(
+            "set-retract-length",
+            &format!("{:.1}", self.selected_retract_length),
+        );
+        host.dom_set_value("set-retract-speed", "20");
         self.selected_outer_perimeter_speed = preset.outer_perimeter_speed;
         self.selected_exhaust_fan_speed = preset.exhaust_fan_speed;
     }
@@ -1471,6 +1481,15 @@ impl FrontendApp {
         let travel_speed = parse_f64(&host.dom_get_value("set-travel-speed"), -1.0);
         let fan = parse_f64(&host.dom_get_value("set-fan-speed"), -1.0).round() as i32;
         let z_hop = parse_f64(&host.dom_get_value("set-z-hop"), -1.0);
+        let retract = parse_f64(
+            &host.dom_get_value("set-retract-length"),
+            self.selected_retract_length,
+        );
+        let default_retract = self
+            .active_profile
+            .as_ref()
+            .map_or(0.8, |p| p.default_retract_length);
+        let expected_retract = preset.effective_retract_length(default_retract);
 
         let matches = hotend == preset.hotend_temp
             && bed == preset.bed_temp
@@ -1478,7 +1497,8 @@ impl FrontendApp {
             && (first_speed - preset.first_layer_speed).abs() < 1.0e-3
             && (travel_speed - preset.travel_speed).abs() < 1.0e-3
             && fan == self.effective_preset_fan(preset) as i32
-            && (z_hop - preset.z_hop).abs() < 1.0e-3;
+            && (z_hop - preset.z_hop).abs() < 1.0e-3
+            && (retract - expected_retract).abs() < 1.0e-3;
         if !matches {
             host.dom_set_value("set-material", "custom");
         }
@@ -1814,6 +1834,12 @@ impl FrontendApp {
             parse_f64(&host.dom_get_value("set-support-angle"), 45.0).clamp(5.0, 85.0);
         let support_max_span =
             parse_f64(&host.dom_get_value("set-support-span"), 5.5).clamp(1.5, 50.0);
+        let retract_length = parse_f64(
+            &host.dom_get_value("set-retract-length"),
+            self.selected_retract_length,
+        )
+        .clamp(0.0, 10.0);
+        let retract_speed = parse_f64(&host.dom_get_value("set-retract-speed"), 20.0).clamp(5.0, 80.0);
 
         SliceSettings {
             layer_height,
@@ -1830,8 +1856,8 @@ impl FrontendApp {
             fan_disable_layers: 4,
             exhaust_fan_speed: self.selected_exhaust_fan_speed,
             extrusion_width: 0.42,
-            retract_length: self.selected_retract_length.max(0.0),
-            retract_speed: 35.0,
+            retract_length,
+            retract_speed,
             retract_min_travel: 1.5,
             retract_min_extrusion: 0.25,
             z_hop,
@@ -2039,8 +2065,15 @@ mod tests {
         assert!(gx_text.contains(";PURGE_LINE"));
         assert!(gx_text.contains("\nM652\n"));
         assert!(!gx_text.contains("M651"));
-        assert!(gx_text.contains("G92 E5.00000\nG1 E0.00000 F2100"));
+        // Continuous monotonic M82 extrusion: 2.0 mm retract at F1200 with zero mid-print G92 resets or negative E.
+        let body = gx_text.split(";PURGE_LINE").nth(1).unwrap();
+        let retract_line = body
+            .lines()
+            .find(|l| l.starts_with("G1 E") && !l.contains('X') && !l.contains('Y'))
+            .unwrap();
+        assert!(retract_line.contains("F1200"), "Expected F1200 retract, got {retract_line}");
         assert!(!gx_text.contains("E-"));
+        assert_eq!(gx_text.matches("G92 ").count(), 2); // Only the initial setup G92 E0 lines, zero mid-print resets.
         assert!(gx_text.contains("G1 Z0.850 F1200"));
         for line in gx_text.lines().filter(|l| l.starts_with("G1 ") && l.contains(" Z")) {
             assert!(!line.contains(" X") && !line.contains(" Y"), "Z-hop must stay standalone: {line}");
@@ -2143,7 +2176,8 @@ mod tests {
         assert_eq!(host.values.get("set-print-speed").map(String::as_str), Some("22"));
         assert_eq!(host.values.get("set-travel-speed").map(String::as_str), Some("70"));
         assert_eq!(host.values.get("set-fan-speed").map(String::as_str), Some("0"));
-        assert!((app.selected_retract_length - 2.5).abs() < 1.0e-9);
+        assert!((app.selected_retract_length - 1.0).abs() < 1.0e-9);
+        assert_eq!(host.values.get("set-retract-length").map(String::as_str), Some("1.0"));
 
         host.values.insert("set-material".into(), "pla".into());
         app.on_input(&mut host, "set-material");

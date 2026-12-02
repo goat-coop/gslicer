@@ -437,12 +437,12 @@ fn solid_bottom_top_layers_and_three_row_purge_line() {
         .split(";PURGE_LINE")
         .nth(1)
         .unwrap()
-        .split("G92 E0")
+        .split(";LAYER:0")
         .next()
         .unwrap();
     let purge_extrusions = purge_sec
         .lines()
-        .filter(|l| l.starts_with("G1 ") && l.contains(" E"))
+        .filter(|l| l.starts_with("G1 ") && (l.contains(" X") || l.contains(" Y")) && l.contains(" E"))
         .count();
     assert_eq!(purge_extrusions, 5);
 }
@@ -467,7 +467,7 @@ fn absolute_extrusion_m82_monotonic_retract_and_layer_reset() {
     let g92_pos = gcode[m82_pos..].find("G92 E0").unwrap() + m82_pos;
     assert!(g90_pos < m82_pos && m82_pos < g92_pos);
 
-    // Verify monotonic E within purge + each layer, exact retract/de-retract, and G92 resets.
+    // Verify continuous monotonic M82 E across purge + all layers with zero mid-print G92 resets.
     let mut g92_count = 0usize;
     let mut cur_e = 0.0_f64;
     let mut retracted = false;
@@ -484,8 +484,6 @@ fn absolute_extrusion_m82_monotonic_retract_and_layer_reset() {
         }
         if line.starts_with("G92 ") {
             g92_count += 1;
-            let e_tok = line.split_whitespace().find(|t| t.starts_with('E')).unwrap();
-            cur_e = e_tok[1..].parse::<f64>().unwrap();
             continue;
         }
         if line.starts_with("G1 ") {
@@ -493,6 +491,7 @@ fn absolute_extrusion_m82_monotonic_retract_and_layer_reset() {
             let has_xy = parts.iter().any(|t| t.starts_with('X') || t.starts_with('Y'));
             if let Some(e_tok) = parts.iter().find(|t| t.starts_with('E')) {
                 let next_e = e_tok[1..].parse::<f64>().unwrap();
+                assert!(next_e >= 0.0, "Negative E in M82 mode: {raw}");
                 if !has_xy {
                     if !retracted {
                         assert!(
@@ -519,7 +518,7 @@ fn absolute_extrusion_m82_monotonic_retract_and_layer_reset() {
             }
         }
     }
-    assert_eq!(g92_count, 20);
+    assert_eq!(g92_count, 0, "Expected zero mid-print G92 resets in continuous M82 mode");
 
     // Compare total extruded filament across M82 and M83 modes.
     let est_m82 = GCodeEmitter::estimate_filament_mm(&gcode);
@@ -695,7 +694,7 @@ fn bowden_retraction_standalone_zhop_exhaust_and_brim() {
     profile.origin_mode = OriginMode::Center;
     profile.use_g1_for_travel = true;
     profile.binary_fan = true;
-    profile.default_retract_length = 5.0;
+    profile.default_retract_length = 2.0;
     profile.dialect = "flashforge-gx".into();
     profile.start_gcode = concat!(
         "M118 X{bound_x} Y{bound_y} Z{bound_z} T0\n",
@@ -719,7 +718,8 @@ fn bowden_retraction_standalone_zhop_exhaust_and_brim() {
     MaterialPreset::find("petg")
         .unwrap()
         .apply_to(&mut settings, &mut profile);
-    assert!((settings.retract_length - 5.0).abs() < 1.0e-9);
+    assert!((settings.retract_length - 2.0).abs() < 1.0e-9);
+    assert!((settings.retract_speed - 20.0).abs() < 1.0e-9);
     assert_eq!(settings.exhaust_fan_speed, 0);
 
     let mut cube = StlParser::build_unit_cube(14.0);
@@ -740,8 +740,22 @@ fn bowden_retraction_standalone_zhop_exhaust_and_brim() {
     assert!(gcode.contains("\nM652\n"));
     assert!(!gcode.contains("M651"));
     assert!(!gcode.contains("M106"));
-    // Non-negative M82 retraction resets E baseline to 5.0 before retracting -5.0 -> 0.0.
-    assert!(gcode.contains("G92 E5.00000\nG1 E0.00000 F2100"));
+    // Continuous monotonic M82 retract at F1200 (20 mm/s), zero mid-print G92 resets, and no negative E.
+    let body = gcode.split(";PURGE_LINE").nth(1).unwrap();
+    assert!(!body.contains("G92 "), "Unexpected mid-print G92 in M82 mode");
+    let mut prev_e = 0.0_f64;
+    let mut saw_2mm_retract = false;
+    for line in body.lines().filter(|l| l.starts_with("G1 ")) {
+        if let Some(tok) = line.split_whitespace().find(|t| t.starts_with('E')) {
+            let e: f64 = tok[1..].parse().unwrap();
+            if !line.contains(" X") && !line.contains(" Y") && (e - (prev_e - 2.0)).abs() < 1.0e-4 {
+                assert!(line.contains("F1200"));
+                saw_2mm_retract = true;
+            }
+            prev_e = e;
+        }
+    }
+    assert!(saw_2mm_retract, "Expected 2.0 mm retract move at F1200");
     assert!(!gcode.contains("E-"));
     assert!(gcode.contains("G1 Z1.350 F1200"));
     for line in gcode.lines().filter(|l| l.starts_with("G1 ") && l.contains(" Z")) {
@@ -1540,19 +1554,34 @@ fn calibration_pattern_emits_all_five_speeds_without_negative_e() {
     let mut profile = PrinterProfile::default();
     profile.origin_mode = OriginMode::Center;
     profile.use_g1_for_travel = true;
-    profile.default_retract_length = 5.0;
+    profile.default_retract_length = 2.0;
     profile.min_extrusion_step = 0.01;
     let mut settings = SliceSettings::default();
-    settings.retract_length = 5.0;
+    settings.retract_length = 2.0;
 
     let layers = CalibrationPattern::generate_layers(&profile, &settings);
     assert_eq!(layers.len(), 4);
     assert!((layers[2].z - (layers[1].z + 0.10 + 0.2)).abs() < 1.0e-6);
     assert!((layers[3].z - (layers[1].z + 0.20 + 0.2)).abs() < 1.0e-6);
+    // Layer 0 starts with the continuous inner prime bar in the glue-stick region (y = -34.5).
+    assert!((layers[0].toolpaths[0].start.y - (-34.5)).abs() < 1.0e-6);
 
     let gcode = CalibrationPattern::emit_gcode(&profile, &settings);
     for f in ["F300", "F600", "F1200", "F2100", "F3000"] {
         assert!(gcode.contains(f), "Calibration G-code missing speed {f}");
     }
     assert!(!gcode.contains("E-"), "Calibration G-code must never emit negative E");
+    let body = gcode.split(";PURGE_LINE").nth(1).unwrap();
+    assert!(!body.contains("G92 "), "Calibration G-code must keep continuous M82 E without mid-print G92");
+    // Serpentine Zone A & Zone B eliminate intra-zone retractions (< 35 retracts on L0).
+    let l0 = gcode.split(";LAYER:0").nth(1).unwrap().split(";LAYER:1").next().unwrap();
+    let l0_retracts = l0
+        .lines()
+        .filter(|l| l.starts_with("G1 E") && !l.contains(" X") && !l.contains(" Y"))
+        .count()
+        / 2;
+    assert!(
+        l0_retracts <= 35,
+        "Expected reduced L0 retractions (<= 35) with serpentine zones, got {l0_retracts}"
+    );
 }

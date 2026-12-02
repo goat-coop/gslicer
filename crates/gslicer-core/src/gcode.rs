@@ -251,7 +251,7 @@ impl GCodeEmitter {
     /// let e_base = settings.retract_length;
     /// let e10 = 10.0 * settings.extrusion_per_mm(0.2, profile.filament_diameter);
     /// assert!(no_purge.contains(&format!("E{:.5}", e_base + e10)));
-    /// assert!(no_purge.contains(&format!("E{e10:.5} F2100")));
+    /// assert!(no_purge.contains(&format!("E{e10:.5} F1200")));
     /// let expected_e = 30.0 * settings.extrusion_per_mm(0.2, profile.filament_diameter);
     /// assert!((GCodeEmitter::estimate_filament_mm(&no_purge) - expected_e).abs() < 1.0e-3);
     ///
@@ -259,8 +259,8 @@ impl GCodeEmitter {
     /// rel_prof.relative_extrusion = true;
     /// let rel_gcode = GCodeEmitter::emit(&[layer.clone()], &rel_prof, &settings);
     /// assert!(rel_gcode.contains("M83"));
-    /// assert!(rel_gcode.contains("G1 E-0.80000 F2100"));
-    /// assert!(rel_gcode.contains("G1 E0.80000 F2100"));
+    /// assert!(rel_gcode.contains("G1 E-0.80000 F1200"));
+    /// assert!(rel_gcode.contains("G1 E0.80000"));
     /// assert!((GCodeEmitter::estimate_filament_mm(&rel_gcode) - expected_e).abs() < 1.0e-3);
     ///
     /// let mut ff = PrinterProfile::default();
@@ -351,7 +351,7 @@ impl GCodeEmitter {
         }
         // Explicitly assert extruder mode after start_gcode so any G90 in custom start G-code
         // never leaves the printer in absolute E mode when relative_extrusion is enabled (or vice versa).
-        // Keeping M82 G92 baselines at >= retract_length avoids negative E targets on strict firmwares.
+        // Continuous monotonic E (no mid-print G92 resets) avoids firmware coordinate-reset quirks.
         let e_safe_base = if profile.relative_extrusion {
             0.0
         } else {
@@ -427,19 +427,14 @@ impl GCodeEmitter {
                     &mut purge_last_f,
                 );
             }
-            if !profile.relative_extrusion {
-                if e_safe_base <= 1.0e-9 {
-                    e_pos = 0.0;
-                    let _ = writeln!(out, "G92 E0");
-                } else {
-                    e_pos = e_safe_base;
-                    let _ = writeln!(out, "G92 E{e_safe_base:.5}");
-                }
-            }
             if settings.retract_length > 0.0 {
                 if profile.relative_extrusion {
                     emit_retract(&mut out, -settings.retract_length, retract_f, &mut purge_last_f);
                 } else {
+                    if e_pos < settings.retract_length {
+                        e_pos = settings.retract_length;
+                        let _ = writeln!(out, "G92 E{e_pos:.5}");
+                    }
                     e_pos -= settings.retract_length;
                     emit_retract(&mut out, e_pos, retract_f, &mut purge_last_f);
                 }
@@ -461,18 +456,6 @@ impl GCodeEmitter {
                 ";LAYER:{}\n;Z:{:.3}\n{} Z{:.3} F1200",
                 layer.index, layer.z, travel_cmd, target_z
             );
-            if !profile.relative_extrusion && layer.index > 0 {
-                if retracted {
-                    e_pos = 0.0;
-                    let _ = writeln!(out, "G92 E0");
-                } else if e_safe_base <= 1.0e-9 {
-                    e_pos = 0.0;
-                    let _ = writeln!(out, "G92 E0");
-                } else {
-                    e_pos = e_safe_base;
-                    let _ = writeln!(out, "G92 E{e_safe_base:.5}");
-                }
-            }
             // Note: FlashForge Adventurer 3 Lite treats M106 as binary ON/OFF; M107 keeps the fan
             // off during the first `fan_disable_layers` layers for bed adhesion and when `fan_enabled` is false.
             if layer.index == 0 && (settings.fan_disable_layers > 0 || !fan_enabled) {

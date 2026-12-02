@@ -51,7 +51,7 @@ impl CalibrationPattern {
             Vec2::new(profile.bed_width * 0.5, profile.bed_depth * 0.5)
         };
         let scale = ((profile.bed_width - 8.0) / 88.0)
-            .min((profile.bed_depth - 8.0) / 62.0)
+            .min((profile.bed_depth - 8.0) / 64.0)
             .min(1.0)
             .max(0.25);
 
@@ -68,6 +68,23 @@ impl CalibrationPattern {
         for li in 0..2 {
             let mut cur: Option<Vec2> = None;
             let num_v = if li == 0 { first_v } else { 10.0 };
+
+            // Layer 0 inner prime bar (160mm = ~5.6mm E) inside the glued center area so
+            // pressure is stabilized even if the front bed edge lacks glue stick.
+            if li == 0 {
+                append_poly_path(
+                    &mut layers[li].toolpaths,
+                    &[
+                        pt(-40.0, -34.5),
+                        pt(40.0, -34.5),
+                        pt(40.0, -33.7),
+                        pt(-40.0, -33.7),
+                    ],
+                    MoveKind::Skirt,
+                    first_v,
+                    &mut cur,
+                );
+            }
 
             // Raft test pads (Pad 1 = 0.10mm gap target, Pad 2 = 0.20mm gap target) at bottom edge.
             append_label_numerals(
@@ -128,32 +145,49 @@ impl CalibrationPattern {
                     &mut cur,
                 );
 
-                // Zone A: two continuous passes at `speed`.
-                for dy in [-0.4, 0.4] {
-                    append_line_segs(
-                        &mut layers[li].toolpaths,
-                        pt(-26.0, yc + dy),
-                        pt(-4.0, yc + dy),
-                        1,
-                        MoveKind::Perimeter,
-                        speed,
-                        &mut cur,
-                    );
-                }
+                // Zone A: continuous 2-pass serpentine U-loop at `speed` (zero intra-zone retractions).
+                append_poly_path(
+                    &mut layers[li].toolpaths,
+                    &[
+                        pt(-26.0, yc - 0.35),
+                        pt(-4.0, yc - 0.35),
+                        pt(-4.0, yc + 0.35),
+                        pt(-26.0, yc + 0.35),
+                    ],
+                    MoveKind::Perimeter,
+                    speed,
+                    &mut cur,
+                );
 
-                // Zone B: two passes split into ~0.10 mm micro-segments to test E accumulation.
-                for dy in [-0.4, 0.4] {
-                    let sub_count = ((22.0 * scale) / 0.10).round().max(10.0) as usize;
-                    append_line_segs(
-                        &mut layers[li].toolpaths,
-                        pt(0.0, yc + dy),
-                        pt(22.0, yc + dy),
-                        sub_count,
-                        MoveKind::OuterPerimeter,
-                        speed,
-                        &mut cur,
-                    );
-                }
+                // Zone B: continuous 2-pass serpentine U-loop split into ~0.10 mm micro-segments.
+                let sub_count = ((22.0 * scale) / 0.10).round().max(10.0) as usize;
+                append_line_segs(
+                    &mut layers[li].toolpaths,
+                    pt(0.0, yc - 0.35),
+                    pt(22.0, yc - 0.35),
+                    sub_count,
+                    MoveKind::OuterPerimeter,
+                    speed,
+                    &mut cur,
+                );
+                append_line_segs(
+                    &mut layers[li].toolpaths,
+                    pt(22.0, yc - 0.35),
+                    pt(22.0, yc + 0.35),
+                    1,
+                    MoveKind::OuterPerimeter,
+                    speed,
+                    &mut cur,
+                );
+                append_line_segs(
+                    &mut layers[li].toolpaths,
+                    pt(22.0, yc + 0.35),
+                    pt(0.0, yc + 0.35),
+                    sub_count,
+                    MoveKind::OuterPerimeter,
+                    speed,
+                    &mut cur,
+                );
 
                 // Zone C: three 4.2mm U-hairpins (>= 0.25mm E each) separated by 2.8mm retract travels.
                 for d_idx in 0..3 {

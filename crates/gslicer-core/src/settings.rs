@@ -534,7 +534,7 @@ impl Default for SliceSettings {
             exhaust_fan_speed: 0,
             extrusion_width: 0.42,
             retract_length: 0.8,
-            retract_speed: 35.0,
+            retract_speed: 20.0,
             retract_min_travel: 1.5,
             retract_min_extrusion: 0.25,
             z_hop: 0.35,
@@ -770,13 +770,13 @@ impl SliceSettings {
 /// assert_eq!(settings.retract_length, 0.4);
 /// assert_eq!(settings.fan_disable_layers, 4);
 ///
-/// // Bowden profiles (5.0 mm default retract) and binary-fan cooling adapt automatically.
+/// // Short Bowden / PTFE-lined profiles (2.0 mm default retract) and binary-fan cooling adapt automatically.
 /// profile.binary_fan = true;
-/// profile.default_retract_length = 5.0;
+/// profile.default_retract_length = 2.0;
 /// petg.apply_to(&mut settings, &mut profile);
 /// assert_eq!(settings.fan_speed_percent, 0);
 /// assert_eq!(settings.exhaust_fan_speed, 0);
-/// assert!((settings.retract_length - 5.0).abs() < 1.0e-9);
+/// assert!((settings.retract_length - 2.0).abs() < 1.0e-9);
 /// MaterialPreset::find("pla").unwrap().apply_to(&mut settings, &mut profile);
 /// assert_eq!(settings.fan_speed_percent, 100);
 /// assert_eq!(settings.exhaust_fan_speed, 255);
