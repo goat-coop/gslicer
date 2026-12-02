@@ -101,6 +101,7 @@ impl SupportType {
 /// assert_eq!(p.output_format, "gcode");
 /// assert_eq!(p.transport, "none");
 /// assert!(!p.use_g1_for_travel);
+/// assert!(!p.relative_extrusion);
 /// assert!(p.validate());
 /// ```
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -115,6 +116,7 @@ pub struct PrinterProfile {
     pub bed_height: f64,
     pub origin_mode: OriginMode,
     pub use_g1_for_travel: bool,
+    pub relative_extrusion: bool,
     pub dialect: String,
     pub output_format: String,
     pub transport: String,
@@ -142,6 +144,7 @@ impl Default for PrinterProfile {
             bed_height: 150.0,
             origin_mode: OriginMode::Corner,
             use_g1_for_travel: false,
+            relative_extrusion: false,
             dialect: "reprap".into(),
             output_format: "gcode".into(),
             transport: "none".into(),
@@ -153,7 +156,7 @@ impl Default for PrinterProfile {
             bed_temp: 60,
             max_hotend_temp: 300,
             max_bed_temp: 120,
-            start_gcode: "G21 ; mm\nG90 ; absolute positioning\nM83 ; relative extruder\nG28 ; home all axes\nM140 S{bed_temp}\nM104 S{hotend_temp}\nM190 S{bed_temp}\nM109 S{hotend_temp}\nG92 E0\n".into(),
+            start_gcode: "G21 ; mm\nG90 ; absolute positioning\nM82 ; absolute extruder\nG28 ; home all axes\nM140 S{bed_temp}\nM104 S{hotend_temp}\nM190 S{bed_temp}\nM109 S{hotend_temp}\nG92 E0\n".into(),
             end_gcode: "M104 S0\nM140 S0\nG91\nG1 Z5 F600\nG90\nG1 X0 Y{bed_depth} F3000\nM84\n".into(),
         }
     }

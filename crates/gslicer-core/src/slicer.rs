@@ -393,6 +393,91 @@ impl Slicer {
         contours
     }
 
+    /// Simplifies a polyline or closed contour with Douglas-Peucker within `tolerance` mm.
+    ///
+    /// Removes redundant collinear points and sub-step triangle slivers while preserving
+    /// closed loops of at least 3 vertices.
+    ///
+    /// ```
+    /// use gslicer_core::{Polyline2D, Slicer, Vec2};
+    /// let mut sq = Polyline2D::new();
+    /// sq.closed = true;
+    /// sq.points = vec![
+    ///     Vec2::new(0.0, 0.0),
+    ///     Vec2::new(5.0, 0.005),
+    ///     Vec2::new(10.0, 0.0),
+    ///     Vec2::new(10.0, 10.0),
+    ///     Vec2::new(0.0, 10.0),
+    /// ];
+    /// let simplified = Slicer::simplify_contour(&sq, 0.025);
+    /// assert!(simplified.closed);
+    /// assert_eq!(simplified.points.len(), 4);
+    /// ```
+    pub fn simplify_contour(contour: &Polyline2D, tolerance: f64) -> Polyline2D {
+        let mut clean: Vec<Vec2> = Vec::with_capacity(contour.points.len());
+        for &pt in &contour.points {
+            if clean
+                .last()
+                .map(|prev| prev.distance_to(pt) > 1.0e-5)
+                .unwrap_or(true)
+            {
+                clean.push(pt);
+            }
+        }
+        if contour.closed && clean.len() >= 2 && clean[0].distance_to(*clean.last().unwrap()) <= 1.0e-5 {
+            clean.pop();
+        }
+
+        if tolerance <= 0.0 || clean.len() <= 3 {
+            if contour.closed && clean.len() < 3 {
+                return contour.clone();
+            }
+            return Polyline2D {
+                points: clean,
+                closed: contour.closed,
+            };
+        }
+
+        if !contour.closed {
+            return Polyline2D {
+                points: rdp_open(&clean, tolerance),
+                closed: false,
+            };
+        }
+
+        let mut far_idx = 1usize;
+        let mut far_dist = -1.0_f64;
+        for (idx, &pt) in clean.iter().enumerate().skip(1) {
+            let d = clean[0].distance_to(pt);
+            if d > far_dist {
+                far_dist = d;
+                far_idx = idx;
+            }
+        }
+
+        let chain1 = &clean[0..=far_idx];
+        let mut chain2 = Vec::with_capacity(clean.len() - far_idx + 1);
+        chain2.extend_from_slice(&clean[far_idx..]);
+        chain2.push(clean[0]);
+
+        let s1 = rdp_open(chain1, tolerance);
+        let s2 = rdp_open(&chain2, tolerance);
+        let mut merged = Vec::with_capacity(s1.len() + s2.len());
+        merged.extend_from_slice(&s1[..s1.len().saturating_sub(1)]);
+        merged.extend_from_slice(&s2[..s2.len().saturating_sub(1)]);
+
+        if merged.len() < 3 {
+            return Polyline2D {
+                points: clean,
+                closed: true,
+            };
+        }
+        Polyline2D {
+            points: merged,
+            closed: true,
+        }
+    }
+
     /// Offsets a closed contour inward by `distance` using clamped mitered bisectors.
     ///
     /// ```
@@ -576,7 +661,10 @@ impl Slicer {
                 segs.push(seg);
             }
         }
-        layer.contours = Self::stitch_contours(&segs, 1.0e-4);
+        layer.contours = Self::stitch_contours(&segs, 1.0e-4)
+            .into_iter()
+            .map(|c| Self::simplify_contour(&c, 0.025))
+            .collect();
 
         let is_hole: Vec<bool> = (0..layer.contours.len())
             .map(|i| {
@@ -937,6 +1025,52 @@ fn offset_contour_directed(
 
 fn rotate_vec2(p: Vec2, cos_a: f64, sin_a: f64) -> Vec2 {
     Vec2::new(p.x * cos_a - p.y * sin_a, p.x * sin_a + p.y * cos_a)
+}
+
+fn rdp_open(pts: &[Vec2], tolerance: f64) -> Vec<Vec2> {
+    if pts.len() <= 2 {
+        return pts.to_vec();
+    }
+    let mut keep = vec![false; pts.len()];
+    keep[0] = true;
+    keep[pts.len() - 1] = true;
+
+    let mut stack = vec![(0usize, pts.len() - 1)];
+    while let Some((start, end)) = stack.pop() {
+        if end <= start + 1 {
+            continue;
+        }
+        let a = pts[start];
+        let b = pts[end];
+        let mut max_d = -1.0_f64;
+        let mut max_idx = start;
+        for (idx, &p) in pts.iter().enumerate().take(end).skip(start + 1) {
+            let d = point_line_distance(p, a, b);
+            if d > max_d {
+                max_d = d;
+                max_idx = idx;
+            }
+        }
+        if max_d > tolerance {
+            keep[max_idx] = true;
+            stack.push((start, max_idx));
+            stack.push((max_idx, end));
+        }
+    }
+
+    pts.iter()
+        .enumerate()
+        .filter_map(|(i, &p)| keep[i].then_some(p))
+        .collect()
+}
+
+fn point_line_distance(p: Vec2, a: Vec2, b: Vec2) -> f64 {
+    let ab = b.sub(a);
+    let len = ab.length();
+    if len <= 1.0e-12 {
+        return p.distance_to(a);
+    }
+    ((p.x - a.x) * ab.y - (p.y - a.y) * ab.x).abs() / len
 }
 
 fn build_layer_toolpaths(layer: &mut SliceLayer) {

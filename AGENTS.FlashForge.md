@@ -170,19 +170,19 @@ All multi-byte integer fields in the **58-byte** (`0x00`–`0x39`) header are **
    - `M651` / `M652`: Case/exhaust fan ON / OFF.
 6. **Part Cooling Fan (`M106` / `M107`) is Binary & Unbuffered:**
    - Adventurer 3 hardware/firmware treats `M106` as **ON/OFF only** (ignoring `S<pwm>` duty cycle) and evaluates `M106`/`M107` at parse-time ahead of the motion planner queue.
-7. **Extrusion, Units, Comments:** `mm/min` feedrates, `M82` (or `M83` in third-party profiles) + `G92 E0`, `;` comments (keep verbose comments & `N` line numbers off), consistent `\r\n` (or `\n` inside `.gx`).
+7. **Extrusion, Units, Comments:** `mm/min` feedrates, `M82` (or `M83` **after** `G90`, because `G90` resets the extruder axis back to absolute mode) + `G92 E0`, `;` comments (keep verbose comments & `N` line numbers off), consistent `\r\n` (or `\n` inside `.gx`).
 
 #### Verified Adventurer 3 Lite Start & End G-Code
 
 ```gcode
 ; --- Adventurer 3 Lite Start G-Code ---
 M118 X30.00 Y30.00 Z20.00 T0 ; model bounding extents
-M83                          ; or M82 + G92 E0
 M140 S60 T0                  ; bed temp (integer)
 M104 S205 T0                 ; nozzle temp (integer)
 M104 S0 T1                   ; ensure T1 off
 M107                         ; part fan off
-G90                          ; absolute XYZ
+G90                          ; absolute XYZ (resets E mode; M82/M83 must follow G90)
+M82                          ; absolute extruder
 G28                          ; home axes
 M132 X Y Z A B               ; MANDATORY: reload EEPROM home offsets
 G1 Z50.00 F400               ; drop bed to safe clearance

@@ -105,6 +105,7 @@ impl FlashForge {
         p.bed_height = 150.0;
         p.origin_mode = OriginMode::Center;
         p.use_g1_for_travel = true;
+        p.relative_extrusion = false;
         p.dialect = "flashforge-gx".into();
         p.output_format = "gx".into();
         p.transport = "flashforge-tcp".into();
@@ -118,12 +119,12 @@ impl FlashForge {
         p.max_bed_temp = 100;
         p.start_gcode = concat!(
             "M118 X{bound_x} Y{bound_y} Z{bound_z} T0\n",
-            "M83\n",
             "M140 S{bed_temp} T0\n",
             "M104 S{hotend_temp} T0\n",
             "M104 S0 T1\n",
             "M107\n",
             "G90\n",
+            "M82\n",
             "G28\n",
             "M132 X Y Z A B\n",
             "G1 Z50.00 F400\n",

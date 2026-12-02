@@ -342,3 +342,114 @@ fn first_layer_speed_fan_delay_and_material_presets() {
     assert!(gcode_abs.contains("\nM107\n"));
     assert!(!gcode_abs.contains("M106"));
 }
+
+#[test]
+fn absolute_extrusion_m82_monotonic_retract_and_layer_reset() {
+    let cube = StlParser::build_unit_cube(20.0);
+    let mut profile = PrinterProfile::default();
+    profile.origin_mode = OriginMode::Center;
+
+    let mut settings = SliceSettings::default();
+    settings.layer_height = 1.0;
+    settings.first_layer_height = 1.0;
+
+    let layers = Slicer::slice_mesh(&cube, &settings);
+    assert_eq!(layers.len(), 20);
+    let gcode = GCodeEmitter::emit(&layers, &profile, &settings);
+
+    // G90 must precede M82 and G92 E0.
+    let g90_pos = gcode.find("G90").unwrap();
+    let m82_pos = gcode.rfind("M82").unwrap();
+    let g92_pos = gcode[m82_pos..].find("G92 E0").unwrap() + m82_pos;
+    assert!(g90_pos < m82_pos && m82_pos < g92_pos);
+
+    // Verify monotonic E within each layer, exact retract/de-retract, and per-layer G92 E0 resets.
+    let mut g92_count = 0usize;
+    let mut cur_e = 0.0_f64;
+    let mut retracted = false;
+    let mut pre_retract_e = 0.0_f64;
+    let mut body_started = false;
+
+    for raw in gcode.lines() {
+        let line = raw.split(';').next().unwrap_or("").trim();
+        if line == ";LAYER:0" || raw.starts_with(";LAYER:0") {
+            body_started = true;
+        }
+        if !body_started || line.is_empty() {
+            continue;
+        }
+        if line.starts_with("G92 ") {
+            g92_count += 1;
+            let e_tok = line.split_whitespace().find(|t| t.starts_with('E')).unwrap();
+            cur_e = e_tok[1..].parse::<f64>().unwrap();
+            continue;
+        }
+        if line.starts_with("G1 ") {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            let has_xy = parts.iter().any(|t| t.starts_with('X') || t.starts_with('Y'));
+            if let Some(e_tok) = parts.iter().find(|t| t.starts_with('E')) {
+                let next_e = e_tok[1..].parse::<f64>().unwrap();
+                if !has_xy {
+                    if !retracted {
+                        assert!(
+                            (next_e - (cur_e - settings.retract_length)).abs() < 1.0e-4,
+                            "Retract delta mismatch: cur={cur_e}, next={next_e}"
+                        );
+                        pre_retract_e = cur_e;
+                        retracted = true;
+                    } else {
+                        assert!(
+                            (next_e - pre_retract_e).abs() < 1.0e-4,
+                            "De-retract did not restore E: pre={pre_retract_e}, next={next_e}"
+                        );
+                        retracted = false;
+                    }
+                } else {
+                    assert!(!retracted, "Extrusion move while retracted");
+                    assert!(
+                        next_e > cur_e,
+                        "M82 extrusion E must advance monotonically: prev={cur_e}, next={next_e}"
+                    );
+                }
+                cur_e = next_e;
+            }
+        }
+    }
+    assert_eq!(g92_count, 19);
+
+    // Compare total extruded filament across M82 and M83 modes.
+    let est_m82 = GCodeEmitter::estimate_filament_mm(&gcode);
+    let mut rel_prof = profile;
+    rel_prof.relative_extrusion = true;
+    let gcode_m83 = GCodeEmitter::emit(&layers, &rel_prof, &settings);
+    let est_m83 = GCodeEmitter::estimate_filament_mm(&gcode_m83);
+    assert!(est_m82 > 100.0);
+    assert!(
+        (est_m82 - est_m83).abs() < 0.05,
+        "M82 ({est_m82}) and M83 ({est_m83}) filament totals diverged"
+    );
+}
+
+#[test]
+fn contour_simplification_removes_collinear_micro_segments() {
+    use std::f64::consts::PI;
+
+    // 720-vertex circle (radius 10 mm): chord deviation at 140 vertices is < 0.005 mm,
+    // so 0.025 mm tolerance should dramatically reduce vertex count while preserving area.
+    let mut circle = Polyline2D::new();
+    circle.closed = true;
+    let n = 720;
+    for i in 0..n {
+        let a = 2.0 * PI * (i as f64) / (n as f64);
+        circle.points.push(Vec2::new(10.0 * a.cos(), 10.0 * a.sin()));
+    }
+    let orig_area = circle.signed_area();
+    let simplified = Slicer::simplify_contour(&circle, 0.025);
+    assert!(simplified.closed);
+    assert!(
+        simplified.points.len() < 80,
+        "Expected simplified circle < 80 verts, got {}",
+        simplified.points.len()
+    );
+    assert!((simplified.signed_area() - orig_area).abs() / orig_area < 0.01);
+}
