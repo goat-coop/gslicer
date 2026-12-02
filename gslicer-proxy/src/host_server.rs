@@ -10,7 +10,8 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crate::http::{
-    build_http_response, build_ws_handshake_response, mime_type_for_path, HttpRequest,
+    build_http_headers, build_http_response, build_ws_handshake_response, mime_type_for_path,
+    HttpRequest,
 };
 use crate::state::{
     decode_channel_frame, encode_channel_frame, ChannelPurpose, ClientMessage, PrinterEntry,
@@ -201,33 +202,46 @@ fn serve_static_http(stream: &mut TcpStream, clean_path: &str, web_dir: &Path, w
     let target_file = if clean_path == "/" {
         Some(web_dir.join("index.html"))
     } else if clean_path == "/gslicer.wasm" {
-        Some(wasm_path.to_path_buf())
+        if wasm_path.is_file() {
+            Some(wasm_path.to_path_buf())
+        } else {
+            Some(web_dir.join("gslicer.wasm"))
+        }
     } else {
         resolve_safe_static_path(web_dir, clean_path)
     };
 
-    let Some(file_path) = target_file else {
-        let resp = build_http_response(404, "Not Found", "text/plain; charset=utf-8", b"Not Found");
-        let _ = stream.write_all(&resp);
-        return;
-    };
-
-    match std::fs::read(&file_path) {
-        Ok(bytes) => {
+    if let Some(file_path) = target_file {
+        if let Ok(bytes) = std::fs::read(&file_path) {
             let mime = if clean_path == "/" {
                 "text/html; charset=utf-8"
             } else {
                 mime_type_for_path(clean_path)
             };
-            let resp = build_http_response(200, "OK", mime, &bytes);
-            let _ = stream.write_all(&resp);
-        }
-        Err(_) => {
-            let resp =
-                build_http_response(404, "Not Found", "text/plain; charset=utf-8", b"Not Found");
-            let _ = stream.write_all(&resp);
+            let headers = build_http_headers(200, "OK", mime, bytes.len(), None);
+            if stream.write_all(&headers).is_ok() {
+                let _ = stream.write_all(&bytes);
+            }
+            return;
         }
     }
+
+    if let Some(asset) = crate::assets::lookup(clean_path) {
+        let headers = build_http_headers(
+            200,
+            "OK",
+            asset.content_type,
+            asset.bytes.len(),
+            asset.gzip.then_some("gzip"),
+        );
+        if stream.write_all(&headers).is_ok() {
+            let _ = stream.write_all(asset.bytes);
+        }
+        return;
+    }
+
+    let resp = build_http_response(404, "Not Found", "text/plain; charset=utf-8", b"Not Found");
+    let _ = stream.write_all(&resp);
 }
 
 fn resolve_safe_static_path(web_dir: &Path, clean_path: &str) -> Option<PathBuf> {

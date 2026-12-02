@@ -10,7 +10,9 @@ use core::ops::{Deref, DerefMut};
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
-use crate::http::{build_http_response, build_ws_handshake_response, HttpRequest};
+use crate::http::{
+    build_http_headers, build_http_response, build_ws_handshake_response, HttpRequest,
+};
 use crate::state::{
     decode_channel_frame, encode_channel_frame, ChannelPurpose, ClientMessage, NewPrinterConfig,
     PrinterEntry, ProxyStateHub, ServerMessage,
@@ -532,13 +534,37 @@ fn handle_freertos_connection(stream: &mut LwipStream) {
         }
     };
 
-    if !req.is_websocket_upgrade || req.path.split('?').next() != Some("/ws") {
-        let resp = build_http_response(
-            200,
-            "OK",
-            "application/json; charset=utf-8",
-            b"{\"service\":\"gslicer-proxy\",\"ws\":\"/ws\"}",
-        );
+    let clean_path = req.path.split(['?', '#']).next().unwrap_or("/");
+    if !req.is_websocket_upgrade || clean_path != "/ws" {
+        if clean_path == "/health" {
+            let resp = build_http_response(
+                200,
+                "OK",
+                "application/json; charset=utf-8",
+                b"{\"service\":\"gslicer-proxy\",\"ws\":\"/ws\"}",
+            );
+            let _ = stream.write_all(&resp);
+            return;
+        }
+        if let Some(asset) = crate::assets::lookup(clean_path) {
+            let headers = build_http_headers(
+                200,
+                "OK",
+                asset.content_type,
+                asset.bytes.len(),
+                asset.gzip.then_some("gzip"),
+            );
+            if stream.write_all(&headers).is_err() {
+                return;
+            }
+            for chunk in asset.bytes.chunks(1460) {
+                if stream.write_all(chunk).is_err() {
+                    return;
+                }
+            }
+            return;
+        }
+        let resp = build_http_response(404, "Not Found", "text/plain; charset=utf-8", b"Not Found");
         let _ = stream.write_all(&resp);
         return;
     }

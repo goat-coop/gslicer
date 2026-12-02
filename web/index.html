@@ -45,6 +45,10 @@
                     <input id="chk-show-mesh" type="checkbox" checked>
                     <span>Show Mesh</span>
                 </label>
+                <label class="hud-toggle">
+                    <input id="chk-show-travel" type="checkbox">
+                    <span>Show Travel</span>
+                </label>
                 <button id="btn-reset-cam" class="btn btn-sm btn-secondary" type="button">Reset Camera</button>
             </div>
 
@@ -53,6 +57,12 @@
                     <span id="hud-layers">Layers: —</span>
                     <span id="hud-filament">Filament: —</span>
                     <span id="hud-time">Est. Time: —</span>
+                </div>
+                <div class="toolpath-legend" aria-label="Toolpath color legend">
+                    <span class="legend-item"><i class="legend-dot" style="background:#ff8c1a"></i>Perimeter</span>
+                    <span class="legend-item"><i class="legend-dot" style="background:#33d9f2"></i>Infill</span>
+                    <span class="legend-item"><i class="legend-dot" style="background:#59eb73"></i>Support</span>
+                    <span class="legend-item"><i class="legend-dot" style="background:#73738c"></i>Travel</span>
                 </div>
                 <div class="layer-scrubber">
                     <label for="layer-slider">Layer</label>
@@ -146,11 +156,23 @@
                         <span>Bed Temp (°C)</span>
                         <input id="set-bed-temp" type="number" step="5" min="0" max="130" value="60">
                     </label>
+                    <label class="setting-field">
+                        <span>Support</span>
+                        <select id="set-support-type">
+                            <option value="none" selected>None</option>
+                            <option value="normal">Normal</option>
+                            <option value="tree">Tree</option>
+                        </select>
+                    </label>
+                    <label class="setting-field">
+                        <span>Overhang (°)</span>
+                        <input id="set-support-angle" type="number" step="5" min="15" max="80" value="45">
+                    </label>
                 </div>
             </section>
         </aside>
     </main>
 
-    <script type="module" src="/app.js"></script>
+    <script type="module" src="/boot.js"></script>
 </body>
 </html>

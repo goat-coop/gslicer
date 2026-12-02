@@ -208,6 +208,20 @@ fn static_http_serving_and_404() {
     let (head_traversal, _) = http_get(addr, "/../gslicer.wasm");
     assert!(head_traversal.starts_with("HTTP/1.1 404 Not Found"));
 
+    // Embedded fallback serves /boot.js and /style.css even when absent from TempAssets.
+    let (head_boot, body_boot) = http_get(addr, "/boot.js");
+    assert!(head_boot.starts_with("HTTP/1.1 200 OK"));
+    assert!(head_boot.contains("application/javascript"));
+    assert!(!body_boot.is_empty());
+
+    let (head_style, body_style) = http_get(addr, "/style.css");
+    assert!(head_style.starts_with("HTTP/1.1 200 OK"));
+    assert!(head_style.contains("text/css"));
+    assert!(!body_style.is_empty());
+
+    let embedded_boot = gslicer_proxy::assets::lookup("/boot.js").unwrap();
+    assert!(!embedded_boot.bytes.is_empty());
+
     server.shutdown();
 }
 

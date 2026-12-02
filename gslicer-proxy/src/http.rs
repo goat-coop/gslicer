@@ -165,6 +165,36 @@ pub fn mime_type_for_path(path: &str) -> &'static str {
     }
 }
 
+/// Builds HTTP/1.1 response headers with `Content-Type`, `Content-Length`, and optional `Content-Encoding`.
+///
+/// # Examples
+///
+/// ```
+/// use gslicer_proxy::http::build_http_headers;
+///
+/// let hdr = build_http_headers(200, "OK", "application/wasm", 123, Some("gzip"));
+/// let text = core::str::from_utf8(&hdr).unwrap();
+/// assert!(text.contains("Content-Encoding: gzip\r\n"));
+/// assert!(text.contains("Content-Length: 123\r\n"));
+/// assert!(text.ends_with("\r\n\r\n"));
+/// ```
+pub fn build_http_headers(
+    status: u16,
+    reason: &str,
+    content_type: &str,
+    content_len: usize,
+    content_encoding: Option<&str>,
+) -> Vec<u8> {
+    let mut header = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {content_len}\r\n"
+    );
+    if let Some(enc) = content_encoding {
+        header.push_str(&format!("Content-Encoding: {enc}\r\n"));
+    }
+    header.push_str("Connection: close\r\nCache-Control: no-cache\r\n\r\n");
+    header.into_bytes()
+}
+
 /// Builds a complete HTTP/1.1 response with `Content-Type` and `Content-Length`.
 ///
 /// # Examples
@@ -184,12 +214,7 @@ pub fn build_http_response(
     content_type: &str,
     body: &[u8],
 ) -> Vec<u8> {
-    let header = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-cache\r\n\r\n",
-        body.len()
-    );
-    let mut out = Vec::with_capacity(header.len() + body.len());
-    out.extend_from_slice(header.as_bytes());
+    let mut out = build_http_headers(status, reason, content_type, body.len(), None);
     out.extend_from_slice(body);
     out
 }

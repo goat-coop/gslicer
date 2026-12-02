@@ -1,0 +1,1804 @@
+//! Pure-Rust GSlicer browser frontend controller: DOM state, live slicing, WebSocket proxy, and driver sessions.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+
+use gslicer_core::{
+    DriverAction, PrinterModelInfo, PrinterProfile, PrinterStatus, SliceLayer, SliceSettings,
+    SupportType,
+};
+use gslicer_drivers::{FlashForgeOp, FlashForgeSession};
+use serde::{Deserialize, Serialize};
+
+use crate::host::{
+    FrontendHost, TAG_BG_POLL, TAG_POST_UPLOAD_POLL, TAG_PUMP_UPLOAD, TAG_TOAST_HIDE,
+    TAG_WS_RECONNECT,
+};
+use crate::viewport::ViewportState;
+use crate::{MeshLoadOpts, PackageJobRequest, WasmRuntime};
+
+const BG_POLL_INTERVAL_MS: i32 = 4000;
+const WS_RECONNECT_MS: i32 = 2500;
+const WS_BACKPRESSURE_BYTES: u32 = 262_144;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+enum PrinterPhaseView {
+    Ready,
+    Uploading {
+        percent: u8,
+        bytes_sent: u64,
+        total_bytes: u64,
+        filename: String,
+    },
+    Printing {
+        percent: u8,
+        progress_bytes: u64,
+        total_bytes: u64,
+        filename: String,
+    },
+    DoneNeedsClear {
+        filename: String,
+    },
+    Error {
+        message: String,
+    },
+}
+
+impl Default for PrinterPhaseView {
+    fn default() -> Self {
+        Self::Ready
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct PrinterEntryView {
+    id: String,
+    name: String,
+    model: String,
+    driver_id: String,
+    host: String,
+    port: u16,
+    #[serde(default)]
+    phase: PrinterPhaseView,
+    #[serde(default)]
+    nozzle_temp: i32,
+    #[serde(default)]
+    nozzle_target: i32,
+    #[serde(default)]
+    bed_temp: i32,
+    #[serde(default)]
+    bed_target: i32,
+    #[serde(default)]
+    active_file: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum WsServerMsg {
+    PrintersSnapshot {
+        #[serde(default)]
+        printers: Vec<PrinterEntryView>,
+    },
+    PrinterStatus {
+        printer: Option<PrinterEntryView>,
+    },
+    ChannelOpened {
+        channel_id: u16,
+    },
+    ChannelClosed {
+        channel_id: u16,
+        #[serde(default)]
+        reason: String,
+    },
+    ChannelError {
+        channel_id: u16,
+        #[serde(default)]
+        message: String,
+    },
+    Error {
+        #[serde(default)]
+        message: String,
+    },
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum WsClientMsg<'a> {
+    ListPrinters,
+    RegisterPrinter {
+        printer: NewPrinterPayload<'a>,
+    },
+    RemovePrinter {
+        printer_id: &'a str,
+    },
+    OpenChannel {
+        channel_id: u16,
+        printer_id: &'a str,
+        purpose: &'a str,
+        filename: &'a str,
+        total_bytes: u64,
+    },
+    CloseChannel {
+        channel_id: u16,
+    },
+    ReportStatus {
+        printer_id: &'a str,
+        machine_status: &'a str,
+        current_file: &'a str,
+        nozzle_temp: i32,
+        nozzle_target: i32,
+        bed_temp: i32,
+        bed_target: i32,
+        progress_bytes: u64,
+        total_bytes: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<&'a str>,
+    },
+    ClearBed {
+        printer_id: &'a str,
+    },
+    ClearError {
+        printer_id: &'a str,
+    },
+}
+
+#[derive(Debug, Serialize)]
+struct NewPrinterPayload<'a> {
+    id: &'a str,
+    name: &'a str,
+    model: &'a str,
+    driver_id: &'a str,
+    host: &'a str,
+    port: u16,
+}
+
+#[derive(Debug, Clone)]
+enum ChannelOpSpec {
+    Control(&'static str),
+    Upload {
+        filename: String,
+        data: Vec<u8>,
+        start_after: bool,
+    },
+}
+
+struct ActiveChannel {
+    printer_id: String,
+    printer_name: String,
+    op_label: String,
+    silent_error: bool,
+    start_after: bool,
+    op_kind: &'static str,
+    op_spec: ChannelOpSpec,
+    session: Option<FlashForgeSession>,
+}
+
+/// Pure-Rust controller managing all GSlicer browser UI, slicing loop, WebGL viewport, and proxy protocol.
+///
+/// ```
+/// use gslicer_wasm::app::FrontendApp;
+/// use gslicer_wasm::host::MockHost;
+///
+/// let mut host = MockHost::default();
+/// let mut app = FrontendApp::new();
+/// app.init(&mut host);
+/// assert_eq!(host.texts.get("wasm-status").map(String::as_str), Some("WASM: Ready"));
+/// assert_eq!(host.ws_connects, 1);
+/// ```
+pub struct FrontendApp {
+    pub runtime: WasmRuntime,
+    pub viewport: ViewportState,
+    models: Vec<PrinterModelInfo>,
+    printers: Vec<PrinterEntryView>,
+    selected_printer_id: Option<String>,
+    active_profile: Option<PrinterProfile>,
+    active_profile_key: String,
+    mesh_loaded: bool,
+    mesh_name: String,
+    slicing: bool,
+    slice_total_layers: usize,
+    slice_rendered_layers: usize,
+    slice_include_travel: bool,
+    slice_pending_settings: Option<SliceSettings>,
+    sliced_layers: usize,
+    sliced_settings: Option<SliceSettings>,
+    ws_connected: bool,
+    next_channel_id: u16,
+    channels: BTreeMap<u16, ActiveChannel>,
+    busy_printers: BTreeSet<String>,
+    toast_deadline_ms: f64,
+    add_form_open: bool,
+    show_mesh_pref: bool,
+    show_travel_pref: bool,
+}
+
+impl Default for FrontendApp {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FrontendApp {
+    /// Creates an uninitialized frontend controller.
+    pub fn new() -> Self {
+        Self {
+            runtime: WasmRuntime::new(),
+            viewport: ViewportState::new(),
+            models: Vec::new(),
+            printers: Vec::new(),
+            selected_printer_id: None,
+            active_profile: None,
+            active_profile_key: String::new(),
+            mesh_loaded: false,
+            mesh_name: "model".into(),
+            slicing: false,
+            slice_total_layers: 0,
+            slice_rendered_layers: 0,
+            slice_include_travel: false,
+            slice_pending_settings: None,
+            sliced_layers: 0,
+            sliced_settings: None,
+            ws_connected: false,
+            next_channel_id: 1,
+            channels: BTreeMap::new(),
+            busy_printers: BTreeSet::new(),
+            toast_deadline_ms: 0.0,
+            add_form_open: false,
+            show_mesh_pref: true,
+            show_travel_pref: false,
+        }
+    }
+
+    /// Initializes the UI, populates printer models, starts WebSocket connection, and schedules background polling.
+    pub fn init(&mut self, host: &mut impl FrontendHost) {
+        self.models = self.runtime.registry.supported_models();
+        self.show_mesh_pref = true;
+        self.show_travel_pref = host.dom_get_checked("chk-show-travel");
+
+        host.dom_set_text("wasm-status", "WASM: Ready");
+        host.dom_set_class_name("wasm-status", "pill pill-ok");
+        host.dom_set_text("ws-status", "Proxy: Connecting");
+        host.dom_set_class_name("ws-status", "pill pill-warn");
+
+        self.populate_models_dropdown(host);
+        self.viewport.init_bed(host);
+        self.sync_active_profile_from_printer(host, None);
+        self.render_printers(host);
+        self.sync_controls(host);
+        host.ws_connect();
+        host.set_timeout(TAG_BG_POLL, BG_POLL_INTERVAL_MS);
+        self.viewport.render_if_needed(host);
+    }
+
+    /// Handles button click events by DOM element ID.
+    pub fn on_click(&mut self, host: &mut impl FrontendHost, id: &str) {
+        match id {
+            "btn-demo-cube" => self.load_demo_cube(host),
+            "btn-slice" => self.start_slice(host),
+            "btn-download" => self.download_job(host),
+            "btn-upload-print" => self.start_upload(host, true),
+            "btn-upload-only" => self.start_upload(host, false),
+            "btn-reset-cam" => self.viewport.reset_camera(host),
+            "btn-toggle-add" => {
+                self.add_form_open = !self.add_form_open;
+                host.dom_toggle_class("add-printer-form", "hidden", !self.add_form_open);
+            }
+            "btn-cancel-add" => {
+                self.add_form_open = false;
+                host.dom_toggle_class("add-printer-form", "hidden", true);
+            }
+            "btn-poll-status" => {
+                self.start_control_op(host, "fetch_status", "Poll Status", false)
+            }
+            "btn-pause" => self.start_control_op(host, "pause", "Pause", false),
+            "btn-resume" => self.start_control_op(host, "resume", "Resume", false),
+            "btn-cancel-print" => self.start_control_op(host, "cancel", "Cancel", false),
+            "btn-remove-printer" => {
+                if !self.ws_connected {
+                    return;
+                }
+                if let Some(pid) = self.selected_printer_id.clone() {
+                    self.send_ws_json(host, &WsClientMsg::RemovePrinter { printer_id: &pid });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Handles input/change events on checkboxes, sliders, and selects.
+    pub fn on_input(&mut self, host: &mut impl FrontendHost, id: &str) {
+        match id {
+            "chk-show-mesh" => {
+                self.show_mesh_pref = host.dom_get_checked("chk-show-mesh");
+                if !self.slicing {
+                    self.viewport.set_show_mesh(host, self.show_mesh_pref);
+                }
+            }
+            "chk-show-travel" => {
+                self.show_travel_pref = host.dom_get_checked("chk-show-travel");
+                if !self.slicing {
+                    self.refresh_toolpath_preview(host);
+                }
+            }
+            "layer-slider" => {
+                if !self.slicing {
+                    self.refresh_toolpath_preview(host);
+                }
+            }
+            "add-model" => {
+                let model_id = host.dom_get_value("add-model");
+                if let Some(m) = self.models.iter().find(|m| m.model_id == model_id) {
+                    host.dom_set_value("add-port", &m.default_port.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Handles submitting the Add Printer form.
+    pub fn on_submit_add_printer(&mut self, host: &mut impl FrontendHost) {
+        if !self.ws_connected {
+            self.show_toast(host, "Cannot register printer while proxy is offline", true, 3500);
+            return;
+        }
+        let model_id = host.dom_get_value("add-model");
+        let name = host.dom_get_value("add-name").trim().to_string();
+        let host_ip = host.dom_get_value("add-host").trim().to_string();
+        let port_raw = host.dom_get_value("add-port");
+        let port = port_raw.trim().parse::<u16>().unwrap_or(0);
+
+        let Some(model) = self.models.iter().find(|m| m.model_id == model_id).cloned() else {
+            return;
+        };
+        if name.is_empty() {
+            return;
+        }
+
+        let slug = slugify(&name);
+        let stamp = (host.now_ms().max(0.0) as u64) % 1_000_000;
+        let id = format!("{slug}-{stamp:x}");
+
+        let ok = self.send_ws_json(
+            host,
+            &WsClientMsg::RegisterPrinter {
+                printer: NewPrinterPayload {
+                    id: &id,
+                    name: &name,
+                    model: &model.model_id,
+                    driver_id: &model.driver_id,
+                    host: &host_ip,
+                    port,
+                },
+            },
+        );
+        if ok {
+            self.selected_printer_id = Some(id);
+            host.dom_set_value("add-name", "");
+            host.dom_set_value("add-host", "");
+            self.add_form_open = false;
+            host.dom_toggle_class("add-printer-form", "hidden", true);
+        }
+    }
+
+    /// Handles clicking a printer card (`select`), `clear-bed`, or `clear-error`.
+    pub fn on_printer_action(&mut self, host: &mut impl FrontendHost, action: &str, printer_id: &str) {
+        match action {
+            "select" => {
+                self.selected_printer_id = Some(printer_id.to_string());
+                let selected = self.selected_printer();
+                self.sync_active_profile_from_printer(host, selected.as_ref());
+                self.render_printers(host);
+                self.sync_controls(host);
+            }
+            "clear-bed" => {
+                if !self.ws_connected {
+                    self.show_toast(host, "Proxy WebSocket is not connected", true, 3500);
+                    return;
+                }
+                self.send_ws_json(host, &WsClientMsg::ClearBed { printer_id });
+            }
+            "clear-error" => {
+                if !self.ws_connected {
+                    self.show_toast(host, "Proxy WebSocket is not connected", true, 3500);
+                    return;
+                }
+                self.send_ws_json(host, &WsClientMsg::ClearError { printer_id });
+            }
+            _ => {}
+        }
+    }
+
+    /// Parses and displays an uploaded or dropped STL file on the bed.
+    pub fn load_stl(&mut self, host: &mut impl FrontendHost, name: &str, bytes: &[u8]) {
+        let opts = self.mesh_load_opts(name, 20.0);
+        match self.runtime.load_stl(bytes, &opts) {
+            Ok(stats) => {
+                self.upload_loaded_mesh(host, &stats.name, stats.triangle_count, &stats.bounds.min, &stats.bounds.max);
+            }
+            Err(err) => {
+                self.show_toast(host, &format!("Failed to load STL: {err}"), true, 3500);
+            }
+        }
+    }
+
+    /// Generates and displays the 20mm demo cube on the bed.
+    pub fn load_demo_cube(&mut self, host: &mut impl FrontendHost) {
+        let opts = self.mesh_load_opts("demo_cube", 20.0);
+        let stats = self.runtime.load_demo_cube(&opts);
+        self.upload_loaded_mesh(
+            host,
+            &stats.name,
+            stats.triangle_count,
+            &stats.bounds.min,
+            &stats.bounds.max,
+        );
+    }
+
+    /// Forwards pointer/wheel events into the 3D viewport.
+    pub fn on_pointer(
+        &mut self,
+        host: &mut impl FrontendHost,
+        kind: i32,
+        x: f64,
+        y: f64,
+        button: i32,
+        shift: bool,
+    ) {
+        self.viewport.on_pointer(host, kind, x, y, button, shift);
+    }
+
+    /// Marks the viewport dirty after canvas resize.
+    pub fn on_resize(&mut self, host: &mut impl FrontendHost) {
+        self.viewport.mark_dirty(host);
+    }
+
+    /// Runs one animation frame: advances live slicing (if active) and renders the 3D viewport.
+    pub fn on_frame(&mut self, host: &mut impl FrontendHost) {
+        if self.slicing {
+            let start = host.now_ms();
+            self.step_slicing_frame(host, start);
+        }
+        self.viewport.render_if_needed(host);
+    }
+
+    /// Dispatches scheduled browser timer callbacks by tag.
+    pub fn on_timeout(&mut self, host: &mut impl FrontendHost, tag: i32) {
+        match tag {
+            TAG_TOAST_HIDE => {
+                if host.now_ms() + 10.0 >= self.toast_deadline_ms {
+                    host.dom_toggle_class("toast-bar", "hidden", true);
+                }
+            }
+            TAG_WS_RECONNECT => {
+                if !self.ws_connected {
+                    host.dom_set_text("ws-status", "Proxy: Connecting");
+                    host.dom_set_class_name("ws-status", "pill pill-warn");
+                    host.ws_connect();
+                }
+            }
+            TAG_POST_UPLOAD_POLL => {
+                if let Some(p) = self.selected_printer() {
+                    if p.driver_id == "flashforge"
+                        && !p.host.is_empty()
+                        && p.port > 0
+                        && !self.busy_printers.contains(&p.id)
+                    {
+                        self.start_control_op(host, "fetch_status", "Poll Status", true);
+                    }
+                }
+            }
+            TAG_BG_POLL => {
+                if self.ws_connected {
+                    if let Some(p) = self.selected_printer() {
+                        let busy = self.busy_printers.contains(&p.id);
+                        let skip = matches!(
+                            p.phase,
+                            PrinterPhaseView::Uploading { .. } | PrinterPhaseView::Error { .. }
+                        );
+                        if p.driver_id == "flashforge"
+                            && !p.host.is_empty()
+                            && p.port > 0
+                            && !busy
+                            && !skip
+                        {
+                            self.start_control_op(host, "fetch_status", "Poll Status", true);
+                        }
+                    }
+                }
+                host.set_timeout(TAG_BG_POLL, BG_POLL_INTERVAL_MS);
+            }
+            TAG_PUMP_UPLOAD => {
+                let cids: Vec<u16> = self.channels.keys().copied().collect();
+                for cid in cids {
+                    if self.channels.contains_key(&cid) {
+                        self.pump_channel(host, cid);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Handles WebSocket connection opening.
+    pub fn on_ws_open(&mut self, host: &mut impl FrontendHost) {
+        self.ws_connected = true;
+        host.dom_set_text("ws-status", "Proxy: Connected");
+        host.dom_set_class_name("ws-status", "pill pill-ok");
+        self.send_ws_json(host, &WsClientMsg::ListPrinters);
+        self.sync_controls(host);
+    }
+
+    /// Handles WebSocket disconnection and schedules automatic reconnect.
+    pub fn on_ws_close(&mut self, host: &mut impl FrontendHost) {
+        self.ws_connected = false;
+        host.dom_set_text("ws-status", "Proxy: Offline");
+        host.dom_set_class_name("ws-status", "pill pill-err");
+
+        let cids: Vec<u16> = self.channels.keys().copied().collect();
+        for cid in cids {
+            if let Some(ch) = self.channels.remove(&cid) {
+                self.busy_printers.remove(&ch.printer_id);
+            }
+        }
+        self.sync_controls(host);
+        host.set_timeout(TAG_WS_RECONNECT, WS_RECONNECT_MS);
+    }
+
+    /// Handles incoming JSON control messages from the proxy WebSocket.
+    pub fn on_ws_text(&mut self, host: &mut impl FrontendHost, text: &str) {
+        let Ok(msg) = serde_json::from_str::<WsServerMsg>(text) else {
+            return;
+        };
+        match msg {
+            WsServerMsg::PrintersSnapshot { printers } => {
+                self.printers = printers;
+                let keep = self
+                    .selected_printer_id
+                    .as_ref()
+                    .is_some_and(|id| self.printers.iter().any(|p| &p.id == id));
+                if !keep {
+                    self.selected_printer_id = self.printers.first().map(|p| p.id.clone());
+                }
+                let selected = self.selected_printer();
+                self.sync_active_profile_from_printer(host, selected.as_ref());
+                self.render_printers(host);
+                self.sync_controls(host);
+            }
+            WsServerMsg::PrinterStatus { printer: Some(p) } => {
+                if let Some(existing) = self.printers.iter_mut().find(|cur| cur.id == p.id) {
+                    *existing = p.clone();
+                } else {
+                    self.printers.push(p.clone());
+                }
+                if self.selected_printer_id.is_none() {
+                    self.selected_printer_id = Some(p.id.clone());
+                }
+                if self.selected_printer_id.as_deref() == Some(&p.id) {
+                    self.sync_active_profile_from_printer(host, Some(&p));
+                }
+                self.render_printers(host);
+                self.sync_controls(host);
+            }
+            WsServerMsg::PrinterStatus { printer: None } => {}
+            WsServerMsg::ChannelOpened { channel_id } => {
+                self.activate_channel(host, channel_id);
+            }
+            WsServerMsg::ChannelClosed { channel_id, reason } => {
+                if let Some(ch) = self.channels.remove(&channel_id) {
+                    self.busy_printers.remove(&ch.printer_id);
+                    let err_msg = if reason.is_empty() {
+                        "Channel closed".to_string()
+                    } else {
+                        reason
+                    };
+                    if !ch.silent_error {
+                        self.report_error_to_proxy(host, &ch.printer_id, &err_msg);
+                        self.show_toast(host, &format!("{} failed: {err_msg}", ch.op_label), true, 3500);
+                    }
+                    self.sync_controls(host);
+                }
+            }
+            WsServerMsg::ChannelError {
+                channel_id,
+                message,
+            } => {
+                let msg_text = if message.is_empty() {
+                    "Channel error".to_string()
+                } else {
+                    message
+                };
+                if let Some(ch) = self.channels.remove(&channel_id) {
+                    self.busy_printers.remove(&ch.printer_id);
+                    if !ch.silent_error {
+                        self.report_error_to_proxy(host, &ch.printer_id, &msg_text);
+                        self.show_toast(
+                            host,
+                            &format!("{} failed: {msg_text}", ch.op_label),
+                            true,
+                            3500,
+                        );
+                    }
+                    self.sync_controls(host);
+                } else {
+                    self.show_toast(host, &msg_text, true, 3500);
+                }
+            }
+            WsServerMsg::Error { message } => {
+                if !message.is_empty() {
+                    self.show_toast(host, &message, true, 3500);
+                }
+            }
+        }
+    }
+
+    /// Handles incoming multiplexed binary channel frames `[channel_id: u16 BE][payload]`.
+    pub fn on_ws_binary(&mut self, host: &mut impl FrontendHost, bytes: &[u8]) {
+        if bytes.len() < 2 {
+            return;
+        }
+        let cid = u16::from_be_bytes([bytes[0], bytes[1]]);
+        let payload = &bytes[2..];
+        let Some(ch) = self.channels.get_mut(&cid) else {
+            return;
+        };
+        if let Some(session) = ch.session.as_mut() {
+            session.feed(payload);
+            self.pump_channel(host, cid);
+        }
+    }
+
+    fn upload_loaded_mesh(
+        &mut self,
+        host: &mut impl FrontendHost,
+        name: &str,
+        tri_count: usize,
+        bmin: &[f64; 3],
+        bmax: &[f64; 3],
+    ) {
+        self.mesh_loaded = true;
+        self.mesh_name = if name.is_empty() {
+            "model".into()
+        } else {
+            name.to_string()
+        };
+        if let Some(mesh) = &self.runtime.mesh {
+            let floats = mesh.to_vertex_normal_buffer();
+            self.viewport.set_mesh_floats(host, &floats);
+        }
+        let sx = bmax[0] - bmin[0];
+        let sy = bmax[1] - bmin[1];
+        let sz = bmax[2] - bmin[2];
+        host.dom_set_text(
+            "hud-model",
+            &format!(
+                "{} · {} tris · {sx:.1}×{sy:.1}×{sz:.1} mm",
+                self.mesh_name,
+                format_with_commas(tri_count)
+            ),
+        );
+        host.dom_toggle_class("hud-model", "muted", false);
+        self.clear_slice_preview(host);
+        self.viewport.render_if_needed(host);
+    }
+
+    fn clear_slice_preview(&mut self, host: &mut impl FrontendHost) {
+        self.sliced_layers = 0;
+        self.sliced_settings = None;
+        self.runtime.last_package = None;
+        self.viewport.set_toolpath_floats(host, &[]);
+        host.dom_set_attr("layer-slider", "min", "1");
+        host.dom_set_attr("layer-slider", "max", "1");
+        host.dom_set_value("layer-slider", "1");
+        host.dom_set_disabled("layer-slider", true);
+        host.dom_set_text("layer-label", "— / —");
+        host.dom_set_text("hud-layers", "Layers: —");
+        host.dom_set_text("hud-filament", "Filament: —");
+        host.dom_set_text("hud-time", "Est. Time: —");
+        self.sync_controls(host);
+    }
+
+    fn start_slice(&mut self, host: &mut impl FrontendHost) {
+        if !self.mesh_loaded || self.slicing {
+            return;
+        }
+        let settings = self.read_slice_settings(host);
+        let total = match self.runtime.slice_begin(&settings) {
+            Ok(n) => n.max(1),
+            Err(err) => {
+                self.show_toast(host, &format!("Slicing error: {err}"), true, 3500);
+                return;
+            }
+        };
+
+        self.slicing = true;
+        self.sliced_layers = 0;
+        self.sliced_settings = None;
+        self.runtime.last_package = None;
+        self.slice_total_layers = total;
+        self.slice_rendered_layers = 0;
+        self.slice_include_travel = host.dom_get_checked("chk-show-travel");
+        self.slice_pending_settings = Some(settings);
+
+        self.sync_controls(host);
+        self.viewport.set_toolpath_floats(host, &[]);
+        self.viewport.set_show_mesh(host, false);
+
+        host.dom_toggle_class("btn-slice", "btn-slicing", true);
+        host.dom_set_style("btn-slice", "--slice-progress", "0%");
+        host.dom_set_text("btn-slice", &format!("Slicing 0/{total}"));
+
+        host.dom_set_attr("layer-slider", "min", "1");
+        host.dom_set_attr("layer-slider", "max", &total.to_string());
+        host.dom_set_value("layer-slider", "1");
+        host.dom_set_disabled("layer-slider", true);
+        host.dom_set_text("layer-label", &format!("0 / {total}"));
+        host.dom_set_text("hud-layers", &format!("Layers: 0 / {total}"));
+        host.dom_set_text("hud-filament", "Filament: —");
+        host.dom_set_text("hud-time", "Est. Time: —");
+
+        self.viewport.mark_dirty(host);
+    }
+
+    fn step_slicing_frame(&mut self, host: &mut impl FrontendHost, frame_start_ms: f64) {
+        let total = self.slice_total_layers.max(1);
+        let step = loop {
+            match self.runtime.slice_step(2) {
+                Ok(step) => {
+                    if step.finished || host.now_ms() - frame_start_ms >= 10.0 {
+                        break step;
+                    }
+                }
+                Err(err) => {
+                    self.finish_slicing_cleanup(host);
+                    self.show_toast(host, &format!("Slicing error: {err}"), true, 3500);
+                    return;
+                }
+            }
+        };
+        let completed = step.completed_layers;
+        let finished = step.finished;
+
+        if completed > self.slice_rendered_layers {
+            let slice_layers: &[SliceLayer] = if let Some(job) = &self.runtime.slice_job {
+                job.layers()
+            } else {
+                &self.runtime.layers
+            };
+            let end = completed.min(slice_layers.len());
+            let start = self.slice_rendered_layers.min(end);
+            let mut delta = Vec::new();
+            for layer in &slice_layers[start..end] {
+                layer.append_to_line_buffer_filtered(&mut delta, self.slice_include_travel);
+            }
+            self.viewport.append_toolpath_floats(host, &delta);
+            self.slice_rendered_layers = end;
+        }
+
+        let rendered = self.slice_rendered_layers;
+        let pct = ((rendered as f64 / total as f64) * 100.0).min(100.0);
+        host.dom_set_text("btn-slice", &format!("Slicing {rendered}/{total}"));
+        host.dom_set_style("btn-slice", "--slice-progress", &format!("{pct:.1}%"));
+        host.dom_set_value("layer-slider", &rendered.max(1).to_string());
+        host.dom_set_text("layer-label", &format!("{rendered} / {total}"));
+        host.dom_set_text("hud-layers", &format!("Layers: {rendered} / {total}"));
+
+        if !finished {
+            host.request_frame();
+            return;
+        }
+
+        let settings = self.slice_pending_settings.take().unwrap_or_default();
+        self.sliced_layers = rendered;
+        self.sliced_settings = Some(settings.clone());
+        self.finish_slicing_cleanup(host);
+
+        if rendered > 0 {
+            host.dom_set_attr("layer-slider", "min", "1");
+            host.dom_set_attr("layer-slider", "max", &rendered.to_string());
+            host.dom_set_value("layer-slider", &rendered.to_string());
+            host.dom_set_disabled("layer-slider", false);
+            host.dom_set_text("layer-label", &format!("{rendered} / {rendered}"));
+
+            let profile = self.build_packaging_profile(host);
+            match self.runtime.package_job(PackageJobRequest {
+                profile,
+                settings,
+                filename: self.mesh_name.clone(),
+            }) {
+                Ok(pkg) => {
+                    host.dom_set_text("hud-layers", &format!("Layers: {}", pkg.layers));
+                    host.dom_set_text(
+                        "hud-filament",
+                        &format!("Filament: {:.1} mm", pkg.filament_mm),
+                    );
+                    host.dom_set_text(
+                        "hud-time",
+                        &format!("Est. Time: {}", format_duration(pkg.print_time_sec)),
+                    );
+                }
+                Err(err) => {
+                    self.show_toast(host, &format!("Packaging error: {err}"), true, 3500);
+                }
+            }
+        }
+        self.sync_controls(host);
+    }
+
+    fn finish_slicing_cleanup(&mut self, host: &mut impl FrontendHost) {
+        self.slicing = false;
+        self.viewport.set_show_mesh(host, self.show_mesh_pref);
+        host.dom_toggle_class("btn-slice", "btn-slicing", false);
+        host.dom_set_style("btn-slice", "--slice-progress", "");
+        host.dom_set_text("btn-slice", "Slice");
+        self.sync_controls(host);
+    }
+
+    fn refresh_toolpath_preview(&mut self, host: &mut impl FrontendHost) {
+        if self.sliced_layers == 0 {
+            return;
+        }
+        let raw = host.dom_get_value("layer-slider");
+        let parsed = raw.trim().parse::<usize>().unwrap_or(self.sliced_layers);
+        let layer_num = parsed.clamp(1, self.sliced_layers);
+        let include_travel = host.dom_get_checked("chk-show-travel");
+        self.show_travel_pref = include_travel;
+
+        let end = layer_num.min(self.runtime.layers.len());
+        let mut floats = Vec::new();
+        for layer in &self.runtime.layers[..end] {
+            layer.append_to_line_buffer_filtered(&mut floats, include_travel);
+        }
+        self.viewport.set_toolpath_floats(host, &floats);
+        host.dom_set_text("layer-label", &format!("{layer_num} / {}", self.sliced_layers));
+        self.viewport.render_if_needed(host);
+    }
+
+    fn download_job(&mut self, host: &mut impl FrontendHost) {
+        if self.sliced_layers == 0 {
+            self.show_toast(host, "Slice the model first", true, 3500);
+            return;
+        }
+        let settings = self
+            .sliced_settings
+            .clone()
+            .unwrap_or_else(|| self.read_slice_settings(host));
+        let profile = self.build_packaging_profile(host);
+        match self.runtime.package_job(PackageJobRequest {
+            profile,
+            settings,
+            filename: self.mesh_name.clone(),
+        }) {
+            Ok(pkg) => {
+                if let Some((name, bytes)) = &self.runtime.last_package {
+                    host.download_bytes(name, bytes);
+                } else {
+                    host.download_bytes(&pkg.filename, &self.runtime.last_binary);
+                }
+            }
+            Err(err) => {
+                self.show_toast(host, &format!("Download error: {err}"), true, 3500);
+            }
+        }
+    }
+
+    fn start_upload(&mut self, host: &mut impl FrontendHost, start_after: bool) {
+        let Some(printer) = self.selected_printer() else {
+            self.show_toast(host, "Select a printer first", true, 3500);
+            return;
+        };
+        if !self.ws_connected {
+            self.show_toast(host, "Proxy WebSocket is not connected", true, 3500);
+            return;
+        }
+        if self.busy_printers.contains(&printer.id) {
+            self.show_toast(
+                host,
+                &format!("Printer '{}' is busy with another command", printer.name),
+                true,
+                3500,
+            );
+            return;
+        }
+        if self.sliced_layers == 0 {
+            self.show_toast(host, "Slice the model first", true, 3500);
+            return;
+        }
+        let settings = self
+            .sliced_settings
+            .clone()
+            .unwrap_or_else(|| self.read_slice_settings(host));
+        let profile = self.build_packaging_profile(host);
+        if let Err(err) = self.runtime.package_job(PackageJobRequest {
+            profile,
+            settings,
+            filename: self.mesh_name.clone(),
+        }) {
+            self.show_toast(host, &format!("Upload failed: {err}"), true, 3500);
+            return;
+        }
+        let Some((filename, data)) = self.runtime.last_package.clone() else {
+            self.show_toast(host, "No packaged job available", true, 3500);
+            return;
+        };
+        let total_bytes = data.len() as u64;
+        let fname_ref = filename.clone();
+        self.open_channel_session(
+            host,
+            &printer,
+            "upload",
+            "Upload",
+            false,
+            start_after,
+            &fname_ref,
+            total_bytes,
+            ChannelOpSpec::Upload {
+                filename,
+                data,
+                start_after,
+            },
+        );
+    }
+
+    fn start_control_op(
+        &mut self,
+        host: &mut impl FrontendHost,
+        op: &'static str,
+        label: &str,
+        silent_error: bool,
+    ) {
+        let Some(printer) = self.selected_printer() else {
+            return;
+        };
+        if !self.ws_connected || self.busy_printers.contains(&printer.id) {
+            return;
+        }
+        self.open_channel_session(
+            host,
+            &printer,
+            "control",
+            label,
+            silent_error,
+            false,
+            "",
+            0,
+            ChannelOpSpec::Control(op),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_channel_session(
+        &mut self,
+        host: &mut impl FrontendHost,
+        printer: &PrinterEntryView,
+        purpose: &str,
+        op_label: &str,
+        silent_error: bool,
+        start_after: bool,
+        filename: &str,
+        total_bytes: u64,
+        op_spec: ChannelOpSpec,
+    ) {
+        let Some(cid) = self.alloc_channel_id() else {
+            self.show_toast(host, "Exhausted WebSocket channel IDs", true, 3500);
+            return;
+        };
+        let op_kind = match &op_spec {
+            ChannelOpSpec::Control(op) => *op,
+            ChannelOpSpec::Upload { .. } => "upload_last_package",
+        };
+        self.busy_printers.insert(printer.id.clone());
+        self.channels.insert(
+            cid,
+            ActiveChannel {
+                printer_id: printer.id.clone(),
+                printer_name: printer.name.clone(),
+                op_label: op_label.to_string(),
+                silent_error,
+                start_after,
+                op_kind,
+                op_spec,
+                session: None,
+            },
+        );
+        self.sync_controls(host);
+
+        let sent = self.send_ws_json(
+            host,
+            &WsClientMsg::OpenChannel {
+                channel_id: cid,
+                printer_id: &printer.id,
+                purpose,
+                filename,
+                total_bytes,
+            },
+        );
+        if !sent {
+            self.channels.remove(&cid);
+            self.busy_printers.remove(&printer.id);
+            self.sync_controls(host);
+        }
+    }
+
+    fn activate_channel(&mut self, host: &mut impl FrontendHost, cid: u16) {
+        let Some(ch) = self.channels.get_mut(&cid) else {
+            return;
+        };
+        let op = match &ch.op_spec {
+            ChannelOpSpec::Control("fetch_info") => FlashForgeOp::FetchInfo,
+            ChannelOpSpec::Control("fetch_status") => FlashForgeOp::FetchStatus,
+            ChannelOpSpec::Control("list_files") => FlashForgeOp::ListFiles,
+            ChannelOpSpec::Control("pause") => FlashForgeOp::Pause,
+            ChannelOpSpec::Control("resume") => FlashForgeOp::Resume,
+            ChannelOpSpec::Control("cancel") => FlashForgeOp::Cancel,
+            ChannelOpSpec::Upload {
+                filename,
+                data,
+                start_after,
+            } => FlashForgeOp::Upload {
+                filename: filename.clone(),
+                data: data.clone(),
+                start_after: *start_after,
+            },
+            ChannelOpSpec::Control(other) => {
+                let err_msg = format!("Unknown operation: {other}");
+                let pid = ch.printer_id.clone();
+                let silent = ch.silent_error;
+                self.channels.remove(&cid);
+                self.busy_printers.remove(&pid);
+                if !silent {
+                    self.show_toast(host, &err_msg, true, 3500);
+                }
+                self.sync_controls(host);
+                return;
+            }
+        };
+        ch.session = Some(FlashForgeSession::new(op));
+        self.pump_channel(host, cid);
+    }
+
+    fn pump_channel(&mut self, host: &mut impl FrontendHost, cid: u16) {
+        let mut send_count = 0usize;
+        loop {
+            let action = {
+                let Some(ch) = self.channels.get_mut(&cid) else {
+                    return;
+                };
+                let Some(session) = ch.session.as_mut() else {
+                    return;
+                };
+                session.poll()
+            };
+
+            match action {
+                DriverAction::SendBytes { bytes, .. } => {
+                    let mut frame = Vec::with_capacity(2 + bytes.len());
+                    frame.extend_from_slice(&cid.to_be_bytes());
+                    frame.extend_from_slice(&bytes);
+                    if !host.ws_send_binary(&frame) {
+                        self.close_channel(host, cid, Some("Proxy WebSocket disconnected"));
+                        return;
+                    }
+                    send_count += 1;
+                    if host.ws_buffered_amount() > WS_BACKPRESSURE_BYTES || send_count >= 8 {
+                        host.set_timeout(TAG_PUMP_UPLOAD, 0);
+                        return;
+                    }
+                }
+                DriverAction::NeedInput => return,
+                DriverAction::Progress { .. } => {}
+                DriverAction::Status { status } => {
+                    if let Some(ch) = self.channels.get(&cid) {
+                        let pid = ch.printer_id.clone();
+                        self.report_printer_status(host, &pid, &status);
+                    }
+                }
+                DriverAction::Info { info } => {
+                    if let Some(ch) = self.channels.get(&cid) {
+                        let model = if info.machine_type.is_empty() {
+                            "Connected"
+                        } else {
+                            &info.machine_type
+                        };
+                        let name = ch.printer_name.clone();
+                        self.show_toast(host, &format!("{name}: {model}"), false, 3500);
+                    }
+                }
+                DriverAction::Files { files } => {
+                    if let Some(ch) = self.channels.get(&cid) {
+                        let name = ch.printer_name.clone();
+                        self.show_toast(
+                            host,
+                            &format!("{name}: {} files on storage", files.len()),
+                            false,
+                            3500,
+                        );
+                    }
+                }
+                DriverAction::Done { message, .. } => {
+                    let Some(ch) = self.channels.remove(&cid) else {
+                        return;
+                    };
+                    self.busy_printers.remove(&ch.printer_id);
+                    self.send_ws_json(host, &WsClientMsg::CloseChannel { channel_id: cid });
+                    self.sync_controls(host);
+
+                    if ch.op_kind == "upload_last_package" {
+                        let toast = if message.is_empty() {
+                            "Upload complete".to_string()
+                        } else {
+                            message
+                        };
+                        self.show_toast(host, &toast, false, 3500);
+                        if ch.start_after {
+                            host.set_timeout(TAG_POST_UPLOAD_POLL, 600);
+                        }
+                    } else if ch.op_kind != "fetch_status" {
+                        let toast = if message.is_empty() {
+                            format!("{} sent", ch.op_label)
+                        } else {
+                            message
+                        };
+                        self.show_toast(host, &toast, false, 3500);
+                        self.start_control_op(host, "fetch_status", "Poll Status", true);
+                    }
+                    return;
+                }
+                DriverAction::Error { message } => {
+                    self.close_channel(host, cid, Some(&message));
+                    return;
+                }
+            }
+        }
+    }
+
+    fn close_channel(&mut self, host: &mut impl FrontendHost, cid: u16, err_msg: Option<&str>) {
+        if let Some(ch) = self.channels.remove(&cid) {
+            self.busy_printers.remove(&ch.printer_id);
+            self.send_ws_json(host, &WsClientMsg::CloseChannel { channel_id: cid });
+            if let Some(msg) = err_msg {
+                if !ch.silent_error {
+                    self.report_error_to_proxy(host, &ch.printer_id, msg);
+                    self.show_toast(host, &format!("{} failed: {msg}", ch.op_label), true, 3500);
+                }
+            }
+            self.sync_controls(host);
+        }
+    }
+
+    fn report_printer_status(
+        &mut self,
+        host: &mut impl FrontendHost,
+        printer_id: &str,
+        status: &PrinterStatus,
+    ) {
+        self.send_ws_json(
+            host,
+            &WsClientMsg::ReportStatus {
+                printer_id,
+                machine_status: &status.machine_status,
+                current_file: &status.current_file,
+                nozzle_temp: status.nozzle_temp,
+                nozzle_target: status.nozzle_target,
+                bed_temp: status.bed_temp,
+                bed_target: status.bed_target,
+                progress_bytes: status.progress_bytes,
+                total_bytes: status.total_bytes,
+                error: None,
+            },
+        );
+    }
+
+    fn report_error_to_proxy(&mut self, host: &mut impl FrontendHost, printer_id: &str, err: &str) {
+        self.send_ws_json(
+            host,
+            &WsClientMsg::ReportStatus {
+                printer_id,
+                machine_status: "",
+                current_file: "",
+                nozzle_temp: 0,
+                nozzle_target: 0,
+                bed_temp: 0,
+                bed_target: 0,
+                progress_bytes: 0,
+                total_bytes: 0,
+                error: Some(err),
+            },
+        );
+    }
+
+    fn alloc_channel_id(&mut self) -> Option<u16> {
+        for _ in 0..65535 {
+            let cid = self.next_channel_id;
+            self.next_channel_id = if self.next_channel_id == u16::MAX {
+                1
+            } else {
+                self.next_channel_id + 1
+            };
+            if !self.channels.contains_key(&cid) {
+                return Some(cid);
+            }
+        }
+        None
+    }
+
+    fn send_ws_json<T: Serialize>(&self, host: &mut impl FrontendHost, msg: &T) -> bool {
+        if !self.ws_connected {
+            return false;
+        }
+        let Ok(json) = serde_json::to_string(msg) else {
+            return false;
+        };
+        host.ws_send_text(&json)
+    }
+
+    fn populate_models_dropdown(&self, host: &mut impl FrontendHost) {
+        let mut html = String::new();
+        for m in &self.models {
+            let _ = write!(
+                html,
+                "<option value=\"{}\">{} — {}</option>",
+                escape_html(&m.model_id),
+                escape_html(&m.manufacturer),
+                escape_html(&m.display_name)
+            );
+        }
+        host.dom_set_html("add-model", &html);
+
+        let default = self
+            .models
+            .iter()
+            .find(|m| m.model_id == "flashforge-adventurer-3-lite")
+            .or_else(|| self.models.first());
+        if let Some(m) = default {
+            host.dom_set_value("add-model", &m.model_id);
+            host.dom_set_value("add-port", &m.default_port.to_string());
+        }
+    }
+
+    fn sync_active_profile_from_printer(
+        &mut self,
+        host: &mut impl FrontendHost,
+        printer: Option<&PrinterEntryView>,
+    ) {
+        let key = match printer {
+            Some(p) => format!("{}|{}|{}|{}|{}", p.id, p.model, p.driver_id, p.host, p.port),
+            None => "default".into(),
+        };
+        if key == self.active_profile_key && self.active_profile.is_some() {
+            return;
+        }
+
+        let target_model = printer
+            .and_then(|p| {
+                self.models
+                    .iter()
+                    .find(|m| m.model_id == p.model)
+                    .map(|m| m.model_id.as_str())
+                    .or_else(|| {
+                        self.models
+                            .iter()
+                            .find(|m| m.driver_id == p.driver_id)
+                            .map(|m| m.model_id.as_str())
+                    })
+            })
+            .or_else(|| {
+                self.models
+                    .iter()
+                    .find(|m| m.model_id == "flashforge-adventurer-3-lite")
+                    .map(|m| m.model_id.as_str())
+            })
+            .or_else(|| self.models.first().map(|m| m.model_id.as_str()))
+            .unwrap_or("reprap-generic");
+
+        let req_id = printer.map(|p| p.id.as_str()).unwrap_or("local");
+        let req_name = printer.map(|p| p.name.as_str()).unwrap_or("");
+        let req_host = printer.map(|p| p.host.as_str()).unwrap_or("");
+        let req_port = printer.map(|p| p.port).unwrap_or(0);
+
+        match self
+            .runtime
+            .registry
+            .create_profile(target_model, req_id, req_name, req_host, req_port)
+        {
+            Ok(profile) => {
+                self.active_profile_key = key;
+                let center = profile.uses_center_origin();
+                let origin_label = if center { "Center" } else { "Corner" };
+                host.dom_set_text(
+                    "hud-bed",
+                    &format!(
+                        "Bed: {} × {} × {} mm · {origin_label}",
+                        profile.bed_width, profile.bed_depth, profile.bed_height
+                    ),
+                );
+                self.viewport.set_bed(
+                    host,
+                    profile.bed_width,
+                    profile.bed_depth,
+                    profile.bed_height,
+                    center,
+                );
+                self.active_profile = Some(profile);
+
+                if self.mesh_loaded {
+                    let opts = self.mesh_load_opts(&self.mesh_name.clone(), 20.0);
+                    if self.runtime.recenter_mesh(&opts).is_ok() {
+                        if let Some(mesh) = &self.runtime.mesh {
+                            let floats = mesh.to_vertex_normal_buffer();
+                            self.viewport.set_mesh_floats(host, &floats);
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                self.show_toast(host, &format!("Profile error: {err}"), true, 3500);
+            }
+        }
+    }
+
+    fn render_printers(&self, host: &mut impl FrontendHost) {
+        if self.printers.is_empty() {
+            host.dom_set_html(
+                "printer-list",
+                "<div class=\"empty-state\">No printers registered. Click <strong>+ Add</strong> to register one.</div>",
+            );
+            return;
+        }
+
+        let mut html = String::new();
+        for p in &self.printers {
+            let selected = if self.selected_printer_id.as_deref() == Some(&p.id) {
+                " selected"
+            } else {
+                ""
+            };
+            let endpoint = if !p.host.is_empty() && p.port > 0 {
+                format!("{}:{}", p.host, p.port)
+            } else {
+                "local / no TCP".into()
+            };
+            let temps = format!(
+                "Nozzle: {}/{}°C · Bed: {}/{}°C",
+                p.nozzle_temp, p.nozzle_target, p.bed_temp, p.bed_target
+            );
+
+            let (badge_class, badge_text, body_html) = match &p.phase {
+                PrinterPhaseView::Uploading {
+                    percent,
+                    bytes_sent,
+                    total_bytes,
+                    filename,
+                } => {
+                    let fname = if filename.is_empty() {
+                        if p.active_file.is_empty() {
+                            "job"
+                        } else {
+                            &p.active_file
+                        }
+                    } else {
+                        filename
+                    };
+                    (
+                        "badge-uploading",
+                        format!("UPLOADING {percent}%"),
+                        format!(
+                            "<div class=\"progress-track\"><div class=\"progress-fill uploading\" style=\"width:{percent}%\"></div></div>\
+                             <div class=\"printer-detail\"><span>{}</span><span>{} / {}</span></div>",
+                            escape_html(fname),
+                            format_bytes(*bytes_sent),
+                            format_bytes(*total_bytes),
+                        ),
+                    )
+                }
+                PrinterPhaseView::Printing {
+                    percent, filename, ..
+                } => {
+                    let fname = if filename.is_empty() {
+                        if p.active_file.is_empty() {
+                            "printing"
+                        } else {
+                            &p.active_file
+                        }
+                    } else {
+                        filename
+                    };
+                    (
+                        "badge-printing",
+                        format!("PRINTING {percent}%"),
+                        format!(
+                            "<div class=\"progress-track\"><div class=\"progress-fill printing\" style=\"width:{percent}%\"></div></div>\
+                             <div class=\"printer-detail\"><span>{}</span><span>{temps}</span></div>",
+                            escape_html(fname),
+                        ),
+                    )
+                }
+                PrinterPhaseView::DoneNeedsClear { filename } => {
+                    let fname = if filename.is_empty() {
+                        if p.active_file.is_empty() {
+                            "print"
+                        } else {
+                            &p.active_file
+                        }
+                    } else {
+                        filename
+                    };
+                    (
+                        "badge-done",
+                        "DONE — CLEAR BED".into(),
+                        format!(
+                            "<div class=\"printer-detail\"><span>Finished: {}</span><span>{temps}</span></div>\
+                             <button class=\"btn btn-clear-bed\" type=\"button\" data-action=\"clear-bed\" data-id=\"{}\">Clear Bed</button>",
+                            escape_html(fname),
+                            escape_html(&p.id),
+                        ),
+                    )
+                }
+                PrinterPhaseView::Error { message } => {
+                    let msg = if message.is_empty() {
+                        "Printer error"
+                    } else {
+                        message
+                    };
+                    (
+                        "badge-error",
+                        "ERROR".into(),
+                        format!(
+                            "<div class=\"printer-error-msg\">{}</div>\
+                             <button class=\"btn btn-clear-err\" type=\"button\" data-action=\"clear-error\" data-id=\"{}\">Clear Error</button>",
+                            escape_html(msg),
+                            escape_html(&p.id),
+                        ),
+                    )
+                }
+                PrinterPhaseView::Ready => {
+                    let body = if p.nozzle_temp > 0
+                        || p.bed_temp > 0
+                        || p.nozzle_target > 0
+                        || p.bed_target > 0
+                    {
+                        format!("<div class=\"printer-detail\"><span>{temps}</span></div>")
+                    } else {
+                        String::new()
+                    };
+                    ("badge-ready", "READY".into(), body)
+                }
+            };
+
+            let _ = write!(
+                html,
+                "<div class=\"printer-card{selected}\" data-printer-id=\"{}\">\
+                 <div class=\"printer-card-top\">\
+                 <div><div class=\"printer-name\">{}</div>\
+                 <div class=\"printer-meta\">{} · {}</div></div>\
+                 <span class=\"status-badge {badge_class}\">{badge_text}</span>\
+                 </div>{body_html}</div>",
+                escape_html(&p.id),
+                escape_html(&p.name),
+                escape_html(&p.model),
+                escape_html(&endpoint),
+            );
+        }
+        host.dom_set_html("printer-list", &html);
+    }
+
+    fn sync_controls(&self, host: &mut impl FrontendHost) {
+        let printer = self.selected_printer();
+        let has_net_ff = printer.as_ref().is_some_and(|p| {
+            p.driver_id == "flashforge" && !p.host.is_empty() && p.port > 0
+        });
+        let is_busy = printer
+            .as_ref()
+            .is_some_and(|p| self.busy_printers.contains(&p.id));
+        let blocked_phase = printer.as_ref().is_some_and(|p| {
+            !matches!(p.phase, PrinterPhaseView::Ready)
+        });
+
+        host.dom_set_disabled("btn-demo-cube", self.slicing);
+        host.dom_set_disabled("btn-slice", !self.mesh_loaded || self.slicing);
+        host.dom_set_disabled("btn-download", self.sliced_layers == 0 || self.slicing);
+
+        let can_upload = self.sliced_layers > 0
+            && !self.slicing
+            && self.ws_connected
+            && has_net_ff
+            && !is_busy
+            && !blocked_phase;
+        host.dom_set_disabled("btn-upload-print", !can_upload);
+        host.dom_set_disabled("btn-upload-only", !can_upload);
+
+        let can_control = self.ws_connected && has_net_ff && !is_busy;
+        host.dom_set_disabled("btn-poll-status", !can_control);
+        host.dom_set_disabled("btn-pause", !can_control);
+        host.dom_set_disabled("btn-resume", !can_control);
+        host.dom_set_disabled("btn-cancel-print", !can_control);
+        host.dom_set_disabled(
+            "btn-remove-printer",
+            !self.ws_connected || printer.is_none() || is_busy,
+        );
+    }
+
+    fn selected_printer(&self) -> Option<PrinterEntryView> {
+        let id = self.selected_printer_id.as_ref()?;
+        self.printers.iter().find(|p| &p.id == id).cloned()
+    }
+
+    fn mesh_load_opts(&self, name: &str, size: f64) -> MeshLoadOpts {
+        let (bed_width, bed_depth, center_origin) = match &self.active_profile {
+            Some(p) => (p.bed_width, p.bed_depth, p.uses_center_origin()),
+            None => (150.0, 150.0, false),
+        };
+        MeshLoadOpts {
+            name: name.to_string(),
+            size,
+            bed_width,
+            bed_depth,
+            center_origin,
+        }
+    }
+
+    fn read_slice_settings(&self, host: &mut impl FrontendHost) -> SliceSettings {
+        let layer_height = parse_f64(&host.dom_get_value("set-layer-height"), 0.2).max(0.05);
+        let first_layer_height = parse_f64(&host.dom_get_value("set-first-layer"), 0.2).max(0.05);
+        let perimeters = (parse_f64(&host.dom_get_value("set-perimeters"), 2.0).round() as i64)
+            .max(1) as u32;
+        let infill_percent = (parse_f64(&host.dom_get_value("set-infill"), 20.0).round() as i64)
+            .clamp(0, 100) as u32;
+        let print_speed = parse_f64(&host.dom_get_value("set-print-speed"), 50.0).max(5.0);
+        let travel_speed = parse_f64(&host.dom_get_value("set-travel-speed"), 120.0).max(10.0);
+        let support_type = SupportType::from_str_lossy(&host.dom_get_value("set-support-type"));
+        let support_overhang_angle =
+            parse_f64(&host.dom_get_value("set-support-angle"), 45.0).clamp(15.0, 80.0);
+
+        SliceSettings {
+            layer_height,
+            first_layer_height,
+            perimeters,
+            infill_percent,
+            print_speed,
+            travel_speed,
+            extrusion_width: 0.42,
+            retract_length: 0.8,
+            retract_speed: 35.0,
+            support_type,
+            support_overhang_angle,
+            support_density: 15,
+            support_z_gap: layer_height,
+        }
+    }
+
+    fn build_packaging_profile(&self, host: &mut impl FrontendHost) -> PrinterProfile {
+        let mut base = self.active_profile.clone().unwrap_or_else(|| {
+            self.runtime
+                .registry
+                .create_profile("flashforge-adventurer-3-lite", "local", "", "", 0)
+                .unwrap_or_default()
+        });
+        if let Ok(hotend) = host.dom_get_value("set-hotend-temp").trim().parse::<f64>() {
+            if hotend.is_finite() {
+                base.hotend_temp = hotend.round() as i32;
+            }
+        }
+        if let Ok(bed) = host.dom_get_value("set-bed-temp").trim().parse::<f64>() {
+            if bed.is_finite() {
+                base.bed_temp = bed.round() as i32;
+            }
+        }
+        base
+    }
+
+    fn show_toast(
+        &mut self,
+        host: &mut impl FrontendHost,
+        message: &str,
+        is_error: bool,
+        duration_ms: i32,
+    ) {
+        host.dom_set_text("toast-bar", message);
+        host.dom_toggle_class("toast-bar", "toast-error", is_error);
+        host.dom_toggle_class("toast-bar", "hidden", false);
+        if duration_ms > 0 {
+            self.toast_deadline_ms = host.now_ms() + f64::from(duration_ms);
+            host.set_timeout(TAG_TOAST_HIDE, duration_ms);
+        } else {
+            self.toast_deadline_ms = f64::INFINITY;
+        }
+    }
+}
+
+fn parse_f64(raw: &str, default: f64) -> f64 {
+    raw.trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite())
+        .unwrap_or(default)
+}
+
+fn format_duration(total_sec: u32) -> String {
+    let h = total_sec / 3600;
+    let m = (total_sec % 3600) / 60;
+    let s = total_sec % 60;
+    if h > 0 {
+        format!("{h}h {m}m")
+    } else if m > 0 {
+        format!("{m}m {s}s")
+    } else {
+        format!("{s}s")
+    }
+}
+
+fn format_bytes(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.2} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn format_with_commas(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (idx, ch) in s.chars().enumerate() {
+        if idx > 0 && (s.len() - idx) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn escape_html(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn slugify(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = true;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    if out.is_empty() {
+        "printer".into()
+    } else {
+        out
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use crate::host::MockHost;
+
+    #[test]
+    fn demo_cube_live_slice_and_download_flow() {
+        let mut host = MockHost::default();
+        host.values.insert("set-layer-height".into(), "0.5".into());
+        host.values.insert("set-first-layer".into(), "0.5".into());
+        host.values.insert("set-support-type".into(), "tree".into());
+
+        let mut app = FrontendApp::new();
+        app.init(&mut host);
+        assert_eq!(host.texts.get("wasm-status").map(String::as_str), Some("WASM: Ready"));
+        assert!(host.htmls.get("add-model").unwrap().contains("flashforge-adventurer-3-lite"));
+
+        app.on_click(&mut host, "btn-demo-cube");
+        assert!(app.mesh_loaded);
+        assert_eq!(host.disabled.get("btn-slice"), Some(&false));
+
+        app.on_click(&mut host, "btn-slice");
+        assert!(app.slicing);
+        assert!(host
+            .classes
+            .get("btn-slice")
+            .unwrap()
+            .contains(&"btn-slicing".to_string()));
+
+        // Drive live slicing across multiple frames by advancing MockHost time past 10ms per frame.
+        let mut frames = 0;
+        while app.slicing {
+            host.now += 15.0;
+            app.on_frame(&mut host);
+            frames += 1;
+            assert!(frames < 100);
+        }
+        assert!(frames >= 1);
+        assert_eq!(app.sliced_layers, 40);
+        assert_eq!(host.texts.get("hud-layers").map(String::as_str), Some("Layers: 40"));
+        assert_eq!(host.disabled.get("btn-download"), Some(&false));
+        assert_eq!(host.values.get("layer-slider").map(String::as_str), Some("40"));
+
+        // Scrub to layer 10 and toggle travel preview.
+        host.values.insert("layer-slider".into(), "10".into());
+        app.on_input(&mut host, "layer-slider");
+        assert_eq!(host.texts.get("layer-label").map(String::as_str), Some("10 / 40"));
+
+        host.checked.insert("chk-show-travel".into(), true);
+        app.on_input(&mut host, "chk-show-travel");
+
+        // Download packaged job.
+        app.on_click(&mut host, "btn-download");
+        assert_eq!(host.downloads.len(), 1);
+        assert!(host.downloads[0].0.ends_with(".gx"));
+        assert_eq!(&host.downloads[0].1[..12], b"xgcode 1.0\n\0");
+    }
+
+    #[test]
+    fn ws_printer_snapshot_and_upload_session_pump() {
+        let mut host = MockHost::default();
+        let mut app = FrontendApp::new();
+        app.init(&mut host);
+        app.on_ws_open(&mut host);
+        assert_eq!(host.texts.get("ws-status").map(String::as_str), Some("Proxy: Connected"));
+
+        let snap = r#"{
+            "type": "printers_snapshot",
+            "printers": [{
+                "id": "ff1",
+                "name": "Lab Adv3",
+                "model": "flashforge-adventurer-3-lite",
+                "driver_id": "flashforge",
+                "host": "192.168.1.50",
+                "port": 8899,
+                "phase": { "state": "ready" },
+                "nozzle_temp": 25,
+                "nozzle_target": 0,
+                "bed_temp": 24,
+                "bed_target": 0,
+                "active_file": ""
+            }]
+        }"#;
+        app.on_ws_text(&mut host, snap);
+        assert!(host.htmls.get("printer-list").unwrap().contains("Lab Adv3"));
+
+        // Load & slice a fast cube so Upload & Print becomes enabled.
+        host.values.insert("set-layer-height".into(), "2.0".into());
+        host.values.insert("set-first-layer".into(), "2.0".into());
+        app.on_click(&mut host, "btn-demo-cube");
+        app.on_click(&mut host, "btn-slice");
+        while app.slicing {
+            host.now += 20.0;
+            app.on_frame(&mut host);
+        }
+        assert_eq!(host.disabled.get("btn-upload-print"), Some(&false));
+
+        // Click Upload & Print -> sends open_channel.
+        host.ws_sent_text.clear();
+        app.on_click(&mut host, "btn-upload-print");
+        assert_eq!(host.ws_sent_text.len(), 1);
+        assert!(host.ws_sent_text[0].contains("\"type\":\"open_channel\""));
+
+        // Proxy confirms channel 1 opened -> FlashForgeSession starts sending M601.
+        app.on_ws_text(&mut host, r#"{"type":"channel_opened","channel_id":1}"#);
+        assert_eq!(host.ws_sent_binary.len(), 1);
+        assert_eq!(&host.ws_sent_binary[0][..2], &[0, 1]);
+        assert!(String::from_utf8_lossy(&host.ws_sent_binary[0][2..]).contains("~M601"));
+
+        // Feed V2.1 M601 reply -> session emits ~M28.
+        let mut reply = vec![0u8, 1];
+        reply.extend_from_slice(b"Control Success V2.1.\nok\n");
+        app.on_ws_binary(&mut host, &reply);
+        assert_eq!(host.ws_sent_binary.len(), 2);
+        assert!(String::from_utf8_lossy(&host.ws_sent_binary[1][2..]).contains("~M28"));
+    }
+}

@@ -1,6 +1,46 @@
 use gslicer_core::{
-    GCodeEmitter, OriginMode, PrinterProfile, SliceJob, SliceSettings, Slicer, StlParser,
+    GCodeEmitter, Mesh, MoveKind, OriginMode, Polyline2D, PrinterProfile, SliceJob, SliceLayer,
+    SliceSettings, Slicer, StlParser, SupportType, ToolpathSegment, Triangle, Vec2, Vec3,
 };
+
+fn add_box(mesh: &mut Mesh, min: Vec3, max: Vec3) {
+    let p000 = Vec3::new(min.x, min.y, min.z);
+    let p100 = Vec3::new(max.x, min.y, min.z);
+    let p110 = Vec3::new(max.x, max.y, min.z);
+    let p010 = Vec3::new(min.x, max.y, min.z);
+    let p001 = Vec3::new(min.x, min.y, max.z);
+    let p101 = Vec3::new(max.x, min.y, max.z);
+    let p111 = Vec3::new(max.x, max.y, max.z);
+    let p011 = Vec3::new(min.x, max.y, max.z);
+
+    // Bottom (-Z)
+    mesh.add_triangle(Triangle::new(p000, p110, p100));
+    mesh.add_triangle(Triangle::new(p000, p010, p110));
+    // Top (+Z)
+    mesh.add_triangle(Triangle::new(p001, p101, p111));
+    mesh.add_triangle(Triangle::new(p001, p111, p011));
+    // Front (-Y)
+    mesh.add_triangle(Triangle::new(p000, p100, p101));
+    mesh.add_triangle(Triangle::new(p000, p101, p001));
+    // Back (+Y)
+    mesh.add_triangle(Triangle::new(p010, p111, p110));
+    mesh.add_triangle(Triangle::new(p010, p011, p111));
+    // Left (-X)
+    mesh.add_triangle(Triangle::new(p000, p001, p011));
+    mesh.add_triangle(Triangle::new(p000, p011, p010));
+    // Right (+X)
+    mesh.add_triangle(Triangle::new(p100, p110, p111));
+    mesh.add_triangle(Triangle::new(p100, p111, p101));
+}
+
+fn build_overhang_l_bracket() -> Mesh {
+    let mut mesh = Mesh::new("l_bracket");
+    // Vertical pillar on left: x=[0,10], y=[0,10], z=[0,10]
+    add_box(&mut mesh, Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 10.0));
+    // Overhang wing on right: x=[10,30], y=[0,10], z=[8,10]
+    add_box(&mut mesh, Vec3::new(10.0, 0.0, 8.0), Vec3::new(30.0, 10.0, 10.0));
+    mesh
+}
 
 #[test]
 fn stl_roundtrip_slice_and_gcode_pipeline() {
@@ -37,4 +77,211 @@ fn stl_roundtrip_slice_and_gcode_pipeline() {
 
     let sync_layers = Slicer::slice_mesh(&loaded, &settings);
     assert_eq!(sync_layers.len(), layers.len());
+}
+
+#[test]
+fn selectable_supports_none_normal_and_tree_respect_z_gap() {
+    let mesh = build_overhang_l_bracket();
+    let profile = PrinterProfile::default();
+
+    let mut base_settings = SliceSettings::default();
+    base_settings.layer_height = 0.5;
+    base_settings.first_layer_height = 0.5;
+    base_settings.support_z_gap = 0.5;
+
+    // 1. None: zero support segments anywhere.
+    let layers_none = Slicer::slice_mesh(&mesh, &base_settings);
+    assert_eq!(layers_none.len(), 20);
+    assert!(layers_none.iter().all(|l| l.supports.is_empty()));
+    let gcode_none = GCodeEmitter::emit(&layers_none, &profile, &base_settings);
+    let filament_none = GCodeEmitter::estimate_filament_mm(&gcode_none);
+
+    // 2. Normal: supports below overhang z=8.0 - 0.5 = 7.5, none inside/above overhang.
+    let mut normal_settings = base_settings.clone();
+    normal_settings.support_type = SupportType::Normal;
+    let layers_normal = Slicer::slice_mesh(&mesh, &normal_settings);
+    let normal_support_layers: usize = layers_normal.iter().filter(|l| !l.supports.is_empty()).count();
+    assert!(normal_support_layers > 0);
+    for layer in &layers_normal {
+        if layer.z > 7.6 {
+            assert!(
+                layer.supports.is_empty(),
+                "Normal support leaked above z_gap at z={}",
+                layer.z
+            );
+        }
+    }
+    let gcode_normal = GCodeEmitter::emit(&layers_normal, &profile, &normal_settings);
+    assert!(gcode_normal.contains("; Support: normal"));
+    let filament_normal = GCodeEmitter::estimate_filament_mm(&gcode_normal);
+    assert!(filament_normal > filament_none);
+
+    // 3. Tree: rooted at layer 0, respects Z-gap, emits extruded support moves.
+    let mut tree_settings = base_settings;
+    tree_settings.support_type = SupportType::Tree;
+    let layers_tree = Slicer::slice_mesh(&mesh, &tree_settings);
+    assert!(
+        !layers_tree[0].supports.is_empty(),
+        "Tree support should root on build plate layer 0"
+    );
+    for layer in &layers_tree {
+        if layer.z > 7.6 {
+            assert!(
+                layer.supports.is_empty(),
+                "Tree support leaked above z_gap at z={}",
+                layer.z
+            );
+        }
+    }
+    let has_support_move = layers_tree
+        .iter()
+        .any(|l| l.toolpaths.iter().any(|tp| tp.kind == MoveKind::Support));
+    assert!(has_support_move);
+    let gcode_tree = GCodeEmitter::emit(&layers_tree, &profile, &tree_settings);
+    assert!(gcode_tree.contains("; Support: tree"));
+    let filament_tree = GCodeEmitter::estimate_filament_mm(&gcode_tree);
+    assert!(filament_tree > filament_none);
+
+    // Compare tree filament against a dense normal grid (60% density) to verify hollow trunks stay lean.
+    let mut dense_normal = normal_settings;
+    dense_normal.support_density = 60;
+    let layers_dense = Slicer::slice_mesh(&mesh, &dense_normal);
+    let filament_dense =
+        GCodeEmitter::estimate_filament_mm(&GCodeEmitter::emit(&layers_dense, &profile, &dense_normal));
+    assert!(filament_tree < filament_dense);
+}
+
+#[test]
+fn zigzag_infill_reduces_travel_and_filter_omits_travel() {
+    let cube = StlParser::build_unit_cube(20.0);
+    let mut settings = SliceSettings::default();
+    settings.layer_height = 1.0;
+    settings.first_layer_height = 1.0;
+    settings.infill_percent = 25;
+
+    let layers = Slicer::slice_mesh(&cube, &settings);
+    let layer = &layers[5];
+
+    let mut infill_len = 0.0;
+    let mut travel_len = 0.0;
+    for tp in &layer.toolpaths {
+        let d = tp.start.distance_to(tp.end);
+        match tp.kind {
+            MoveKind::Infill => infill_len += d,
+            MoveKind::Travel => travel_len += d,
+            _ => {}
+        }
+    }
+    // With serpentine zig-zag infill, travel distance is a small fraction of infill extrusion length.
+    assert!(infill_len > 50.0);
+    assert!(
+        travel_len < infill_len * 0.35,
+        "Expected serpentine travel_len ({travel_len}) << infill_len ({infill_len})"
+    );
+
+    let mut no_travel = Vec::new();
+    let mut with_travel = Vec::new();
+    layer.append_to_line_buffer_filtered(&mut no_travel, false);
+    layer.append_to_line_buffer_filtered(&mut with_travel, true);
+    assert!(no_travel.len() < with_travel.len());
+    assert!(!no_travel.is_empty());
+
+    // Also verify manual support + travel filtering keeps Support segments.
+    let mut manual = SliceLayer::new(0, 0.2, 0.2);
+    manual.toolpaths.push(ToolpathSegment::new(
+        Vec2::new(0.0, 0.0),
+        Vec2::new(5.0, 0.0),
+        MoveKind::Travel,
+    ));
+    manual.toolpaths.push(ToolpathSegment::new(
+        Vec2::new(5.0, 0.0),
+        Vec2::new(10.0, 0.0),
+        MoveKind::Support,
+    ));
+    let mut buf = Vec::new();
+    manual.append_to_line_buffer_filtered(&mut buf, false);
+    assert_eq!(buf.len(), 12);
+}
+
+#[test]
+fn interior_hole_contour_offsets_outward_into_solid() {
+    // Hollow square frame: outer 20x20, inner hole 8x8 centered inside.
+    let mut outer = Polyline2D::new();
+    outer.closed = true;
+    outer.points = vec![
+        Vec2::new(0.0, 0.0),
+        Vec2::new(20.0, 0.0),
+        Vec2::new(20.0, 20.0),
+        Vec2::new(0.0, 20.0),
+    ];
+
+    let mut hole = Polyline2D::new();
+    hole.closed = true;
+    hole.points = vec![
+        Vec2::new(6.0, 6.0),
+        Vec2::new(14.0, 6.0),
+        Vec2::new(14.0, 14.0),
+        Vec2::new(6.0, 14.0),
+    ];
+
+    let expanded = Slicer::offset_contour_outward(&hole, 1.0).unwrap();
+    assert!(expanded.signed_area() > hole.signed_area());
+
+    // Build a true hollow square tube (outer 0..20, inner hole 6..14, height 0..4)
+    // so slicing produces one outer contour and one nested inner hole contour.
+    let mut tube = Mesh::new("hollow_tube");
+    let z0 = 0.0;
+    let z1 = 4.0;
+    let o = [
+        Vec2::new(0.0, 0.0),
+        Vec2::new(20.0, 0.0),
+        Vec2::new(20.0, 20.0),
+        Vec2::new(0.0, 20.0),
+    ];
+    let h = [
+        Vec2::new(6.0, 6.0),
+        Vec2::new(14.0, 6.0),
+        Vec2::new(14.0, 14.0),
+        Vec2::new(6.0, 14.0),
+    ];
+    for i in 0..4 {
+        let j = (i + 1) % 4;
+        // Outer wall (outward normal)
+        let ob0 = Vec3::new(o[i].x, o[i].y, z0);
+        let ob1 = Vec3::new(o[j].x, o[j].y, z0);
+        let ot1 = Vec3::new(o[j].x, o[j].y, z1);
+        let ot0 = Vec3::new(o[i].x, o[i].y, z1);
+        tube.add_triangle(Triangle::new(ob0, ob1, ot1));
+        tube.add_triangle(Triangle::new(ob0, ot1, ot0));
+
+        // Inner hole wall (inward toward hole normal)
+        let hb0 = Vec3::new(h[i].x, h[i].y, z0);
+        let hb1 = Vec3::new(h[j].x, h[j].y, z0);
+        let ht1 = Vec3::new(h[j].x, h[j].y, z1);
+        let ht0 = Vec3::new(h[i].x, h[i].y, z1);
+        tube.add_triangle(Triangle::new(hb0, ht1, hb1));
+        tube.add_triangle(Triangle::new(hb0, ht0, ht1));
+
+        // Top annular quad and bottom annular quad
+        tube.add_triangle(Triangle::new(ot0, ot1, ht1));
+        tube.add_triangle(Triangle::new(ot0, ht1, ht0));
+        tube.add_triangle(Triangle::new(ob0, hb1, ob1));
+        tube.add_triangle(Triangle::new(ob0, hb0, hb1));
+    }
+
+    let mut settings = SliceSettings::default();
+    settings.layer_height = 1.0;
+    settings.first_layer_height = 1.0;
+    let layers = Slicer::slice_mesh(&tube, &settings);
+    assert_eq!(layers.len(), 4);
+    for tp in &layers[1].toolpaths {
+        if tp.kind == MoveKind::Perimeter || tp.kind == MoveKind::Infill {
+            let mx = (tp.start.x + tp.end.x) * 0.5;
+            let my = (tp.start.y + tp.end.y) * 0.5;
+            assert!(
+                !(mx > 6.5 && mx < 13.5 && my > 6.5 && my < 13.5),
+                "Extrusion crossed open interior hole at ({mx}, {my})"
+            );
+        }
+    }
 }

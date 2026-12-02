@@ -31,6 +31,8 @@ fn cli_list_drivers_and_slice_gx() {
             "flashforge-adventurer-3-lite",
             "--layer-height",
             "0.5",
+            "--support",
+            "tree",
         ])
         .output()
         .unwrap();

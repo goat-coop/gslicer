@@ -1,14 +1,20 @@
-//! Zero-`wasm-bindgen` WebAssembly bridge exposing slicing, mesh buffers, packaging, and driver sessions.
+//! Zero-`wasm-bindgen` WebAssembly bridge and pure-Rust browser frontend (`app`, `viewport`, `host`).
+
+pub mod app;
+pub mod host;
+pub mod viewport;
 
 use std::collections::BTreeMap;
 use std::slice;
 use std::sync::{Mutex, OnceLock};
 
+use app::FrontendApp;
 use gslicer_core::{
     DriverAction, GCodeEmitter, Mesh, PrinterProfile, SliceJob, SliceLayer, SliceSettings,
     StlParser,
 };
 use gslicer_drivers::{DriverRegistry, FlashForgeOp, FlashForgeSession};
+use host::WasmHost;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Deserialize)]
@@ -247,24 +253,39 @@ impl WasmRuntime {
     }
 
     pub fn get_toolpath(&mut self, max_layer_idx: i32) -> Result<ToolpathResult, String> {
+        let end_layer = if max_layer_idx < 0 {
+            -1
+        } else {
+            max_layer_idx.saturating_add(1)
+        };
+        self.get_toolpath_range(0, end_layer, true)
+    }
+
+    pub fn get_toolpath_range(
+        &mut self,
+        start_layer: usize,
+        end_layer: i32,
+        include_travel: bool,
+    ) -> Result<ToolpathResult, String> {
         let slice_layers = if let Some(job) = &self.slice_job {
             job.layers()
         } else {
             &self.layers
         };
-        let limit = if max_layer_idx < 0 {
+        let end = if end_layer < 0 {
             slice_layers.len()
         } else {
-            ((max_layer_idx as usize) + 1).min(slice_layers.len())
+            (end_layer as usize).min(slice_layers.len())
         };
+        let start = start_layer.min(end);
         let mut floats = Vec::new();
-        for layer in &slice_layers[..limit] {
-            layer.append_to_line_buffer(&mut floats);
+        for layer in &slice_layers[start..end] {
+            layer.append_to_line_buffer_filtered(&mut floats, include_travel);
         }
         let vertex_count = floats.len() / 6;
         self.write_f32_binary(&floats);
         let res = ToolpathResult {
-            layer_count: limit,
+            layer_count: end - start,
             vertex_count,
         };
         self.set_json_result(&res)?;
@@ -598,6 +619,19 @@ pub extern "C" fn gslicer_get_toolpath(max_layer_idx: i32) -> i32 {
 }
 
 #[no_mangle]
+pub extern "C" fn gslicer_get_toolpath_range(
+    start_layer: i32,
+    end_layer: i32,
+    include_travel: i32,
+) -> i32 {
+    with_rt(|rt| {
+        let start = start_layer.max(0) as usize;
+        rt.get_toolpath_range(start, end_layer, include_travel != 0)?;
+        Ok(0)
+    })
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn gslicer_package_job(req_ptr: *const u8, req_len: usize) -> i32 {
     let bytes = read_bytes(req_ptr, req_len);
     with_rt(|rt| {
@@ -644,6 +678,132 @@ pub extern "C" fn gslicer_session_poll(handle: u32) -> i32 {
 pub extern "C" fn gslicer_session_close(handle: u32) {
     let mut rt = runtime().lock().unwrap();
     rt.session_close(handle);
+}
+
+static APP: OnceLock<Mutex<FrontendApp>> = OnceLock::new();
+
+fn app() -> &'static Mutex<FrontendApp> {
+    APP.get_or_init(|| Mutex::new(FrontendApp::new()))
+}
+
+unsafe fn read_utf8<'a>(ptr: *const u8, len: usize) -> &'a str {
+    std::str::from_utf8(read_bytes(ptr, len)).unwrap_or("")
+}
+
+#[no_mangle]
+pub extern "C" fn gslicer_app_init() {
+    let mut app = app().lock().unwrap();
+    let mut host = WasmHost;
+    app.init(&mut host);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn gslicer_app_click(id_ptr: *const u8, id_len: usize) {
+    let id = read_utf8(id_ptr, id_len);
+    let mut app = app().lock().unwrap();
+    let mut host = WasmHost;
+    app.on_click(&mut host, id);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn gslicer_app_input(id_ptr: *const u8, id_len: usize) {
+    let id = read_utf8(id_ptr, id_len);
+    let mut app = app().lock().unwrap();
+    let mut host = WasmHost;
+    app.on_input(&mut host, id);
+}
+
+#[no_mangle]
+pub extern "C" fn gslicer_app_submit_add_printer() {
+    let mut app = app().lock().unwrap();
+    let mut host = WasmHost;
+    app.on_submit_add_printer(&mut host);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn gslicer_app_printer_action(
+    act_ptr: *const u8,
+    act_len: usize,
+    id_ptr: *const u8,
+    id_len: usize,
+) {
+    let act = read_utf8(act_ptr, act_len);
+    let id = read_utf8(id_ptr, id_len);
+    let mut app = app().lock().unwrap();
+    let mut host = WasmHost;
+    app.on_printer_action(&mut host, act, id);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn gslicer_app_load_stl(
+    name_ptr: *const u8,
+    name_len: usize,
+    bytes_ptr: *const u8,
+    bytes_len: usize,
+) {
+    let name = read_utf8(name_ptr, name_len);
+    let bytes = read_bytes(bytes_ptr, bytes_len);
+    let mut app = app().lock().unwrap();
+    let mut host = WasmHost;
+    app.load_stl(&mut host, name, bytes);
+}
+
+#[no_mangle]
+pub extern "C" fn gslicer_app_pointer(kind: i32, x: f64, y: f64, button: i32, shift: i32) {
+    let mut app = app().lock().unwrap();
+    let mut host = WasmHost;
+    app.on_pointer(&mut host, kind, x, y, button, shift != 0);
+}
+
+#[no_mangle]
+pub extern "C" fn gslicer_app_resize() {
+    let mut app = app().lock().unwrap();
+    let mut host = WasmHost;
+    app.on_resize(&mut host);
+}
+
+#[no_mangle]
+pub extern "C" fn gslicer_app_frame() {
+    let mut app = app().lock().unwrap();
+    let mut host = WasmHost;
+    app.on_frame(&mut host);
+}
+
+#[no_mangle]
+pub extern "C" fn gslicer_app_timeout(tag: i32) {
+    let mut app = app().lock().unwrap();
+    let mut host = WasmHost;
+    app.on_timeout(&mut host, tag);
+}
+
+#[no_mangle]
+pub extern "C" fn gslicer_app_ws_open() {
+    let mut app = app().lock().unwrap();
+    let mut host = WasmHost;
+    app.on_ws_open(&mut host);
+}
+
+#[no_mangle]
+pub extern "C" fn gslicer_app_ws_close() {
+    let mut app = app().lock().unwrap();
+    let mut host = WasmHost;
+    app.on_ws_close(&mut host);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn gslicer_app_ws_text(ptr: *const u8, len: usize) {
+    let text = read_utf8(ptr, len);
+    let mut app = app().lock().unwrap();
+    let mut host = WasmHost;
+    app.on_ws_text(&mut host, text);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn gslicer_app_ws_binary(ptr: *const u8, len: usize) {
+    let bytes = read_bytes(ptr, len);
+    let mut app = app().lock().unwrap();
+    let mut host = WasmHost;
+    app.on_ws_binary(&mut host, bytes);
 }
 
 #[cfg(test)]
@@ -706,5 +866,58 @@ mod tests {
         rt.session_feed(handle, b"Control Success V2.1.\nok\n").unwrap();
         assert!(matches!(rt.session_poll(handle).unwrap(), DriverAction::SendBytes { .. }));
         rt.session_close(handle);
+    }
+
+    #[test]
+    fn incremental_toolpath_range_and_tree_supports() {
+        use gslicer_core::{Mesh, SupportType, Triangle, Vec3};
+
+        let mut mesh = Mesh::new("bridge");
+        // Floating overhang shelf at z=6..8 above z=0 base so tree supports are generated.
+        mesh.add_triangle(Triangle::new(
+            Vec3::new(0.0, 0.0, 6.0),
+            Vec3::new(10.0, 10.0, 6.0),
+            Vec3::new(10.0, 0.0, 6.0),
+        ));
+        mesh.add_triangle(Triangle::new(
+            Vec3::new(0.0, 0.0, 6.0),
+            Vec3::new(0.0, 10.0, 6.0),
+            Vec3::new(10.0, 10.0, 6.0),
+        ));
+        mesh.add_triangle(Triangle::new(
+            Vec3::new(0.0, 0.0, 8.0),
+            Vec3::new(10.0, 0.0, 8.0),
+            Vec3::new(10.0, 10.0, 8.0),
+        ));
+        mesh.add_triangle(Triangle::new(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(2.0, 0.0, 0.0),
+            Vec3::new(0.0, 2.0, 0.0),
+        ));
+
+        let mut rt = WasmRuntime::new();
+        rt.store_mesh_and_buffers(mesh).unwrap();
+
+        let mut settings = SliceSettings::default();
+        settings.layer_height = 0.5;
+        settings.first_layer_height = 0.5;
+        settings.support_type = SupportType::Tree;
+
+        let total = rt.slice_begin(&settings).unwrap();
+        assert_eq!(total, 16);
+
+        let step1 = rt.slice_step(4).unwrap();
+        assert_eq!(step1.completed_layers, 4);
+        assert!(!step1.finished);
+
+        let r_no_travel = rt.get_toolpath_range(0, 4, false).unwrap();
+        let r_with_travel = rt.get_toolpath_range(0, 4, true).unwrap();
+        assert_eq!(r_no_travel.layer_count, 4);
+        assert!(r_no_travel.vertex_count > 0);
+        assert!(r_with_travel.vertex_count >= r_no_travel.vertex_count);
+
+        while !rt.slice_step(4).unwrap().finished {}
+        let tail = rt.get_toolpath_range(4, -1, false).unwrap();
+        assert_eq!(tail.layer_count, 12);
     }
 }

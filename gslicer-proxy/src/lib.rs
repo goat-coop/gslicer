@@ -9,6 +9,7 @@
 
 extern crate alloc;
 
+pub mod assets;
 pub mod http;
 pub mod state;
 pub mod transport;

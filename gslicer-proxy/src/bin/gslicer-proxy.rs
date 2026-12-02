@@ -7,10 +7,31 @@ use std::time::Duration;
 use gslicer_proxy::host_server::ProxyServer;
 use gslicer_proxy::state::{PrinterEntry, PrinterPhase};
 
+fn default_web_dir() -> PathBuf {
+    let up = PathBuf::from("../web");
+    if up.join("index.html").is_file() {
+        up
+    } else {
+        PathBuf::from("web")
+    }
+}
+
+fn default_wasm_path(web_dir: &PathBuf) -> PathBuf {
+    let in_web = web_dir.join("gslicer.wasm");
+    if in_web.is_file() {
+        return in_web;
+    }
+    let up_target = PathBuf::from("../target/wasm32-unknown-unknown/release/gslicer_wasm.wasm");
+    if up_target.is_file() {
+        return up_target;
+    }
+    PathBuf::from("target/wasm32-unknown-unknown/release/gslicer_wasm.wasm")
+}
+
 fn main() {
     let mut bind = String::from("0.0.0.0:8080");
-    let mut web_dir = PathBuf::from("../web");
-    let mut wasm_path = PathBuf::from("../target/wasm32-unknown-unknown/release/gslicer_wasm.wasm");
+    let mut web_dir_override: Option<PathBuf> = None;
+    let mut wasm_path_override: Option<PathBuf> = None;
     let mut printers = Vec::new();
 
     let mut args = std::env::args().skip(1);
@@ -23,12 +44,12 @@ fn main() {
             }
             "--web" => {
                 if let Some(v) = args.next() {
-                    web_dir = PathBuf::from(v);
+                    web_dir_override = Some(PathBuf::from(v));
                 }
             }
             "--wasm" => {
                 if let Some(v) = args.next() {
-                    wasm_path = PathBuf::from(v);
+                    wasm_path_override = Some(PathBuf::from(v));
                 }
             }
             "--printer" => {
@@ -54,11 +75,20 @@ fn main() {
         }
     }
 
-    let handle = ProxyServer::start(&bind, web_dir, wasm_path, printers).unwrap_or_else(|e| {
-        eprintln!("failed to start gslicer-proxy on {bind}: {e}");
-        std::process::exit(1);
-    });
-    println!("gslicer-proxy listening on http://{}", handle.addr());
+    let web_dir = web_dir_override.unwrap_or_else(default_web_dir);
+    let wasm_path = wasm_path_override.unwrap_or_else(|| default_wasm_path(&web_dir));
+
+    let handle = ProxyServer::start(&bind, web_dir.clone(), wasm_path.clone(), printers)
+        .unwrap_or_else(|e| {
+            eprintln!("failed to start gslicer-proxy on {bind}: {e}");
+            std::process::exit(1);
+        });
+    println!(
+        "gslicer-proxy listening on http://{} (web: {}, wasm: {})",
+        handle.addr(),
+        web_dir.display(),
+        wasm_path.display()
+    );
 
     loop {
         thread::sleep(Duration::from_secs(60));

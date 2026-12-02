@@ -13,9 +13,8 @@
 ## 2. Tech Stack & Toolchain
 
 - **Language:** Rust (edition 2021)
-- **Browser Slicer & Drivers:** `crates/gslicer-wasm` compiled directly to `wasm32-unknown-unknown` (`--release`, zero `wasm-bindgen` CLI required) via a linear-memory `extern "C"` ABI.
-- **Frontend & 3D Viewport:** Vanilla ES modules + WebGL (`web/index.html`, `web/app.js`, `web/viewport.js`, `web/wasm_bridge.js`, `web/style.css`).
-- **Printer Proxy (`gslicer-proxy/`):** Standalone `#![no_std]` + `alloc` Cargo project targeting `riscv32imac-unknown-none-elf` (ESP32-C6 + FreeRTOS C FFI / LwIP / `esp-hal`), plus a `host` feature using `std::net` over the exact same `no_std` HTTP, RFC 6455 WebSocket, and printer state hub modules.
+- **Browser Slicer, Frontend & 3D Viewport:** `crates/gslicer-wasm` (`app`, `viewport`, `host`) compiled directly to `wasm32-unknown-unknown` (`--release`, zero `wasm-bindgen` CLI required) via a linear-memory `extern "C"` ABI, paired with a minimal JS syscall bootstrapper (`web/boot.js`, `web/index.html`, `web/style.css`).
+- **Printer Proxy (`gslicer-proxy/`):** Standalone `#![no_std]` + `alloc` Cargo project targeting `riscv32imac-unknown-none-elf` (ESP32-C6 + FreeRTOS C FFI / LwIP / `esp-hal`), serving flash-embedded gzipped static web assets alongside a `host` feature using `std::net` over the exact same `no_std` HTTP, RFC 6455 WebSocket, and printer state hub modules.
 - **Testing:** `cargo test --workspace --offline` (Rust doctests + unit + integration tests) and `cd gslicer-proxy && cargo test --features host --offline`.
 
 ---
@@ -24,10 +23,10 @@
 
 - `crates/gslicer-core`: Geometry (`Vec2`, `Vec3`, `Bounds3`, `Triangle`, `Mesh`, `CameraState`), binary/ASCII `StlParser`, `PrinterProfile` & `SliceSettings`, Z-binned `Slicer` & `SliceJob`, `GCodeEmitter`, and sans-I/O `PrinterDriver` / `DriverAction` contracts.
 - `crates/gslicer-drivers`: Built-in printer drivers compiled to both native and WASM (`RepRapDriver`, `FlashForgeDriver`, `.gx` + 80x60 BMP encoder, CRC32 packet builder, and sans-I/O `FlashForgeSession` state machine).
-- `crates/gslicer-wasm`: `cdylib` + `rlib` WASM bridge exposing STL loading, incremental slicing, toolpath/mesh float buffers, job packaging, and driver protocol sessions.
+- `crates/gslicer-wasm`: `cdylib` + `rlib` WASM bridge and pure-Rust browser frontend (`app`, `viewport`, `host`) exposing STL loading, incremental slicing, WebGL viewport state, job packaging, and driver protocol sessions.
 - `crates/gslicer-cli`: Native headless CLI (`--list-drivers`, `--slice`).
-- `gslicer-proxy/`: Standalone `no_std` webserver, WebSocket data-channel proxy, and multi-client printer status hub (`http`, `ws`, `state`, `transport`, `freertos`, `esp32c6`, `host_server`).
-- `web/`: Browser UI and WebGL viewport served by `gslicer-proxy`.
+- `gslicer-proxy/`: Standalone `no_std` webserver, WebSocket data-channel proxy, and multi-client printer status hub (`assets`, `http`, `ws`, `state`, `transport`, `freertos`, `esp32c6`, `host_server`).
+- `web/`: Minimal WebAssembly/WebGL bootstrapper (`boot.js`), HTML shell, and stylesheet embedded into `gslicer-proxy` flash.
 
 ---
 

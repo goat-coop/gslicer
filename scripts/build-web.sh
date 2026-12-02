@@ -15,4 +15,5 @@ mkdir -p "${REPO_ROOT}/web"
 cp "${WASM_SRC}" "${WASM_DST}"
 
 SIZE_BYTES=$(wc -c < "${WASM_DST}" | tr -d ' ')
-echo "Built ${WASM_DST} (${SIZE_BYTES} bytes)"
+GZIP_BYTES=$(gzip -9 -n -c "${WASM_DST}" | wc -c | tr -d ' ')
+echo "Built ${WASM_DST} (${SIZE_BYTES} bytes raw, ${GZIP_BYTES} bytes gzipped)"

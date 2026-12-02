@@ -3,7 +3,8 @@
 use std::f64::consts::PI;
 
 use crate::geometry::{Mesh, Triangle, Vec2, Vec3};
-use crate::settings::SliceSettings;
+use crate::settings::{SliceSettings, SupportType};
+use crate::support::{point_in_contour, SupportPlan};
 
 /// Two-dimensional line segment defined by endpoints `a` and `b`.
 ///
@@ -109,6 +110,7 @@ impl Polyline2D {
 /// use gslicer_core::MoveKind;
 /// assert_ne!(MoveKind::Perimeter, MoveKind::Travel);
 /// assert_ne!(MoveKind::Perimeter, MoveKind::Infill);
+/// assert_ne!(MoveKind::Support, MoveKind::Infill);
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MoveKind {
@@ -116,6 +118,7 @@ pub enum MoveKind {
     Travel,
     Perimeter,
     Infill,
+    Support,
 }
 
 /// Single 2D toolpath move between `start` and `end` with an associated `MoveKind`.
@@ -161,6 +164,7 @@ pub struct SliceLayer {
     pub contours: Vec<Polyline2D>,
     pub perimeters: Vec<Polyline2D>,
     pub infill: Vec<Segment2D>,
+    pub supports: Vec<Segment2D>,
     pub toolpaths: Vec<ToolpathSegment>,
 }
 
@@ -180,6 +184,7 @@ impl SliceLayer {
             contours: Vec::new(),
             perimeters: Vec::new(),
             infill: Vec::new(),
+            supports: Vec::new(),
             toolpaths: Vec::new(),
         }
     }
@@ -193,11 +198,32 @@ impl SliceLayer {
 
     /// Appends toolpath line vertices `(x, y, z, r, g, b)` to an existing float buffer.
     pub fn append_to_line_buffer(&self, buf: &mut Vec<f32>) {
+        self.append_to_line_buffer_filtered(buf, true);
+    }
+
+    /// Appends toolpath line vertices `(x, y, z, r, g, b)` to `buf`, optionally omitting `Travel` moves.
+    ///
+    /// ```
+    /// use gslicer_core::{MoveKind, SliceLayer, ToolpathSegment, Vec2};
+    /// let mut layer = SliceLayer::new(0, 0.2, 0.2);
+    /// layer.toolpaths.push(ToolpathSegment::new(Vec2::new(0.0, 0.0), Vec2::new(5.0, 0.0), MoveKind::Perimeter));
+    /// layer.toolpaths.push(ToolpathSegment::new(Vec2::new(5.0, 0.0), Vec2::new(8.0, 0.0), MoveKind::Travel));
+    /// layer.toolpaths.push(ToolpathSegment::new(Vec2::new(8.0, 0.0), Vec2::new(10.0, 0.0), MoveKind::Support));
+    /// let mut no_travel = Vec::new();
+    /// layer.append_to_line_buffer_filtered(&mut no_travel, false);
+    /// assert_eq!(no_travel.len(), 24);
+    /// assert!((no_travel[15] - 0.35).abs() < 1.0e-5 && (no_travel[16] - 0.92).abs() < 1.0e-5);
+    /// ```
+    pub fn append_to_line_buffer_filtered(&self, buf: &mut Vec<f32>, include_travel: bool) {
         let zf = self.z as f32;
         for tp in &self.toolpaths {
+            if !include_travel && tp.kind == MoveKind::Travel {
+                continue;
+            }
             let (r, g, b) = match tp.kind {
                 MoveKind::Perimeter => (1.0f32, 0.55f32, 0.1f32),
                 MoveKind::Infill => (0.2f32, 0.85f32, 0.95f32),
+                MoveKind::Support => (0.35f32, 0.92f32, 0.45f32),
                 MoveKind::Travel => (0.45f32, 0.45f32, 0.55f32),
             };
             buf.push(tp.start.x as f32);
@@ -385,76 +411,27 @@ impl Slicer {
     /// assert!(Slicer::offset_contour_inward(&sq, 6.0).is_none());
     /// ```
     pub fn offset_contour_inward(contour: &Polyline2D, distance: f64) -> Option<Polyline2D> {
-        if !contour.closed || contour.points.len() < 3 || distance <= 0.0 {
-            return None;
-        }
-        let area = contour.signed_area();
-        if area.abs() <= 1.0e-9 {
-            return None;
-        }
-        let pts = normalized_ccw_points(contour, area < 0.0);
-        let n = pts.len();
-        if n < 3 {
-            return None;
-        }
+        offset_contour_directed(contour, distance, false)
+    }
 
-        let mut result = Polyline2D::new();
-        result.closed = true;
-        let max_miter = 2.0 * distance;
-
-        for i in 0..n {
-            let prev_pt = pts[(i + n - 1) % n];
-            let curr_pt = pts[i];
-            let next_pt = pts[(i + 1) % n];
-
-            let e1 = curr_pt.sub(prev_pt);
-            let e2 = next_pt.sub(curr_pt);
-            let l1 = e1.length();
-            let l2 = e2.length();
-            if l1 <= 1.0e-12 || l2 <= 1.0e-12 {
-                return None;
-            }
-
-            // For a CCW polygon, the inward normal lies to the left of each directed edge.
-            let n1 = Vec2::new(-e1.y / l1, e1.x / l1);
-            let n2 = Vec2::new(-e2.y / l2, e2.x / l2);
-
-            let bisector = n1.add(n2);
-            let b_len = bisector.length();
-            let offset_vec = if b_len <= 1.0e-12 {
-                n1.scale(distance)
-            } else {
-                let b_unit = Vec2::new(bisector.x / b_len, bisector.y / b_len);
-                let denom = b_unit.dot(n1);
-                let miter_len = if denom > 1.0e-6 {
-                    (distance / denom).min(max_miter)
-                } else {
-                    max_miter
-                };
-                b_unit.scale(miter_len)
-            };
-            result.points.push(curr_pt.add(offset_vec));
-        }
-
-        let result_area = result.signed_area();
-        if result_area <= 1.0e-4 || result_area >= area.abs() {
-            return None;
-        }
-
-        // Reject inside-out double inversions where all edges reverse direction.
-        let mut dot_sum = 0.0;
-        for i in 0..n {
-            let orig_dir = pts[(i + 1) % n].sub(pts[i]);
-            let orig_len = orig_dir.length();
-            if orig_len > 1.0e-12 {
-                let new_edge = result.points[(i + 1) % n].sub(result.points[i]);
-                dot_sum += (orig_dir.x * new_edge.x + orig_dir.y * new_edge.y) / orig_len;
-            }
-        }
-        if dot_sum <= 1.0e-6 {
-            return None;
-        }
-        Some(result)
+    /// Offsets a closed contour outward by `distance` (used to expand interior hole walls into the solid).
+    ///
+    /// ```
+    /// use gslicer_core::{Polyline2D, Slicer, Vec2};
+    /// let mut hole = Polyline2D::new();
+    /// hole.points = vec![
+    ///     Vec2::new(4.0, 4.0),
+    ///     Vec2::new(6.0, 4.0),
+    ///     Vec2::new(6.0, 6.0),
+    ///     Vec2::new(4.0, 6.0),
+    /// ];
+    /// hole.closed = true;
+    /// let expanded = Slicer::offset_contour_outward(&hole, 1.0).unwrap();
+    /// assert!(expanded.closed);
+    /// assert!((expanded.signed_area() - 16.0).abs() < 1.0e-6);
+    /// ```
+    pub fn offset_contour_outward(contour: &Polyline2D, distance: f64) -> Option<Polyline2D> {
+        offset_contour_directed(contour, distance, true)
     }
 
     /// Generates parallel rectilinear infill segments across closed contours at `angle_deg`.
@@ -572,6 +549,26 @@ impl Slicer {
         layer_h: f64,
         settings: &SliceSettings,
     ) -> SliceLayer {
+        Self::slice_layer_with_supports(
+            triangles,
+            index,
+            slice_z,
+            print_z,
+            layer_h,
+            settings,
+            None,
+        )
+    }
+
+    fn slice_layer_with_supports(
+        triangles: &[Triangle],
+        index: usize,
+        slice_z: f64,
+        print_z: f64,
+        layer_h: f64,
+        settings: &SliceSettings,
+        support_plan: Option<&SupportPlan>,
+    ) -> SliceLayer {
         let mut layer = SliceLayer::new(index, print_z, layer_h);
         let mut segs = Vec::new();
         for tri in triangles {
@@ -581,16 +578,39 @@ impl Slicer {
         }
         layer.contours = Self::stitch_contours(&segs, 1.0e-4);
 
+        let is_hole: Vec<bool> = (0..layer.contours.len())
+            .map(|i| {
+                if !layer.contours[i].closed {
+                    return false;
+                }
+                let Some(&pt) = layer.contours[i].points.first() else {
+                    return false;
+                };
+                let mut nesting = 0usize;
+                for (j, other) in layer.contours.iter().enumerate() {
+                    if i != j && other.closed && point_in_contour(pt, other) {
+                        nesting += 1;
+                    }
+                }
+                nesting % 2 == 1
+            })
+            .collect();
+
         let mut infill_bounds = Vec::new();
-        for contour in &layer.contours {
-            let current = Self::offset_contour_inward(contour, 0.5 * settings.extrusion_width)
+        for (idx_c, contour) in layer.contours.iter().enumerate() {
+            let hole = is_hole[idx_c];
+            let offset_fn = if hole {
+                Self::offset_contour_outward
+            } else {
+                Self::offset_contour_inward
+            };
+            let current = offset_fn(contour, 0.5 * settings.extrusion_width)
                 .unwrap_or_else(|| contour.clone());
             layer.perimeters.push(current.clone());
 
             let mut last_valid = current;
             for _ in 1..settings.perimeters {
-                let Some(next_p) = Self::offset_contour_inward(&last_valid, settings.extrusion_width)
-                else {
+                let Some(next_p) = offset_fn(&last_valid, settings.extrusion_width) else {
                     break;
                 };
                 last_valid = next_p.clone();
@@ -608,6 +628,10 @@ impl Slicer {
             let angle = if index % 2 == 0 { 45.0 } else { 135.0 };
             layer.infill =
                 Self::generate_rectilinear_infill(targets, settings.infill_spacing(), angle);
+        }
+
+        if let Some(plan) = support_plan {
+            layer.supports = plan.layer_segments(index, &layer.contours, 0.55);
         }
 
         build_layer_toolpaths(&mut layer);
@@ -638,6 +662,7 @@ pub struct SliceJob {
     slice_zs: Vec<f64>,
     print_zs: Vec<f64>,
     layer_heights: Vec<f64>,
+    support_plan: SupportPlan,
     layers: Vec<SliceLayer>,
     current_index: usize,
 }
@@ -651,6 +676,7 @@ impl SliceJob {
             slice_zs: Vec::new(),
             print_zs: Vec::new(),
             layer_heights: Vec::new(),
+            support_plan: SupportPlan::default(),
             layers: Vec::new(),
             current_index: 0,
         };
@@ -700,6 +726,17 @@ impl SliceJob {
                 }
             }
         }
+
+        if settings.support_type != SupportType::None {
+            job.support_plan = SupportPlan::build_with_bins(
+                mesh,
+                &job.slice_zs,
+                &job.print_zs,
+                &job.layer_heights,
+                &job.bins,
+                settings,
+            );
+        }
         job
     }
 
@@ -724,13 +761,15 @@ impl SliceJob {
             return false;
         }
         let idx = self.current_index;
-        let layer = Slicer::slice_layer_triangles(
+        let plan = (self.settings.support_type != SupportType::None).then_some(&self.support_plan);
+        let layer = Slicer::slice_layer_with_supports(
             &self.bins[idx],
             idx,
             self.slice_zs[idx],
             self.print_zs[idx],
             self.layer_heights[idx],
             &self.settings,
+            plan,
         );
         self.layers.push(layer);
         self.current_index += 1;
@@ -813,6 +852,89 @@ fn normalized_ccw_points(contour: &Polyline2D, reverse_order: bool) -> Vec<Vec2>
     clean
 }
 
+fn offset_contour_directed(
+    contour: &Polyline2D,
+    distance: f64,
+    outward: bool,
+) -> Option<Polyline2D> {
+    if !contour.closed || contour.points.len() < 3 || distance <= 0.0 {
+        return None;
+    }
+    let area = contour.signed_area();
+    if area.abs() <= 1.0e-9 {
+        return None;
+    }
+    let pts = normalized_ccw_points(contour, area < 0.0);
+    let n = pts.len();
+    if n < 3 {
+        return None;
+    }
+
+    let mut result = Polyline2D::new();
+    result.closed = true;
+    let max_miter = 2.0 * distance;
+    let sign = if outward { -1.0 } else { 1.0 };
+
+    for i in 0..n {
+        let prev_pt = pts[(i + n - 1) % n];
+        let curr_pt = pts[i];
+        let next_pt = pts[(i + 1) % n];
+
+        let e1 = curr_pt.sub(prev_pt);
+        let e2 = next_pt.sub(curr_pt);
+        let l1 = e1.length();
+        let l2 = e2.length();
+        if l1 <= 1.0e-12 || l2 <= 1.0e-12 {
+            return None;
+        }
+
+        // For a CCW polygon, the inward normal lies to the left; outward flips the sign.
+        let n1 = Vec2::new((-e1.y / l1) * sign, (e1.x / l1) * sign);
+        let n2 = Vec2::new((-e2.y / l2) * sign, (e2.x / l2) * sign);
+
+        let bisector = n1.add(n2);
+        let b_len = bisector.length();
+        let offset_vec = if b_len <= 1.0e-12 {
+            n1.scale(distance)
+        } else {
+            let b_unit = Vec2::new(bisector.x / b_len, bisector.y / b_len);
+            let denom = b_unit.dot(n1);
+            let miter_len = if denom > 1.0e-6 {
+                (distance / denom).min(max_miter)
+            } else {
+                max_miter
+            };
+            b_unit.scale(miter_len)
+        };
+        result.points.push(curr_pt.add(offset_vec));
+    }
+
+    let result_area = result.signed_area();
+    let valid_area = if outward {
+        result_area > area.abs() + 1.0e-4
+    } else {
+        result_area > 1.0e-4 && result_area < area.abs()
+    };
+    if !valid_area {
+        return None;
+    }
+
+    // Reject inside-out double inversions where all edges reverse direction.
+    let mut dot_sum = 0.0;
+    for i in 0..n {
+        let orig_dir = pts[(i + 1) % n].sub(pts[i]);
+        let orig_len = orig_dir.length();
+        if orig_len > 1.0e-12 {
+            let new_edge = result.points[(i + 1) % n].sub(result.points[i]);
+            dot_sum += (orig_dir.x * new_edge.x + orig_dir.y * new_edge.y) / orig_len;
+        }
+    }
+    if dot_sum <= 1.0e-6 {
+        return None;
+    }
+    Some(result)
+}
+
 fn rotate_vec2(p: Vec2, cos_a: f64, sin_a: f64) -> Vec2 {
     Vec2::new(p.x * cos_a - p.y * sin_a, p.x * sin_a + p.y * cos_a)
 }
@@ -848,17 +970,32 @@ fn build_layer_toolpaths(layer: &mut SliceLayer) {
         }
     }
 
-    for &seg in &layer.infill {
-        if let Some(pos) = cur_pos {
-            if pos.distance_to(seg.a) > 1.0e-4 {
-                layer
-                    .toolpaths
-                    .push(ToolpathSegment::new(pos, seg.a, MoveKind::Travel));
+    append_segments_serpentine(&mut layer.toolpaths, &layer.infill, MoveKind::Infill, &mut cur_pos);
+    append_segments_serpentine(
+        &mut layer.toolpaths,
+        &layer.supports,
+        MoveKind::Support,
+        &mut cur_pos,
+    );
+}
+
+fn append_segments_serpentine(
+    toolpaths: &mut Vec<ToolpathSegment>,
+    segments: &[Segment2D],
+    kind: MoveKind,
+    cur_pos: &mut Option<Vec2>,
+) {
+    for &seg in segments {
+        let (start, end) = match *cur_pos {
+            Some(pos) if pos.distance_to(seg.b) < pos.distance_to(seg.a) => (seg.b, seg.a),
+            _ => (seg.a, seg.b),
+        };
+        if let Some(pos) = *cur_pos {
+            if pos.distance_to(start) > 1.0e-4 {
+                toolpaths.push(ToolpathSegment::new(pos, start, MoveKind::Travel));
             }
         }
-        layer
-            .toolpaths
-            .push(ToolpathSegment::new(seg.a, seg.b, MoveKind::Infill));
-        cur_pos = Some(seg.b);
+        toolpaths.push(ToolpathSegment::new(start, end, kind));
+        *cur_pos = Some(end);
     }
 }

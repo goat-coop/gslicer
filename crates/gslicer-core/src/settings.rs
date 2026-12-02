@@ -44,6 +44,48 @@ impl OriginMode {
     }
 }
 
+/// Support structure strategy for overhanging geometry.
+///
+/// ```
+/// use gslicer_core::SupportType;
+/// assert_eq!(SupportType::default(), SupportType::None);
+/// assert_eq!(SupportType::Tree.as_str(), "tree");
+/// assert_eq!(SupportType::from_str_lossy("NORMAL"), SupportType::Normal);
+/// assert_eq!(SupportType::from_str_lossy("tree"), SupportType::Tree);
+/// assert_eq!(SupportType::from_str_lossy("unknown"), SupportType::None);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SupportType {
+    #[default]
+    None,
+    Normal,
+    Tree,
+}
+
+impl SupportType {
+    /// Serializes `SupportType` to `"none"`, `"normal"`, or `"tree"`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Normal => "normal",
+            Self::Tree => "tree",
+        }
+    }
+
+    /// Parses `SupportType` from a string, defaulting to `None`.
+    pub fn from_str_lossy(raw: &str) -> Self {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("normal") {
+            Self::Normal
+        } else if trimmed.eq_ignore_ascii_case("tree") {
+            Self::Tree
+        } else {
+            Self::None
+        }
+    }
+}
+
 /// Printer hardware profile and start/end G-code templates.
 ///
 /// Dialect, output format, and transport identifiers are open strings so
@@ -264,14 +306,15 @@ impl PrinterProfile {
     }
 }
 
-/// Slicing parameters controlling layer height, perimeters, infill, speed, and retraction.
+/// Slicing parameters controlling layer height, perimeters, infill, speed, retraction, and supports.
 ///
 /// ```
-/// use gslicer_core::SliceSettings;
+/// use gslicer_core::{SliceSettings, SupportType};
 /// let s = SliceSettings::default();
 /// assert_eq!(s.layer_height, 0.2);
 /// assert_eq!(s.perimeters, 2);
 /// assert_eq!(s.infill_percent, 20);
+/// assert_eq!(s.support_type, SupportType::None);
 /// assert!(s.validate());
 /// ```
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -286,6 +329,10 @@ pub struct SliceSettings {
     pub extrusion_width: f64,
     pub retract_length: f64,
     pub retract_speed: f64,
+    pub support_type: SupportType,
+    pub support_overhang_angle: f64,
+    pub support_density: u32,
+    pub support_z_gap: f64,
 }
 
 impl Default for SliceSettings {
@@ -300,6 +347,10 @@ impl Default for SliceSettings {
             extrusion_width: 0.42,
             retract_length: 0.8,
             retract_speed: 35.0,
+            support_type: SupportType::None,
+            support_overhang_angle: 45.0,
+            support_density: 15,
+            support_z_gap: 0.2,
         }
     }
 }
@@ -316,6 +367,12 @@ impl SliceSettings {
     /// s.infill_percent = 20;
     /// s.perimeters = 0;
     /// assert!(!s.validate());
+    /// s.perimeters = 2;
+    /// s.support_overhang_angle = 95.0;
+    /// assert!(!s.validate());
+    /// s.support_overhang_angle = 45.0;
+    /// s.support_density = 0;
+    /// assert!(!s.validate());
     /// ```
     pub fn validate(&self) -> bool {
         if self.layer_height <= 0.0 || self.first_layer_height <= 0.0 {
@@ -330,7 +387,35 @@ impl SliceSettings {
         if self.extrusion_width <= 0.0 || self.retract_length < 0.0 || self.retract_speed <= 0.0 {
             return false;
         }
+        if !self.support_overhang_angle.is_finite()
+            || self.support_overhang_angle <= 0.0
+            || self.support_overhang_angle >= 90.0
+        {
+            return false;
+        }
+        if self.support_density == 0 || self.support_density > 100 {
+            return false;
+        }
+        if !self.support_z_gap.is_finite() || self.support_z_gap < 0.0 {
+            return false;
+        }
         true
+    }
+
+    /// Computes center-to-center support line spacing in millimeters, clamped for clean breakaway.
+    ///
+    /// ```
+    /// use gslicer_core::SliceSettings;
+    /// let mut s = SliceSettings::default();
+    /// assert!((s.support_spacing() - 2.8).abs() < 1.0e-12);
+    /// s.support_density = 100;
+    /// assert!((s.support_spacing() - 1.2).abs() < 1.0e-12);
+    /// s.support_density = 1;
+    /// assert!((s.support_spacing() - 8.0).abs() < 1.0e-12);
+    /// ```
+    pub fn support_spacing(&self) -> f64 {
+        let density = self.support_density.max(1) as f64;
+        (self.extrusion_width * 100.0 / density).clamp(1.2, 8.0)
     }
 
     /// Computes filament extrusion length per millimeter of nozzle travel.

@@ -1,0 +1,83 @@
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn main() {
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    let repo_root = manifest_dir.parent().unwrap_or(&manifest_dir);
+    let web_dir = repo_root.join("web");
+    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
+
+    let index_src = web_dir.join("index.html");
+    let style_src = web_dir.join("style.css");
+    let boot_src = web_dir.join("boot.js");
+    let web_wasm_src = web_dir.join("gslicer.wasm");
+    let target_wasm_src = repo_root
+        .join("target")
+        .join("wasm32-unknown-unknown")
+        .join("release")
+        .join("gslicer_wasm.wasm");
+
+    for path in [
+        &index_src,
+        &style_src,
+        &boot_src,
+        &web_wasm_src,
+        &target_wasm_src,
+    ] {
+        println!("cargo:rerun-if-changed={}", path.display());
+    }
+
+    let (index_file, index_gz) = pack_asset(Some(&index_src), "index.html", &out_dir);
+    let (style_file, style_gz) = pack_asset(Some(&style_src), "style.css", &out_dir);
+    let (boot_file, boot_gz) = pack_asset(Some(&boot_src), "boot.js", &out_dir);
+
+    let wasm_src = if web_wasm_src.is_file() {
+        Some(web_wasm_src)
+    } else if target_wasm_src.is_file() {
+        Some(target_wasm_src)
+    } else {
+        None
+    };
+    let has_wasm = wasm_src.is_some();
+    let (wasm_file, wasm_gz) = pack_asset(wasm_src.as_deref(), "gslicer.wasm", &out_dir);
+
+    let generated = format!(
+        "pub const EMBEDDED_INDEX: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{index_file}\"));\n\
+         pub const EMBEDDED_INDEX_GZIP: bool = {index_gz};\n\
+         pub const EMBEDDED_STYLE: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{style_file}\"));\n\
+         pub const EMBEDDED_STYLE_GZIP: bool = {style_gz};\n\
+         pub const EMBEDDED_BOOT: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{boot_file}\"));\n\
+         pub const EMBEDDED_BOOT_GZIP: bool = {boot_gz};\n\
+         pub const EMBEDDED_WASM: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{wasm_file}\"));\n\
+         pub const EMBEDDED_WASM_GZIP: bool = {wasm_gz};\n\
+         pub const HAS_EMBEDDED_WASM: bool = {has_wasm};\n"
+    );
+    fs::write(out_dir.join("embedded_assets.rs"), generated).expect("write embedded_assets.rs");
+}
+
+fn pack_asset(src: Option<&Path>, name: &str, out_dir: &Path) -> (String, bool) {
+    let Some(src_path) = src.filter(|p| p.is_file()) else {
+        let empty_name = format!("{name}.empty");
+        fs::write(out_dir.join(&empty_name), []).expect("write empty placeholder");
+        return (empty_name, false);
+    };
+
+    if let Ok(output) = Command::new("gzip")
+        .args(["-9", "-n", "-c"])
+        .arg(src_path)
+        .output()
+    {
+        if output.status.success() && !output.stdout.is_empty() {
+            let gz_name = format!("{name}.gz");
+            fs::write(out_dir.join(&gz_name), &output.stdout).expect("write gzipped asset");
+            return (gz_name, true);
+        }
+    }
+
+    let raw_name = format!("{name}.raw");
+    let raw = fs::read(src_path).unwrap_or_default();
+    fs::write(out_dir.join(&raw_name), raw).expect("write raw asset");
+    (raw_name, false)
+}

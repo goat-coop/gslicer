@@ -5,7 +5,9 @@ use std::fs;
 use std::path::Path;
 use std::process;
 
-use gslicer_core::{GCodeEmitter, PrinterProfile, SliceSettings, Slicer, StlParser};
+use gslicer_core::{
+    GCodeEmitter, PrinterProfile, SliceSettings, Slicer, StlParser, SupportType,
+};
 use gslicer_drivers::DriverRegistry;
 
 fn print_usage() {
@@ -24,6 +26,7 @@ fn print_usage() {
     println!("  --layer-height <mm>        Layer height in mm (default: 0.2)");
     println!("  --infill <pct>             Infill percent 0-100 (default: 20)");
     println!("  --perimeters <n>           Perimeter count >= 1 (default: 2)");
+    println!("  --support <mode>           Support mode: none, normal, tree (default: none)");
 }
 
 fn run(args: &[String]) -> Result<(), String> {
@@ -82,6 +85,20 @@ fn run(args: &[String]) -> Result<(), String> {
                 let raw = args.get(i).ok_or("Missing value for --perimeters")?;
                 settings.perimeters =
                     raw.parse().map_err(|_| format!("Invalid perimeters: {raw}"))?;
+            }
+            "--support" => {
+                i += 1;
+                let raw = args.get(i).ok_or("Missing value for --support")?;
+                settings.support_type = match raw.trim().to_ascii_lowercase().as_str() {
+                    "none" => SupportType::None,
+                    "normal" => SupportType::Normal,
+                    "tree" => SupportType::Tree,
+                    _ => {
+                        return Err(format!(
+                            "Invalid support mode '{raw}': expected none, normal, or tree"
+                        ))
+                    }
+                };
             }
             unknown => return Err(format!("Unknown argument: {unknown}")),
         }
