@@ -645,6 +645,24 @@ def extern panel_frame_set_visible_child(frame : Panel.Frame, child : Panel.Widg
   ```
 - **`.vapi` files must use Vala syntax** (not Genie) because `.vapi` declarations are parsed by Vala's parser.
 
+### 11.2 Dynamic `GLib.Module` Plugins & Compact Types
+- **Compact non-copyable types (`GLib.Module`):** `var loaded = (!) mod` tries to copy the compact instance and fails with `duplicating 'Module' instance`. Borrow with `loaded : unowned GLib.Module = (!) mod` or transfer with `loaded : GLib.Module = (owned) mod`.
+- **Residency for GObject `GType`s:** `GLib.Module` has `free_function = "g_module_close"`, so when a `GLib.Module` variable leaves scope it closes the `.so`. Always call `loaded.make_resident()` if the module registers GObject classes, or `dlclose()` will invalidate their static `GType`s.
+- **Exporting & calling C ABI symbols:**
+  ```genie
+  // In the plugin shared_module (.gs):
+  [CCode (cname = "my_plugin_abi_version")]
+  def my_plugin_abi_version() : int
+      return 1
+
+  // In the host loader (.gs):
+  delegate static AbiFn() : int
+  ptr : void* = null
+  if loaded.symbol("my_plugin_abi_version", out ptr) and ptr != null
+      var fn = (AbiFn) ptr
+      var ver = fn()
+  ```
+
 ---
 
 ## 12. Writing & Running Doctests in Genie (Flagship Guide)
@@ -726,7 +744,7 @@ Understanding how `DocTestExtractor` wraps your snippet prevents surprises:
 2. **`[indent=N]` handling:** If the snippet includes `[indent=N]`, it is kept at the top and used as the indent width; otherwise `[indent=4]` is prepended automatically.
 3. **`uses` hoisting:** Any top-level `uses ...` lines are hoisted right after `[indent=N]`.
 4. **Entry point wrapping:**
-   - If the snippet already defines a top-level `init` block or `def main(...)`, it is compiled **as-is** (only `[indent=N]` and `uses` are hoisted).
+   - If the snippet already defines a top-level `init` block or `def main(...)`, it is compiled **as-is** (only `[indent=N]` and `uses` are hoisted). Note: `,throws` only wraps implicit `init` bodies, so snippets with an explicit `init` (e.g., those defining helper classes) must handle errors with `try ... except`.
    - Otherwise, `init` is emitted and every body line is indented by `N` spaces (or wrapped in `try` / `except` when `throws` or `raise` is present).
 5. **Trailing newline:** A trailing `\n` is **always** appended automatically so snippets never fail with EOF dedent errors.
 
@@ -764,6 +782,26 @@ test('doctests', valac_exe,
         meson.project_source_root() / 'src/dbus.gs',
     ],
     protocol: 'tap'
+)
+```
+
+**Testing a plugin/module against a Meson `shared_library`:**
+Pass the generated `.vapi` directory, library name, and `-Wl,-rpath` so both the doctest library and test binaries find the core `.h` and `.so`:
+```meson
+test('doctests-my-driver', valac_doctest,
+    args: [
+        '--doctest', '--doctest-format=tap',
+        '--pkg=glib-2.0', '--pkg=gio-2.0', '--pkg=gee-0.8', '--pkg=gmodule-2.0',
+        '--vapidir=' + meson.project_build_root(),
+        '--pkg=gslicer-core',
+        '-X', '-I' + meson.project_build_root(),
+        '-X', '-L' + meson.project_build_root(),
+        '-X', '-lgslicer-core',
+        '-X', '-Wl,-rpath,' + meson.project_build_root(),
+        meson.project_source_root() / 'drivers/my_vendor/driver.gs',
+    ],
+    depends: [gslicer_core_lib],
+    protocol: 'tap',
 )
 ```
 

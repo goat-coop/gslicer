@@ -30,32 +30,34 @@
 
 ---
 
-## 4. Phased Roadmap
-
-### Phase 1: Project Scaffold & Build Verification
-- Initialize `/home/arc/work/gslicer` with `meson.build`, `src/main.gs`, and a `test()` target running `valac --doctest --doctest-format=tap`.
-- Verify `meson setup build && meson compile -C build && meson test -C build`.
-
-### Phase 2: Minimal GTK4 GUI + `Gtk.GLArea` 3D Viewport
-- Create the main `Gtk.Application` / `Gtk.ApplicationWindow` with a clean header bar and minimal sidebar (printer bed size, layer height, infill, export button).
-- Implement a `Gtk.GLArea` subclass (`src/viewport.gs` or similar) rendering a 3D build plate grid (default 150×150 mm) with smooth orbit/pan/zoom camera controls.
-
-### Phase 3: Model Loading (STL / 3MF)
-- Implement a binary + ASCII STL parser in Genie with doctests covering triangle parsing, bounds calculation, and centering on the build plate.
-- Render loaded meshes in `Gtk.GLArea` with basic shading/normals.
-
-### Phase 4: Slicing & G-Code Export
-- Implement horizontal plane-mesh intersection (contour extraction per Z layer), perimeter/infill generation, and G-code emission (supporting configurable start/end macros and `.gcode` / `.gx` output).
-- Add a layer-preview slider in the viewport to inspect toolpaths before exporting.
-
----
-
-## 5. Design Principles
+## 4. Design Principles
 
 - **Keep it simple and readable:** Small, well-documented `.gs` modules with Genie doctests on non-UI logic.
 - **Test Twice:** Everything that can be documented should have at least one doctest in addition to an integration test that includes it
 - **No UI clutter:** Only expose settings that matter; avoid modal mazes and locked/greyed-out presets.
 - **Hackable:** Easy to tweak bed dimensions, G-code headers/footers, and printer profiles with EXI
+
+---
+
+## 5. Printer Driver Plugin System
+
+Printer-specific dialects, binary packaging, LAN discovery, and network transports live in dynamically loaded `GLib.Module` plugins under `drivers/`, not in core `src/`.
+
+- **Core Library (`libgslicer-core.so`):** Core types live in a single shared library (`gslicer_core_lib` in `meson.build`) linked by `gslicer`, all tests, and all driver plugins. Never compile `core_sources` directly into a plugin or executable.
+- **Driver Contract (`src/core/driver.gs`):**
+  - Subclass `PrinterDriver` and implement `get_driver_id()`, `get_display_name()`, `get_version()`, `supported_models()`, and `create_profile()`.
+  - Override virtual hooks as needed: `supports_model()`, `matches_output_path()`, `default_port()`, `sanitize_remote_filename()`, `package_payload()`, `write_output_file()`, `supports_discovery()`, `discover_printers()`, `supports_network()`, and async transport methods (`fetch_info_async`, `fetch_status_async`, `list_files_async`, `upload_file_async`, `start_print_async`, `pause_print_async`, `resume_print_async`, `cancel_print_async`).
+  - `PrinterProfile` (`src/core/settings.gs`) uses open string fields (`driver_id`, `dialect`, `output_format`, `transport`) and `use_g1_for_travel` so new plugins need no core enum changes.
+- **C ABI Entry Points:** Every plugin `.gs` file must export:
+  - `[CCode (cname = "gslicer_driver_abi_version")] def gslicer_driver_abi_version() : int` returning `PrinterDriver.ABI_VERSION` (`1`).
+  - `[CCode (cname = "gslicer_driver_create")] def gslicer_driver_create() : PrinterDriver` returning a new instance of your `PrinterDriver` subclass.
+- **Build & Discovery:**
+  - Build plugins as `shared_module` in `drivers/meson.build` linking `gslicer_core_lib` with `include_directories: include_directories('..')` and `install_dir: drivers_install_dir` (`<libdir>/gslicer/drivers`).
+  - `DriverRegistry.default_search_dirs()` scans `GSLICER_DRIVER_PATH`, `<exe_dir>/drivers`, `<user_data_dir>/gslicer/drivers`, and `GSlicer.system_driver_dir()`.
+  - Reference implementation: `drivers/flashforge/flashforge.gs` and `drivers/flashforge/driver.gs`.
+- **Testing Plugins:** Add a `doctests-<driver>` Meson target (against `gslicer-core.vapi` + `libgslicer-core.so`) and integration tests using `DriverRegistry.load_plugin_file()`; verify discovery with `./build/gslicer --list-drivers`.
+
+---
 
 ## 6. Coworking with Arc
 
