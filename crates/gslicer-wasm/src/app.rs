@@ -1749,6 +1749,8 @@ impl FrontendApp {
             SupportPlacement::from_str_lossy(&host.dom_get_value("set-support-placement"));
         let support_overhang_angle =
             parse_f64(&host.dom_get_value("set-support-angle"), 45.0).clamp(5.0, 85.0);
+        let support_max_span =
+            parse_f64(&host.dom_get_value("set-support-span"), 5.5).clamp(1.5, 50.0);
 
         SliceSettings {
             layer_height,
@@ -1781,6 +1783,7 @@ impl FrontendApp {
             support_type,
             support_placement,
             support_overhang_angle,
+            support_max_span,
             support_density: 15,
             support_z_gap: layer_height,
         }

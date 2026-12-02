@@ -34,6 +34,7 @@ fn print_usage() {
     println!("  --offset-y <mm>              Shift mesh Y placement relative to bed center");
     println!("  --support <mode>             Support mode: none, normal, tree (default: none)");
     println!("  --overhang <deg>             Support overhang angle threshold (default: 45)");
+    println!("  --support-span <mm>          Max unsupported edge/bridge span in mm (default: 5.5)");
     println!("  --support-placement <mode>   Support placement: everywhere, buildplate_only");
     println!("  --support-buildplate-only    Only place supports on build plate / raft");
     println!("  --adhesion <mode>            Bed adhesion: none, skirt, brim, raft (default: skirt)");
@@ -61,6 +62,7 @@ fn run(args: &[String]) -> Result<(), String> {
     let mut adhesion_override: Option<AdhesionType> = None;
     let mut z_hop_override: Option<f64> = None;
     let mut overhang_override: Option<f64> = None;
+    let mut support_span_override: Option<f64> = None;
     let mut min_contact_override: Option<f64> = None;
     let mut rot_x_deg: f64 = 0.0;
     let mut rot_y_deg: f64 = 0.0;
@@ -196,6 +198,12 @@ fn run(args: &[String]) -> Result<(), String> {
                 overhang_override =
                     Some(raw.parse().map_err(|_| format!("Invalid overhang angle: {raw}"))?);
             }
+            "--support-span" => {
+                i += 1;
+                let raw = args.get(i).ok_or("Missing value for --support-span")?;
+                support_span_override =
+                    Some(raw.parse().map_err(|_| format!("Invalid --support-span: {raw}"))?);
+            }
             "--min-contact" => {
                 i += 1;
                 let raw = args.get(i).ok_or("Missing value for --min-contact")?;
@@ -267,6 +275,9 @@ fn run(args: &[String]) -> Result<(), String> {
     }
     if let Some(ang) = overhang_override {
         settings.support_overhang_angle = ang;
+    }
+    if let Some(span) = support_span_override {
+        settings.support_max_span = span;
     }
     if let Some(area) = min_contact_override {
         settings.min_bed_contact_area = area;

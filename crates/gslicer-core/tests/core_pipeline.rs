@@ -930,15 +930,34 @@ fn buildplate_only_supports_prune_model_resting_normal_and_tree_supports() {
         plate_only.support_placement = SupportPlacement::BuildPlateOnly;
         let plate_layers = Slicer::slice_mesh(&mesh, &plate_only);
 
-        // Zero support segments above the lower deck x=[4.2..11.8] at layer 6.
-        let has_above_deck_plate = plate_layers[6].supports.iter().any(|s| {
+        // Zero supports rest directly above the lower deck at deck-landing height (layer 4) in BuildPlateOnly,
+        // and Normal mode also emits zero segments over x=[4.2..11.8] at layer 6.
+        let check_layer = if support_type == SupportType::Normal {
+            6
+        } else {
+            4
+        };
+        let has_above_deck_plate = plate_layers[check_layer].supports.iter().any(|s| {
             let mx = (s.a.x + s.b.x) * 0.5;
-            mx > 4.2 && mx < 11.8
+            let my = (s.a.y + s.b.y) * 0.5;
+            mx > 4.2 && mx < 11.8 && my > 0.2 && my < 9.8
         });
         assert!(
             !has_above_deck_plate,
-            "Expected {support_type:?} BuildPlateOnly to omit supports resting on lower deck"
+            "Expected {support_type:?} BuildPlateOnly to omit supports resting on lower deck at layer {check_layer}"
         );
+        // Zero supports ever pass through the lower deck itself (layers 0..=3, z=0..4).
+        for idx in 0..=3 {
+            let enters_deck = plate_layers[idx].supports.iter().any(|s| {
+                let mx = (s.a.x + s.b.x) * 0.5;
+                let my = (s.a.y + s.b.y) * 0.5;
+                mx > 0.2 && mx < 11.8 && my > 0.2 && my < 9.8
+            });
+            assert!(
+                !enters_deck,
+                "Expected {support_type:?} BuildPlateOnly layer {idx} not to enter lower deck"
+            );
+        }
 
         // Exterior cantilever wing x > 13 keeps supports all the way down to layer 0.
         let has_exterior_at_l0 = plate_layers[0]
@@ -1146,4 +1165,216 @@ fn overhang_angle_threshold_filters_sloped_walls_and_chamfer_slivers() {
         let plan80 = SupportPlan::build(&mesh, &slice_zs, &print_zs, &heights, &settings);
         assert!(plan80.layer_segments(6, &[], 0.55).is_empty(), "{support_type:?} 80 deg should emit zero supports");
     }
+}
+
+#[test]
+fn tree_support_routes_around_protruding_obstacle_without_passthrough() {
+    // Vertical spine + protruding mid-height corner shelf (z=8..12) + upper overhang (z=24..28).
+    let mut mesh = Mesh::new("protruding_obstacle");
+    add_box(&mut mesh, Vec3::new(0.0, 0.0, 0.0), Vec3::new(6.0, 12.0, 28.0));
+    add_box(&mut mesh, Vec3::new(6.0, 2.0, 8.0), Vec3::new(14.0, 10.0, 12.0));
+    add_box(&mut mesh, Vec3::new(6.0, 2.0, 24.0), Vec3::new(16.0, 10.0, 28.0));
+
+    for placement in [SupportPlacement::BuildPlateOnly, SupportPlacement::Everywhere] {
+        let mut settings = SliceSettings::default();
+        settings.layer_height = 0.5;
+        settings.first_layer_height = 0.5;
+        settings.min_bed_contact_area = 0.0;
+        settings.support_type = SupportType::Tree;
+        settings.support_placement = placement;
+        settings.support_overhang_angle = 45.0;
+        settings.support_z_gap = 0.5;
+
+        let layers = Slicer::slice_mesh(&mesh, &settings);
+        // Overhang underside is z=24; with z_gap=0.5, top support layer reaches z<=23.5 (layer 46).
+        let mut active_layers = Vec::new();
+        for (idx, layer) in layers.iter().enumerate() {
+            if !layer.supports.is_empty() {
+                active_layers.push(idx);
+            }
+            // Zero support segments may ever enter the protruding mid-height shelf (z=8..12).
+            if layer.z > 8.2 && layer.z < 11.8 {
+                let inside_obstacle = layer.supports.iter().any(|s| {
+                    let mx = (s.a.x + s.b.x) * 0.5;
+                    let my = (s.a.y + s.b.y) * 0.5;
+                    mx > 6.1 && mx < 13.9 && my > 2.1 && my < 9.9
+                });
+                assert!(
+                    !inside_obstacle,
+                    "{placement:?}: tree support passed through mid-height obstacle at layer {idx} (z={})",
+                    layer.z
+                );
+            }
+        }
+
+        assert!(
+            active_layers.contains(&0),
+            "{placement:?}: routed tree support must reach build plate layer 0"
+        );
+        // Check complete vertical continuity from layer 0 up to the highest supported layer (no gaps/floating trunks).
+        let top_supported = *active_layers.last().unwrap();
+        assert!(top_supported >= 44, "{placement:?}: expected top support near overhang z=23.5, got layer {top_supported}");
+        for idx in 0..=top_supported {
+            assert!(
+                !layers[idx].supports.is_empty(),
+                "{placement:?}: vertical gap (floating trunk or missing stump) at layer {idx} of 0..={top_supported}"
+            );
+        }
+
+        // At mid-height obstacle z=10 (layer 19), at least one trunk must be routed cleanly outside the shelf.
+        let obstacle_layer = &layers[19];
+        let routed_outside = obstacle_layer.supports.iter().any(|s| {
+            let mx = (s.a.x + s.b.x) * 0.5;
+            let my = (s.a.y + s.b.y) * 0.5;
+            mx > 14.0 || my < 2.0 || my > 10.0
+        });
+        assert!(
+            routed_outside,
+            "{placement:?}: expected tree trunk at obstacle height to route around shelf"
+        );
+    }
+}
+
+#[test]
+fn tree_support_has_flared_cone_tip_and_cone_base() {
+    let mut mesh = Mesh::new("tall_l_bracket");
+    add_box(&mut mesh, Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 12.0, 20.0));
+    add_box(&mut mesh, Vec3::new(10.0, 0.0, 16.0), Vec3::new(16.0, 12.0, 20.0));
+
+    let mut settings = SliceSettings::default();
+    settings.layer_height = 0.25;
+    settings.first_layer_height = 0.25;
+    settings.min_bed_contact_area = 0.0;
+    settings.support_type = SupportType::Tree;
+    settings.support_max_span = 12.0;
+    settings.support_z_gap = 0.25;
+
+    let layers = Slicer::slice_mesh(&mesh, &settings);
+    let top_idx = layers.iter().rposition(|l| !l.supports.is_empty()).unwrap();
+    // 16.0 - 0.25 = 15.75 -> layer 62; neck ~2mm below is ~layer 54; mid-height ~layer 24 (z=6.25); base is layer 0.
+    let neck_idx = top_idx.saturating_sub(8);
+    let mid_idx = 24usize;
+
+    let max_extent_from_centroid = |segs: &[gslicer_core::Segment2D]| -> f64 {
+        let mut sx = 0.0;
+        let mut sy = 0.0;
+        for s in segs {
+            sx += s.a.x + s.b.x;
+            sy += s.a.y + s.b.y;
+        }
+        let n = (segs.len() * 2) as f64;
+        let cx = sx / n;
+        let cy = sy / n;
+        segs.iter()
+            .flat_map(|s| [s.a, s.b])
+            .map(|p| (p.x - cx).hypot(p.y - cy))
+            .fold(0.0, f64::max)
+    };
+
+    let tip_r = max_extent_from_centroid(&layers[top_idx].supports);
+    let neck_r = max_extent_from_centroid(&layers[neck_idx].supports);
+    let mid_r = max_extent_from_centroid(&layers[mid_idx].supports);
+    let base_r = max_extent_from_centroid(&layers[0].supports);
+
+    assert!(
+        tip_r > neck_r + 0.35,
+        "Expected flared cone tip ({tip_r:.2} mm) > neck ({neck_r:.2} mm) + 0.35"
+    );
+    assert!(
+        base_r > mid_r + 1.0,
+        "Expected flared cone base ({base_r:.2} mm) > mid-trunk ({mid_r:.2} mm) + 1.0"
+    );
+    assert!(
+        layers[top_idx].supports.len() > 12,
+        "Expected multi-ring tip contact pad (>12 segs), got {}",
+        layers[top_idx].supports.len()
+    );
+    assert!(
+        layers[0].supports.len() >= 36,
+        "Expected multi-ring conical root foot pad (>=36 segs), got {}",
+        layers[0].supports.len()
+    );
+}
+
+#[test]
+fn long_overhanging_edge_and_large_ceiling_get_distance_spaced_supports() {
+    // Part A: 30mm narrow overhanging edge along X (x=4..34, y=0..2, z=12..14).
+    let mut edge_beam = Mesh::new("long_edge");
+    add_box(&mut edge_beam, Vec3::new(0.0, 0.0, 0.0), Vec3::new(4.0, 2.0, 14.0));
+    add_box(&mut edge_beam, Vec3::new(4.0, 0.0, 12.0), Vec3::new(34.0, 2.0, 14.0));
+
+    let mut settings = SliceSettings::default();
+    settings.layer_height = 0.5;
+    settings.first_layer_height = 0.5;
+    settings.min_bed_contact_area = 0.0;
+    settings.support_type = SupportType::Tree;
+    settings.support_max_span = 5.5;
+    settings.support_z_gap = 0.5;
+
+    let edge_layers = Slicer::slice_mesh(&edge_beam, &settings);
+    let edge_top = edge_layers.iter().rposition(|l| !l.supports.is_empty()).unwrap();
+    // Collect unique ring centers on the tip layer by grouping points within 2.2mm.
+    let extract_centers = |segs: &[gslicer_core::Segment2D]| -> Vec<Vec2> {
+        let mut centers: Vec<(f64, f64, usize)> = Vec::new();
+        for s in segs {
+            for p in [s.a, s.b] {
+                if let Some(c) = centers.iter_mut().find(|c| {
+                    let cx = c.0 / c.2 as f64;
+                    let cy = c.1 / c.2 as f64;
+                    (p.x - cx).hypot(p.y - cy) < 2.2
+                }) {
+                    c.0 += p.x;
+                    c.1 += p.y;
+                    c.2 += 1;
+                } else {
+                    centers.push((p.x, p.y, 1));
+                }
+            }
+        }
+        centers
+            .into_iter()
+            .map(|(sx, sy, n)| Vec2::new(sx / n as f64, sy / n as f64))
+            .collect()
+    };
+
+    let mut edge_tips = extract_centers(&edge_layers[edge_top].supports);
+    edge_tips.sort_by(|a, b| a.x.total_cmp(&b.x));
+    assert!(
+        edge_tips.len() >= 4,
+        "Expected >= 4 tips spaced along 30mm overhanging edge, got {}",
+        edge_tips.len()
+    );
+    assert!(edge_tips.first().unwrap().x < 10.0, "Edge start unsupported: {:?}", edge_tips);
+    assert!(edge_tips.last().unwrap().x > 28.0, "Edge end unsupported: {:?}", edge_tips);
+    for w in edge_tips.windows(2) {
+        let gap = w[1].x - w[0].x;
+        assert!(
+            gap <= 7.5,
+            "Unsupported edge gap too large ({gap:.2} mm) between {:?} and {:?}",
+            w[0],
+            w[1]
+        );
+    }
+
+    // Part B: 24x24mm large ceiling overhang (x=4..28, y=0..24, z=12..14).
+    let mut wide_ceiling = Mesh::new("wide_ceiling");
+    add_box(&mut wide_ceiling, Vec3::new(0.0, 0.0, 0.0), Vec3::new(4.0, 24.0, 14.0));
+    add_box(&mut wide_ceiling, Vec3::new(4.0, 0.0, 12.0), Vec3::new(28.0, 24.0, 14.0));
+
+    let ceil_layers = Slicer::slice_mesh(&wide_ceiling, &settings);
+    let ceil_top = ceil_layers.iter().rposition(|l| !l.supports.is_empty()).unwrap();
+    let ceil_tips = extract_centers(&ceil_layers[ceil_top].supports);
+    assert!(
+        ceil_tips.len() >= 9,
+        "Expected >= 9 distance-spaced support tips under 24x24mm ceiling, got {}",
+        ceil_tips.len()
+    );
+    let min_x = ceil_tips.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
+    let max_x = ceil_tips.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max);
+    let min_y = ceil_tips.iter().map(|p| p.y).fold(f64::INFINITY, f64::min);
+    let max_y = ceil_tips.iter().map(|p| p.y).fold(f64::NEG_INFINITY, f64::max);
+    assert!(
+        max_x - min_x > 14.0 && max_y - min_y > 14.0,
+        "Expected tips distributed across full ceiling, got X=[{min_x:.1}..{max_x:.1}], Y=[{min_y:.1}..{max_y:.1}]"
+    );
 }

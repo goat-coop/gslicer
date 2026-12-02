@@ -223,12 +223,16 @@
                         <span>Overhang (°)</span>
                         <input id="set-support-angle" type="number" step="5" min="5" max="85" value="45" title="Minimum overhang angle from vertical that receives support (higher = fewer supports)">
                     </label>
-                    <label class="setting-field setting-field-full">
+                    <label class="setting-field">
                         <span>Support Placement</span>
                         <select id="set-support-placement">
                             <option value="everywhere" selected>Everywhere</option>
                             <option value="buildplate_only">Build Plate / Raft Only</option>
                         </select>
+                    </label>
+                    <label class="setting-field">
+                        <span>Max Span (mm)</span>
+                        <input id="set-support-span" type="number" step="0.5" min="2" max="25" value="5.5" title="Maximum unsupported span along overhanging edges and bridges before adding another support">
                     </label>
                     <label class="setting-field">
                         <span>Adhesion</span>

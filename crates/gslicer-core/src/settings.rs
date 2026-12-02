@@ -465,6 +465,7 @@ impl PrinterProfile {
 /// assert!((s.min_bed_contact_area - 64.0).abs() < 1.0e-9);
 /// assert_eq!(s.support_type, SupportType::None);
 /// assert_eq!(s.support_placement, SupportPlacement::Everywhere);
+/// assert!((s.support_max_span - 5.5).abs() < 1.0e-9);
 /// assert!(s.validate());
 /// ```
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -500,6 +501,7 @@ pub struct SliceSettings {
     pub support_type: SupportType,
     pub support_placement: SupportPlacement,
     pub support_overhang_angle: f64,
+    pub support_max_span: f64,
     pub support_density: u32,
     pub support_z_gap: f64,
 }
@@ -537,6 +539,7 @@ impl Default for SliceSettings {
             support_type: SupportType::None,
             support_placement: SupportPlacement::Everywhere,
             support_overhang_angle: 45.0,
+            support_max_span: 5.5,
             support_density: 15,
             support_z_gap: 0.2,
         }
@@ -580,6 +583,11 @@ impl SliceSettings {
     /// s.support_overhang_angle = 95.0;
     /// assert!(!s.validate());
     /// s.support_overhang_angle = 45.0;
+    /// s.support_max_span = 1.0;
+    /// assert!(!s.validate());
+    /// s.support_max_span = 60.0;
+    /// assert!(!s.validate());
+    /// s.support_max_span = 5.5;
     /// s.support_density = 0;
     /// assert!(!s.validate());
     /// ```
@@ -630,6 +638,12 @@ impl SliceSettings {
         if !self.support_overhang_angle.is_finite()
             || self.support_overhang_angle <= 0.0
             || self.support_overhang_angle >= 90.0
+        {
+            return false;
+        }
+        if !self.support_max_span.is_finite()
+            || self.support_max_span < 1.5
+            || self.support_max_span > 50.0
         {
             return false;
         }
