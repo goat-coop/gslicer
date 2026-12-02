@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use gslicer_core::{
-    DriverAction, MaterialPreset, PrinterModelInfo, PrinterProfile, PrinterStatus, SliceLayer,
-    SliceSettings, SupportType,
+    DriverAction, GCodeEmitter, MaterialPreset, PrinterModelInfo, PrinterProfile, PrinterStatus,
+    SliceLayer, SliceSettings, SupportType,
 };
 use gslicer_drivers::{FlashForgeOp, FlashForgeSession};
 use serde::{Deserialize, Serialize};
@@ -770,6 +770,7 @@ impl FrontendApp {
         let finished = step.finished;
 
         if completed > self.slice_rendered_layers {
+            let purge_settings = self.slice_pending_settings.as_ref().cloned().unwrap_or_default();
             let slice_layers: &[SliceLayer] = if let Some(job) = &self.runtime.slice_job {
                 job.layers()
             } else {
@@ -779,6 +780,9 @@ impl FrontendApp {
             let start = self.slice_rendered_layers.min(end);
             let mut delta = Vec::new();
             for layer in &slice_layers[start..end] {
+                if layer.index == 0 {
+                    self.append_purge_line_floats(layer, &purge_settings, &mut delta);
+                }
                 layer.append_to_line_buffer_filtered(&mut delta, self.slice_include_travel);
             }
             self.viewport.append_toolpath_floats(host, &delta);
@@ -856,13 +860,50 @@ impl FrontendApp {
         self.show_travel_pref = include_travel;
 
         let end = layer_num.min(self.runtime.layers.len());
+        let settings = self
+            .sliced_settings
+            .clone()
+            .unwrap_or_else(|| self.read_slice_settings(host));
         let mut floats = Vec::new();
-        for layer in &self.runtime.layers[..end] {
+        for (i, layer) in self.runtime.layers[..end].iter().enumerate() {
+            if i == 0 {
+                self.append_purge_line_floats(layer, &settings, &mut floats);
+            }
             layer.append_to_line_buffer_filtered(&mut floats, include_travel);
         }
         self.viewport.set_toolpath_floats(host, &floats);
         host.dom_set_text("layer-label", &format!("{layer_num} / {}", self.sliced_layers));
         self.viewport.render_if_needed(host);
+    }
+
+    fn append_purge_line_floats(
+        &self,
+        layer0: &SliceLayer,
+        settings: &SliceSettings,
+        out: &mut Vec<f32>,
+    ) {
+        let fallback_profile;
+        let profile = match &self.active_profile {
+            Some(p) => p,
+            None => {
+                fallback_profile = self
+                    .runtime
+                    .registry
+                    .create_profile("flashforge-adventurer-3-lite", "local", "", "", 0)
+                    .unwrap_or_default();
+                &fallback_profile
+            }
+        };
+        let Some([p0, p1, p2, p3]) = GCodeEmitter::compute_purge_line(layer0, profile, settings) else {
+            return;
+        };
+        let zf = layer0.z as f32;
+        let (r, g, b) = (0.98f32, 0.80f32, 0.15f32);
+        for (a, b_pt) in [(p0, p1), (p1, p2), (p2, p3)] {
+            out.extend_from_slice(&[
+                a.x as f32, a.y as f32, zf, r, g, b, b_pt.x as f32, b_pt.y as f32, zf, r, g, b,
+            ]);
+        }
     }
 
     fn download_job(&mut self, host: &mut impl FrontendHost) {
@@ -1609,7 +1650,7 @@ impl FrontendApp {
             .clamp(0, 100) as u32;
         let print_speed = parse_f64(&host.dom_get_value("set-print-speed"), 45.0).max(5.0);
         let first_layer_speed =
-            parse_f64(&host.dom_get_value("set-first-layer-speed"), 15.0).max(5.0);
+            parse_f64(&host.dom_get_value("set-first-layer-speed"), 5.0).max(1.0);
         let travel_speed = parse_f64(&host.dom_get_value("set-travel-speed"), 120.0).max(10.0);
         let fan_speed_percent = (parse_f64(&host.dom_get_value("set-fan-speed"), 50.0).round()
             as i64)
@@ -1631,6 +1672,9 @@ impl FrontendApp {
             extrusion_width: 0.42,
             retract_length: self.selected_retract_length.max(0.0),
             retract_speed: 35.0,
+            purge_line: true,
+            skirt_loops: 2,
+            skirt_distance: 3.0,
             support_type,
             support_overhang_angle,
             support_density: 15,
@@ -1776,7 +1820,7 @@ mod tests {
         assert_eq!(host.values.get("set-hotend-temp").map(String::as_str), Some("240"));
         assert_eq!(host.values.get("set-bed-temp").map(String::as_str), Some("80"));
         assert_eq!(host.values.get("set-fan-speed").map(String::as_str), Some("50"));
-        assert_eq!(host.values.get("set-first-layer-speed").map(String::as_str), Some("15"));
+        assert_eq!(host.values.get("set-first-layer-speed").map(String::as_str), Some("5"));
 
         app.on_click(&mut host, "btn-demo-cube");
         assert!(app.mesh_loaded);
@@ -1810,12 +1854,18 @@ mod tests {
         assert_eq!(host.disabled.get("btn-download"), Some(&false));
         assert_eq!(host.values.get("layer-slider").map(String::as_str), Some("40"));
 
-        // Verify packaged .gx G-code respects first-layer F900, M107 on layer 0, and M106 S128 on layer 4.
+        // Verify packaged .gx G-code includes purge line, first-layer F300 (no F7200), skirt on layer 0, M107, and M106 S128 on layer 4.
+        assert!(app.runtime.layers[0]
+            .toolpaths
+            .iter()
+            .any(|tp| tp.kind == gslicer_core::MoveKind::Skirt));
         let (_, pkg_bytes) = app.runtime.last_package.as_ref().unwrap();
         let gx_text = String::from_utf8_lossy(pkg_bytes);
+        assert!(gx_text.contains(";PURGE_LINE"));
         let l0 = gx_text.split(";LAYER:0").nth(1).unwrap().split(";LAYER:1").next().unwrap();
         assert!(l0.contains("\nM107\n"));
-        assert!(l0.contains("F900"));
+        assert!(l0.contains("F300"));
+        assert!(!l0.contains("F7200"));
         let l4 = gx_text.split(";LAYER:4").nth(1).unwrap().split(";LAYER:5").next().unwrap();
         assert!(l4.contains("\nM106 S128\n"));
 

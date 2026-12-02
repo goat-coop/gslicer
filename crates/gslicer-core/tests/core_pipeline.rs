@@ -295,7 +295,7 @@ fn first_layer_speed_fan_delay_and_material_presets() {
     settings.layer_height = 1.0;
     settings.first_layer_height = 1.0;
 
-    // Apply PET-G preset: 240C / 80C / 50% fan / 45 mm/s / 15 mm/s first layer.
+    // Apply PET-G preset: 240C / 80C / 50% fan / 45 mm/s / 5 mm/s first layer.
     MaterialPreset::find("petg")
         .unwrap()
         .apply_to(&mut settings, &mut profile);
@@ -303,16 +303,36 @@ fn first_layer_speed_fan_delay_and_material_presets() {
     assert_eq!(profile.bed_temp, 80);
     assert_eq!(settings.fan_speed_percent, 50);
     assert_eq!(settings.print_speed, 45.0);
-    assert_eq!(settings.first_layer_speed, 15.0);
+    assert_eq!(settings.first_layer_speed, 5.0);
 
     let layers = Slicer::slice_mesh(&cube, &settings);
     assert_eq!(layers.len(), 10);
-    let gcode = GCodeEmitter::emit(&layers, &profile, &settings);
+    assert_eq!(layers[0].skirt.len(), 2);
+    assert!(layers[1].skirt.is_empty());
 
-    // Layer 0 uses M107 and F900 (15 mm/s).
+    let first_skirt_idx = layers[0]
+        .toolpaths
+        .iter()
+        .position(|tp| tp.kind == MoveKind::Skirt)
+        .expect("Layer 0 should contain skirt moves");
+    let first_perim_idx = layers[0]
+        .toolpaths
+        .iter()
+        .position(|tp| tp.kind == MoveKind::Perimeter)
+        .expect("Layer 0 should contain perimeter moves");
+    assert!(first_skirt_idx < first_perim_idx);
+    assert!(!layers[1].toolpaths.iter().any(|tp| tp.kind == MoveKind::Skirt));
+
+    let gcode = GCodeEmitter::emit(&layers, &profile, &settings);
+    let purge_pos = gcode.find(";PURGE_LINE").expect("Missing ;PURGE_LINE");
+    let layer0_pos = gcode.find(";LAYER:0").expect("Missing ;LAYER:0");
+    assert!(purge_pos < layer0_pos);
+
+    // Layer 0 uses M107 and F300 (5 mm/s) for BOTH print and travel moves (no F7200).
     let l0 = gcode.split(";LAYER:0").nth(1).unwrap().split(";LAYER:1").next().unwrap();
     assert!(l0.contains("\nM107\n"));
-    assert!(l0.contains("F900"));
+    assert!(l0.contains("F300"));
+    assert!(!l0.contains("F7200"));
     assert!(!l0.contains("M106"));
 
     // Layers 1..=3 keep fan off and run at normal print speed F2700 (45 mm/s).
@@ -363,7 +383,7 @@ fn absolute_extrusion_m82_monotonic_retract_and_layer_reset() {
     let g92_pos = gcode[m82_pos..].find("G92 E0").unwrap() + m82_pos;
     assert!(g90_pos < m82_pos && m82_pos < g92_pos);
 
-    // Verify monotonic E within each layer, exact retract/de-retract, and per-layer G92 E0 resets.
+    // Verify monotonic E within purge + each layer, exact retract/de-retract, and G92 resets.
     let mut g92_count = 0usize;
     let mut cur_e = 0.0_f64;
     let mut retracted = false;
@@ -372,7 +392,7 @@ fn absolute_extrusion_m82_monotonic_retract_and_layer_reset() {
 
     for raw in gcode.lines() {
         let line = raw.split(';').next().unwrap_or("").trim();
-        if line == ";LAYER:0" || raw.starts_with(";LAYER:0") {
+        if raw.starts_with(";PURGE_LINE") {
             body_started = true;
         }
         if !body_started || line.is_empty() {
@@ -415,7 +435,7 @@ fn absolute_extrusion_m82_monotonic_retract_and_layer_reset() {
             }
         }
     }
-    assert_eq!(g92_count, 19);
+    assert_eq!(g92_count, 20);
 
     // Compare total extruded filament across M82 and M83 modes.
     let est_m82 = GCodeEmitter::estimate_filament_mm(&gcode);
@@ -428,6 +448,76 @@ fn absolute_extrusion_m82_monotonic_retract_and_layer_reset() {
         (est_m82 - est_m83).abs() < 0.05,
         "M82 ({est_m82}) and M83 ({est_m83}) filament totals diverged"
     );
+}
+
+#[test]
+fn tree_supports_clean_base_and_skirt_encloses_supports() {
+    let mesh = build_overhang_l_bracket();
+    let mut settings = SliceSettings::default();
+    settings.layer_height = 0.5;
+    settings.first_layer_height = 0.5;
+    settings.support_z_gap = 0.5;
+    settings.support_type = SupportType::Tree;
+
+    let layers = Slicer::slice_mesh(&mesh, &settings);
+    let l0 = &layers[0];
+    assert!(!l0.supports.is_empty());
+    assert_eq!(l0.skirt.len(), 2);
+
+    // Every emitted tree ring (trunk or base brim) has 12 sides: no ragged partial-arc scraps.
+    assert_eq!(l0.supports.len() % 12, 0);
+
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for c in &l0.contours {
+        for p in &c.points {
+            min_x = min_x.min(p.x);
+            max_x = max_x.max(p.x);
+            min_y = min_y.min(p.y);
+            max_y = max_y.max(p.y);
+        }
+    }
+    for s in &l0.supports {
+        for p in [s.a, s.b] {
+            min_x = min_x.min(p.x);
+            max_x = max_x.max(p.x);
+            min_y = min_y.min(p.y);
+            max_y = max_y.max(p.y);
+        }
+    }
+
+    let mut sk_min_x = f64::INFINITY;
+    let mut sk_max_x = f64::NEG_INFINITY;
+    let mut sk_min_y = f64::INFINITY;
+    let mut sk_max_y = f64::NEG_INFINITY;
+    for p in &l0.skirt[0].points {
+        sk_min_x = sk_min_x.min(p.x);
+        sk_max_x = sk_max_x.max(p.x);
+        sk_min_y = sk_min_y.min(p.y);
+        sk_max_y = sk_max_y.max(p.y);
+    }
+
+    assert!(sk_min_x < min_x && sk_max_x > max_x);
+    assert!(sk_min_y < min_y && sk_max_y > max_y);
+
+    let first_skirt = l0
+        .toolpaths
+        .iter()
+        .position(|tp| tp.kind == MoveKind::Skirt)
+        .unwrap();
+    let first_perim = l0
+        .toolpaths
+        .iter()
+        .position(|tp| tp.kind == MoveKind::Perimeter)
+        .unwrap();
+    let first_support = l0
+        .toolpaths
+        .iter()
+        .position(|tp| tp.kind == MoveKind::Support)
+        .unwrap();
+    assert!(first_skirt < first_perim && first_perim < first_support);
 }
 
 #[test]

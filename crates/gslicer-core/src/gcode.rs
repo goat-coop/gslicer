@@ -21,6 +21,121 @@ use crate::slicer::{MoveKind, SliceLayer};
 pub struct GCodeEmitter;
 
 impl GCodeEmitter {
+    /// Computes a collision-free two-pass bed-edge purge line for layer 0, if enabled and space allows.
+    ///
+    /// Returns `[p0, p1, p2, p3]` representing two parallel extrusion passes along the nearest clear
+    /// bed edge, respecting corner (`[0..bed]`) and center (`[-bed/2..bed/2]`) bed origins.
+    ///
+    /// ```
+    /// use gslicer_core::{GCodeEmitter, MoveKind, OriginMode, PrinterProfile, SliceLayer, SliceSettings, ToolpathSegment, Vec2};
+    /// let mut layer = SliceLayer::new(0, 0.2, 0.2);
+    /// layer.toolpaths.push(ToolpathSegment::new(Vec2::new(-10.0, -10.0), Vec2::new(10.0, 10.0), MoveKind::Perimeter));
+    /// let mut profile = PrinterProfile::default();
+    /// profile.origin_mode = OriginMode::Center;
+    /// let settings = SliceSettings::default();
+    /// let pts = GCodeEmitter::compute_purge_line(&layer, &profile, &settings).unwrap();
+    /// assert!((pts[0].y - (-71.0)).abs() < 1.0e-6);
+    /// assert!(pts[1].x > pts[0].x);
+    ///
+    /// let mut off = settings;
+    /// off.purge_line = false;
+    /// assert!(GCodeEmitter::compute_purge_line(&layer, &profile, &off).is_none());
+    /// ```
+    pub fn compute_purge_line(
+        layer0: &SliceLayer,
+        profile: &PrinterProfile,
+        settings: &SliceSettings,
+    ) -> Option<[Vec2; 4]> {
+        if !settings.purge_line || profile.bed_width < 20.0 || profile.bed_depth < 20.0 {
+            return None;
+        }
+        let (min_x, max_x, min_y, max_y) = if profile.uses_center_origin() {
+            (
+                -profile.bed_width * 0.5,
+                profile.bed_width * 0.5,
+                -profile.bed_depth * 0.5,
+                profile.bed_depth * 0.5,
+            )
+        } else {
+            (0.0, profile.bed_width, 0.0, profile.bed_depth)
+        };
+
+        let mut l_min_x = f64::INFINITY;
+        let mut l_max_x = f64::NEG_INFINITY;
+        let mut l_min_y = f64::INFINITY;
+        let mut l_max_y = f64::NEG_INFINITY;
+        for tp in &layer0.toolpaths {
+            if tp.kind == MoveKind::Travel {
+                continue;
+            }
+            l_min_x = l_min_x.min(tp.start.x).min(tp.end.x);
+            l_max_x = l_max_x.max(tp.start.x).max(tp.end.x);
+            l_min_y = l_min_y.min(tp.start.y).min(tp.end.y);
+            l_max_y = l_max_y.max(tp.start.y).max(tp.end.y);
+        }
+        let has_bounds = l_min_x.is_finite();
+
+        let edge = 4.0;
+        let step = settings.extrusion_width.max(0.4);
+        let gap = 2.0;
+        let len_x = (profile.bed_width - 30.0).clamp(20.0, 50.0);
+        let len_y = (profile.bed_depth - 30.0).clamp(20.0, 50.0);
+
+        let fy0 = min_y + edge;
+        let fy1 = fy0 + step;
+        if !has_bounds || l_min_y > fy1 + gap {
+            let x0 = min_x + 15.0;
+            let x1 = x0 + len_x;
+            return Some([
+                Vec2::new(x0, fy0),
+                Vec2::new(x1, fy0),
+                Vec2::new(x1, fy1),
+                Vec2::new(x0, fy1),
+            ]);
+        }
+
+        let lx0 = min_x + edge;
+        let lx1 = lx0 + step;
+        if !has_bounds || l_min_x > lx1 + gap {
+            let y0 = min_y + 15.0;
+            let y1 = y0 + len_y;
+            return Some([
+                Vec2::new(lx0, y0),
+                Vec2::new(lx0, y1),
+                Vec2::new(lx1, y1),
+                Vec2::new(lx1, y0),
+            ]);
+        }
+
+        let rx0 = max_x - edge;
+        let rx1 = rx0 - step;
+        if !has_bounds || l_max_x < rx1 - gap {
+            let y0 = min_y + 15.0;
+            let y1 = y0 + len_y;
+            return Some([
+                Vec2::new(rx0, y0),
+                Vec2::new(rx0, y1),
+                Vec2::new(rx1, y1),
+                Vec2::new(rx1, y0),
+            ]);
+        }
+
+        let by0 = max_y - edge;
+        let by1 = by0 - step;
+        if !has_bounds || l_max_y < by1 - gap {
+            let x0 = min_x + 15.0;
+            let x1 = x0 + len_x;
+            return Some([
+                Vec2::new(x0, by0),
+                Vec2::new(x1, by0),
+                Vec2::new(x1, by1),
+                Vec2::new(x0, by1),
+            ]);
+        }
+
+        None
+    }
+
     /// Emits complete G-code for the given sliced layers, printer profile, and slice settings.
     ///
     /// ```
@@ -31,23 +146,31 @@ impl GCodeEmitter {
     /// layer.toolpaths.push(ToolpathSegment::new(Vec2::new(20.0, 20.0), Vec2::new(10.0, 20.0), MoveKind::Infill));
     /// layer.toolpaths.push(ToolpathSegment::new(Vec2::new(10.0, 20.0), Vec2::new(10.0, 10.0), MoveKind::Support));
     /// let profile = PrinterProfile::default();
-    /// let settings = SliceSettings::default();
+    /// let mut settings = SliceSettings::default();
     /// let gcode = GCodeEmitter::emit(&[layer.clone()], &profile, &settings);
     /// assert!(gcode.contains("; Generated by GSlicer"));
     /// assert!(gcode.contains("; Support: none"));
     /// assert!(gcode.contains("; Layers: 1"));
     /// assert!(gcode.contains("M82"));
+    /// assert!(gcode.contains(";PURGE_LINE"));
     /// assert!(gcode.contains(";LAYER:0"));
     /// assert!(gcode.contains(";Z:0.200"));
     /// assert!(gcode.contains("M107"));
     /// assert!(gcode.contains("G0 Z0.200 F1200"));
-    /// assert!(gcode.contains("G0 X10.000 Y10.000 F7200"));
-    /// assert!(gcode.contains("F900"));
+    /// assert!(gcode.contains("G0 X10.000 Y10.000 F300"));
+    /// let l0 = gcode.split(";LAYER:0").nth(1).unwrap();
+    /// assert!(l0.contains("F300"));
+    /// assert!(!l0.contains("F7200"));
+    ///
+    /// // Verify exact model filament accounting and bounds when purge_line is disabled.
+    /// settings.purge_line = false;
+    /// let no_purge = GCodeEmitter::emit(&[layer.clone()], &profile, &settings);
+    /// assert!(!no_purge.contains(";PURGE_LINE"));
     /// let e10 = 10.0 * settings.extrusion_per_mm(0.2, profile.filament_diameter);
-    /// assert!(gcode.contains(&format!("E{e10:.5}")));
-    /// assert!(gcode.contains(&format!("E{:.5} F2100", e10 - 0.8)));
+    /// assert!(no_purge.contains(&format!("E{e10:.5}")));
+    /// assert!(no_purge.contains(&format!("E{:.5} F2100", e10 - 0.8)));
     /// let expected_e = 30.0 * settings.extrusion_per_mm(0.2, profile.filament_diameter);
-    /// assert!((GCodeEmitter::estimate_filament_mm(&gcode) - expected_e).abs() < 1.0e-3);
+    /// assert!((GCodeEmitter::estimate_filament_mm(&no_purge) - expected_e).abs() < 1.0e-3);
     ///
     /// let mut rel_prof = profile.clone();
     /// rel_prof.relative_extrusion = true;
@@ -64,7 +187,7 @@ impl GCodeEmitter {
     /// let ff_gcode = GCodeEmitter::emit(&[layer], &ff, &settings);
     /// assert!(!ff_gcode.contains("G0 "));
     /// assert!(ff_gcode.contains("G1 Z0.200 F1200"));
-    /// assert!(ff_gcode.contains("G1 X10.000 Y10.000 F7200"));
+    /// assert!(ff_gcode.contains("G1 X10.000 Y10.000 F300"));
     /// assert!(ff_gcode.contains("M118 X20.00 Y20.00 Z0.20 T0"));
     /// ```
     pub fn emit(layers: &[SliceLayer], profile: &PrinterProfile, settings: &SliceSettings) -> String {
@@ -86,6 +209,10 @@ impl GCodeEmitter {
         );
         let _ = writeln!(out, "; Support: {}", settings.support_type.as_str());
 
+        let purge_pts = layers
+            .first()
+            .and_then(|l0| Self::compute_purge_line(l0, profile, settings));
+
         let mut max_abs_x = 0.0_f64;
         let mut max_abs_y = 0.0_f64;
         let mut max_z = 0.0_f64;
@@ -94,6 +221,12 @@ impl GCodeEmitter {
             for s in &layer.toolpaths {
                 max_abs_x = max_abs_x.max(s.start.x.abs()).max(s.end.x.abs());
                 max_abs_y = max_abs_y.max(s.start.y.abs()).max(s.end.y.abs());
+            }
+        }
+        if let Some(pts) = purge_pts {
+            for p in pts {
+                max_abs_x = max_abs_x.max(p.x.abs());
+                max_abs_y = max_abs_y.max(p.y.abs());
             }
         }
 
@@ -131,6 +264,47 @@ impl GCodeEmitter {
         let retract_f = (settings.retract_speed * 60.0).round() as i32;
         let fan_pwm = settings.fan_pwm();
 
+        if let (Some(layer0), Some([p0, p1, p2, p3])) = (layers.first(), purge_pts) {
+            let _ = writeln!(out, ";PURGE_LINE");
+            if settings.fan_disable_layers > 0 || settings.fan_speed_percent == 0 {
+                let _ = writeln!(out, "M107");
+            }
+            let mut purge_last_f: Option<i32> = None;
+            // Travel to bed edge at safe Z before lowering to first-layer height.
+            emit_travel(&mut out, p0, travel_f, travel_cmd, &mut purge_last_f);
+            let _ = writeln!(out, "{travel_cmd} Z{:.3} F1200", layer0.z);
+            let e_per_mm_purge =
+                settings.extrusion_per_mm(layer0.height, profile.filament_diameter) * 1.5;
+            for (a, b) in [(p0, p1), (p1, p2), (p2, p3)] {
+                emit_extrude_move(
+                    &mut out,
+                    a,
+                    b,
+                    e_per_mm_purge,
+                    first_layer_f,
+                    profile.relative_extrusion,
+                    &mut e_pos,
+                    &mut e_residual,
+                    &mut purge_last_f,
+                );
+            }
+            if !profile.relative_extrusion {
+                e_pos = 0.0;
+                let _ = writeln!(out, "G92 E0");
+            }
+            if settings.retract_length > 0.0 {
+                if profile.relative_extrusion {
+                    emit_retract(&mut out, -settings.retract_length, retract_f, &mut purge_last_f);
+                } else {
+                    e_pos -= settings.retract_length;
+                    emit_retract(&mut out, e_pos, retract_f, &mut purge_last_f);
+                }
+                retracted = true;
+            }
+            cur_x = p3.x;
+            cur_y = p3.y;
+        }
+
         for layer in layers {
             let _ = writeln!(
                 out,
@@ -160,6 +334,11 @@ impl GCodeEmitter {
             } else {
                 print_f
             };
+            let layer_travel_f = if layer.index == 0 {
+                first_layer_f
+            } else {
+                travel_f
+            };
             let mut last_f: Option<i32> = None;
             let e_per_mm = settings.extrusion_per_mm(layer.height, profile.filament_diameter);
 
@@ -180,12 +359,12 @@ impl GCodeEmitter {
                         }
                         retracted = true;
                     }
-                    emit_travel(&mut out, s.end, travel_f, travel_cmd, &mut last_f);
+                    emit_travel(&mut out, s.end, layer_travel_f, travel_cmd, &mut last_f);
                     cur_x = s.end.x;
                     cur_y = s.end.y;
                 } else {
                     if (cur_x - s.start.x).abs() > 1.0e-4 || (cur_y - s.start.y).abs() > 1.0e-4 {
-                        emit_travel(&mut out, s.start, travel_f, travel_cmd, &mut last_f);
+                        emit_travel(&mut out, s.start, layer_travel_f, travel_cmd, &mut last_f);
                         cur_x = s.start.x;
                         cur_y = s.start.y;
                     }
@@ -203,22 +382,18 @@ impl GCodeEmitter {
                         }
                         retracted = false;
                     }
-                    let seg_len = s.start.distance_to(s.end);
-                    if seg_len > 1.0e-6 {
-                        let delta_e = seg_len * e_per_mm;
-                        if profile.relative_extrusion {
-                            let raw = delta_e + e_residual;
-                            let quant = (raw * 100_000.0).round() / 100_000.0;
-                            e_residual = raw - quant;
-                            if quant > 0.0 {
-                                emit_extrude(&mut out, s.end, quant, layer_print_f, &mut last_f);
-                            } else {
-                                emit_travel(&mut out, s.end, layer_print_f, "G1", &mut last_f);
-                            }
-                        } else {
-                            e_pos += delta_e;
-                            emit_extrude(&mut out, s.end, e_pos, layer_print_f, &mut last_f);
-                        }
+                    if s.start.distance_to(s.end) > 1.0e-6 {
+                        emit_extrude_move(
+                            &mut out,
+                            s.start,
+                            s.end,
+                            e_per_mm,
+                            layer_print_f,
+                            profile.relative_extrusion,
+                            &mut e_pos,
+                            &mut e_residual,
+                            &mut last_f,
+                        );
                         cur_x = s.end.x;
                         cur_y = s.end.y;
                     }
@@ -263,10 +438,11 @@ impl GCodeEmitter {
         for layer in layers {
             total_sec += 0.5;
             let layer_v = if layer.index == 0 { first_v } else { print_v };
+            let layer_travel_v = if layer.index == 0 { first_v } else { travel_v };
             for seg in &layer.toolpaths {
                 let dist = seg.start.distance_to(seg.end);
                 if seg.kind == MoveKind::Travel {
-                    total_sec += dist / travel_v;
+                    total_sec += dist / layer_travel_v;
                 } else {
                     total_sec += dist / layer_v;
                 }
@@ -374,6 +550,38 @@ fn emit_travel(
         *last_f = Some(feedrate);
     } else {
         let _ = writeln!(out, "{travel_cmd} X{:.3} Y{:.3}", pt.x, pt.y);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_extrude_move(
+    out: &mut String,
+    from: Vec2,
+    to: Vec2,
+    e_per_mm: f64,
+    feedrate: i32,
+    relative_extrusion: bool,
+    e_pos: &mut f64,
+    e_residual: &mut f64,
+    last_f: &mut Option<i32>,
+) {
+    let seg_len = from.distance_to(to);
+    if seg_len <= 1.0e-6 {
+        return;
+    }
+    let delta_e = seg_len * e_per_mm;
+    if relative_extrusion {
+        let raw = delta_e + *e_residual;
+        let quant = (raw * 100_000.0).round() / 100_000.0;
+        *e_residual = raw - quant;
+        if quant > 0.0 {
+            emit_extrude(out, to, quant, feedrate, last_f);
+        } else {
+            emit_travel(out, to, feedrate, "G1", last_f);
+        }
+    } else {
+        *e_pos += delta_e;
+        emit_extrude(out, to, *e_pos, feedrate, last_f);
     }
 }
 

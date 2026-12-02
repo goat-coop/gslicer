@@ -46,7 +46,26 @@ use crate::slicer::{Polyline2D, Segment2D, Slicer};
 /// ```
 #[derive(Debug, Clone, Default)]
 pub struct SupportPlan {
-    per_layer: Vec<Vec<Segment2D>>,
+    per_layer: Vec<LayerSupportData>,
+}
+
+#[derive(Debug, Clone)]
+enum LayerSupportData {
+    Segments(Vec<Segment2D>),
+    TreeRings(Vec<TreeRing>),
+}
+
+impl Default for LayerSupportData {
+    fn default() -> Self {
+        Self::Segments(Vec::new())
+    }
+}
+
+#[derive(Debug, Clone)]
+struct TreeRing {
+    center: Vec2,
+    segments: Vec<Segment2D>,
+    is_brim: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -108,14 +127,14 @@ impl SupportPlan {
             || mesh.triangle_count() == 0
         {
             return Self {
-                per_layer: vec![Vec::new(); layer_count],
+                per_layer: vec![LayerSupportData::default(); layer_count],
             };
         }
 
         let bounds = mesh.bounds();
         if !bounds.valid {
             return Self {
-                per_layer: vec![Vec::new(); layer_count],
+                per_layer: vec![LayerSupportData::default(); layer_count],
             };
         }
 
@@ -127,12 +146,12 @@ impl SupportPlan {
         let overhang_points = detect_overhang_points(mesh, bounds.min.z, settings, step);
         if overhang_points.is_empty() {
             return Self {
-                per_layer: vec![Vec::new(); layer_count],
+                per_layer: vec![LayerSupportData::default(); layer_count],
             };
         }
 
         let per_layer = match settings.support_type {
-            SupportType::None => vec![Vec::new(); layer_count],
+            SupportType::None => vec![LayerSupportData::default(); layer_count],
             SupportType::Normal => build_normal_supports(
                 mesh,
                 bounds.min.z,
@@ -155,6 +174,10 @@ impl SupportPlan {
     }
 
     /// Returns support segments for `layer_idx`, trimmed away from `model_contours` by `xy_clearance`.
+    ///
+    /// In `Tree` mode, any cylindrical trunk whose center lies inside the model or loses more than
+    /// 25% of its segments to clearance checks is dropped as a whole ring to prevent stray partial
+    /// arcs near curved hulls, and a base brim is emitted only when both trunk and brim are clear.
     ///
     /// ```
     /// use gslicer_core::{Mesh, Polyline2D, SliceSettings, SupportPlan, SupportType, Triangle, Vec2, Vec3};
@@ -186,7 +209,12 @@ impl SupportPlan {
     ///     Vec2::new(15.0, 15.0),
     ///     Vec2::new(-5.0, 15.0),
     /// ];
-    /// assert!(plan.layer_segments(1, &[wall], 0.55).is_empty());
+    /// assert!(plan.layer_segments(1, &[wall.clone()], 0.55).is_empty());
+    ///
+    /// // In Tree mode, partially overlapping rings drop cleanly instead of leaving partial arcs.
+    /// settings.support_type = SupportType::Tree;
+    /// let tree_plan = SupportPlan::build(&mesh, &slice_zs, &print_zs, &heights, &settings);
+    /// assert!(tree_plan.layer_segments(0, &[wall], 0.55).is_empty());
     /// ```
     pub fn layer_segments(
         &self,
@@ -194,38 +222,90 @@ impl SupportPlan {
         model_contours: &[Polyline2D],
         xy_clearance: f64,
     ) -> Vec<Segment2D> {
-        let Some(raw) = self.per_layer.get(layer_idx) else {
+        let Some(data) = self.per_layer.get(layer_idx) else {
             return Vec::new();
         };
-        if model_contours.is_empty() {
-            return raw.clone();
-        }
         let min_dist_sq = xy_clearance.max(0.0) * xy_clearance.max(0.0);
-        raw.iter()
-            .copied()
-            .filter(|seg| {
-                let mid = Vec2::new((seg.a.x + seg.b.x) * 0.5, (seg.a.y + seg.b.y) * 0.5);
-                if point_in_contours(mid, model_contours)
-                    || point_in_contours(seg.a, model_contours)
-                    || point_in_contours(seg.b, model_contours)
-                {
-                    return false;
+        match data {
+            LayerSupportData::Segments(raw) => {
+                if model_contours.is_empty() {
+                    return raw.clone();
                 }
-                if min_dist_sq <= 0.0 {
-                    return true;
-                }
-                for contour in model_contours {
-                    if min_dist_sq_to_contour(mid, contour) < min_dist_sq
-                        || min_dist_sq_to_contour(seg.a, contour) < min_dist_sq
-                        || min_dist_sq_to_contour(seg.b, contour) < min_dist_sq
-                    {
-                        return false;
+                raw.iter()
+                    .copied()
+                    .filter(|&seg| segment_clears_contours(seg, model_contours, min_dist_sq))
+                    .collect()
+            }
+            LayerSupportData::TreeRings(rings) => {
+                let mut out = Vec::new();
+                let mut last_trunk_kept = false;
+                for ring in rings {
+                    if model_contours.is_empty() {
+                        out.extend_from_slice(&ring.segments);
+                        if !ring.is_brim {
+                            last_trunk_kept = true;
+                        }
+                        continue;
+                    }
+                    if !ring.is_brim {
+                        if point_in_contours(ring.center, model_contours) {
+                            last_trunk_kept = false;
+                            continue;
+                        }
+                        let kept: Vec<Segment2D> = ring
+                            .segments
+                            .iter()
+                            .copied()
+                            .filter(|&seg| segment_clears_contours(seg, model_contours, min_dist_sq))
+                            .collect();
+                        if !ring.segments.is_empty() && kept.len() * 4 >= ring.segments.len() * 3 {
+                            out.extend_from_slice(&kept);
+                            last_trunk_kept = true;
+                        } else {
+                            last_trunk_kept = false;
+                        }
+                    } else if last_trunk_kept {
+                        let kept: Vec<Segment2D> = ring
+                            .segments
+                            .iter()
+                            .copied()
+                            .filter(|&seg| segment_clears_contours(seg, model_contours, min_dist_sq))
+                            .collect();
+                        if !ring.segments.is_empty() && kept.len() == ring.segments.len() {
+                            out.extend_from_slice(&kept);
+                        }
                     }
                 }
-                true
-            })
-            .collect()
+                out
+            }
+        }
     }
+}
+
+fn segment_clears_contours(
+    seg: Segment2D,
+    model_contours: &[Polyline2D],
+    min_dist_sq: f64,
+) -> bool {
+    let mid = Vec2::new((seg.a.x + seg.b.x) * 0.5, (seg.a.y + seg.b.y) * 0.5);
+    if point_in_contours(mid, model_contours)
+        || point_in_contours(seg.a, model_contours)
+        || point_in_contours(seg.b, model_contours)
+    {
+        return false;
+    }
+    if min_dist_sq <= 0.0 {
+        return true;
+    }
+    for contour in model_contours {
+        if min_dist_sq_to_contour(mid, contour) < min_dist_sq
+            || min_dist_sq_to_contour(seg.a, contour) < min_dist_sq
+            || min_dist_sq_to_contour(seg.b, contour) < min_dist_sq
+        {
+            return false;
+        }
+    }
+    true
 }
 
 fn detect_overhang_points(
@@ -235,7 +315,17 @@ fn detect_overhang_points(
     sample_step: f64,
 ) -> Vec<OverhangPoint> {
     let nz_thresh = -(settings.support_overhang_angle.to_radians().sin());
-    let min_overhang_z = z_min + settings.first_layer_height + settings.support_z_gap + 0.05;
+    let min_overhang_z = match settings.support_type {
+        SupportType::Tree => {
+            z_min
+                + settings.first_layer_height
+                + settings.support_z_gap
+                + 2.0 * settings.layer_height
+        }
+        SupportType::Normal | SupportType::None => {
+            z_min + settings.first_layer_height + settings.support_z_gap + 0.05
+        }
+    };
     let mut points = Vec::new();
 
     for tri in &mesh.triangles {
@@ -334,7 +424,7 @@ fn build_normal_supports(
     overhang_points: &[OverhangPoint],
     print_zs: &[f64],
     settings: &SliceSettings,
-) -> Vec<Vec<Segment2D>> {
+) -> Vec<LayerSupportData> {
     let spacing = settings.support_spacing();
     let mut cells: BTreeMap<(i64, i64), f64> = BTreeMap::new();
 
@@ -365,7 +455,7 @@ fn build_normal_supports(
         }
     }
 
-    let mut per_layer = vec![Vec::new(); print_zs.len()];
+    let mut per_layer = vec![LayerSupportData::Segments(Vec::new()); print_zs.len()];
     for (layer_idx, &pz) in print_zs.iter().enumerate() {
         let mut by_row: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
         for &((cx, cy), span) in &cell_spans {
@@ -424,7 +514,7 @@ fn build_normal_supports(
                 });
             }
         }
-        per_layer[layer_idx] = segs;
+        per_layer[layer_idx] = LayerSupportData::Segments(segs);
     }
     per_layer
 }
@@ -458,15 +548,16 @@ fn build_tree_supports(
     layer_heights: &[f64],
     bins: Option<&[Vec<Triangle>]>,
     settings: &SliceSettings,
-) -> Vec<Vec<Segment2D>> {
+) -> Vec<LayerSupportData> {
     let layer_count = slice_zs.len();
-    let mut per_layer = vec![Vec::new(); layer_count];
+    let mut per_layer = vec![LayerSupportData::TreeRings(Vec::new()); layer_count];
     let tips = cluster_tree_tips(overhang_points, 4.0, 2.0);
     if tips.is_empty() {
         return per_layer;
     }
 
     let mut tips_by_layer: Vec<Vec<TreeBranch>> = vec![Vec::new(); layer_count];
+    let mut tip_slices: BTreeMap<usize, Vec<Segment2D>> = BTreeMap::new();
     let mut max_top_layer = 0usize;
 
     for tip in tips {
@@ -474,6 +565,13 @@ fn build_tree_supports(
         let Some(top_idx) = print_zs.iter().rposition(|&pz| pz <= z_tip + 1.0e-6) else {
             continue;
         };
+        let slice_segs = tip_slices.entry(top_idx).or_insert_with(|| match bins {
+            Some(b) => slice_triangles_raw(&b[top_idx], slice_zs[top_idx]),
+            None => Slicer::slice_mesh_at_z(mesh, slice_zs[top_idx]),
+        });
+        if !slice_segs.is_empty() && point_in_segments(Vec2::new(tip.x, tip.y), slice_segs) {
+            continue;
+        }
         max_top_layer = max_top_layer.max(top_idx);
         tips_by_layer[top_idx].push(TreeBranch {
             x: tip.x,
@@ -495,24 +593,33 @@ fn build_tree_supports(
         }
 
         // Emit hollow cylindrical rings for all branches present at this layer.
+        let mut rings = Vec::with_capacity(active.len() * if layer_idx == 0 { 2 } else { 1 });
         for branch in &active {
-            push_circle_ring(
-                &mut per_layer[layer_idx],
-                branch.x,
-                branch.y,
-                branch.radius,
-                12,
-            );
+            let mut trunk_segs = Vec::with_capacity(12);
+            push_circle_ring(&mut trunk_segs, branch.x, branch.y, branch.radius, 12);
+            rings.push(TreeRing {
+                center: Vec2::new(branch.x, branch.y),
+                segments: trunk_segs,
+                is_brim: false,
+            });
             if layer_idx == 0 {
+                // Single-wall base brim touching the trunk wall (dropped in layer_segments if it collides).
+                let mut brim_segs = Vec::with_capacity(12);
                 push_circle_ring(
-                    &mut per_layer[layer_idx],
+                    &mut brim_segs,
                     branch.x,
                     branch.y,
-                    branch.radius + 1.0,
+                    branch.radius + settings.extrusion_width,
                     12,
                 );
+                rings.push(TreeRing {
+                    center: Vec2::new(branch.x, branch.y),
+                    segments: brim_segs,
+                    is_brim: true,
+                });
             }
         }
+        per_layer[layer_idx] = LayerSupportData::TreeRings(rings);
 
         if layer_idx == 0 {
             break;
@@ -634,7 +741,7 @@ fn merge_close_branches(branches: &mut Vec<TreeBranch>) {
 fn nudge_away_from_segments(branch: &mut TreeBranch, segs: &[Segment2D], max_shift: f64) {
     let pt = Vec2::new(branch.x, branch.y);
     let inside = point_in_segments(pt, segs);
-    let clearance = branch.radius + 0.6;
+    let clearance = branch.radius + 0.8;
 
     let mut closest_dist_sq = f64::INFINITY;
     let mut closest_pt = pt;
@@ -650,9 +757,13 @@ fn nudge_away_from_segments(branch: &mut TreeBranch, segs: &[Segment2D], max_shi
         return;
     }
 
-    let mut dir = pt.sub(closest_pt);
+    // When inside the model, move toward the closest boundary edge to escape instead of deeper inside.
+    let mut dir = if inside {
+        closest_pt.sub(pt)
+    } else {
+        pt.sub(closest_pt)
+    };
     if inside && dir.length() <= 1.0e-6 {
-        // Fallback: move toward nearest edge point if centered exactly on a segment.
         dir = Vec2::new(1.0, 0.0);
     }
     let len = dir.length();

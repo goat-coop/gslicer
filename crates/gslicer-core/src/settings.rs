@@ -309,7 +309,7 @@ impl PrinterProfile {
     }
 }
 
-/// Slicing parameters controlling layer height, perimeters, infill, speed, fan, retraction, and supports.
+/// Slicing parameters controlling layer height, perimeters, infill, speed, fan, retraction, skirt, purge line, and supports.
 ///
 /// ```
 /// use gslicer_core::{SliceSettings, SupportType};
@@ -317,9 +317,12 @@ impl PrinterProfile {
 /// assert_eq!(s.layer_height, 0.2);
 /// assert_eq!(s.perimeters, 2);
 /// assert_eq!(s.infill_percent, 20);
-/// assert_eq!(s.first_layer_speed, 15.0);
+/// assert_eq!(s.first_layer_speed, 5.0);
 /// assert_eq!(s.fan_speed_percent, 50);
 /// assert_eq!(s.fan_disable_layers, 4);
+/// assert!(s.purge_line);
+/// assert_eq!(s.skirt_loops, 2);
+/// assert_eq!(s.skirt_distance, 3.0);
 /// assert_eq!(s.support_type, SupportType::None);
 /// assert!(s.validate());
 /// ```
@@ -338,6 +341,9 @@ pub struct SliceSettings {
     pub extrusion_width: f64,
     pub retract_length: f64,
     pub retract_speed: f64,
+    pub purge_line: bool,
+    pub skirt_loops: u32,
+    pub skirt_distance: f64,
     pub support_type: SupportType,
     pub support_overhang_angle: f64,
     pub support_density: u32,
@@ -352,13 +358,16 @@ impl Default for SliceSettings {
             perimeters: 2,
             infill_percent: 20,
             print_speed: 50.0,
-            first_layer_speed: 15.0,
+            first_layer_speed: 5.0,
             travel_speed: 120.0,
             fan_speed_percent: 50,
             fan_disable_layers: 4,
             extrusion_width: 0.42,
             retract_length: 0.8,
             retract_speed: 35.0,
+            purge_line: true,
+            skirt_loops: 2,
+            skirt_distance: 3.0,
             support_type: SupportType::None,
             support_overhang_angle: 45.0,
             support_density: 15,
@@ -382,10 +391,13 @@ impl SliceSettings {
     /// s.perimeters = 2;
     /// s.first_layer_speed = 0.0;
     /// assert!(!s.validate());
-    /// s.first_layer_speed = 15.0;
+    /// s.first_layer_speed = 5.0;
     /// s.fan_speed_percent = 101;
     /// assert!(!s.validate());
     /// s.fan_speed_percent = 50;
+    /// s.skirt_distance = -1.0;
+    /// assert!(!s.validate());
+    /// s.skirt_distance = 3.0;
     /// s.support_overhang_angle = 95.0;
     /// assert!(!s.validate());
     /// s.support_overhang_angle = 45.0;
@@ -410,6 +422,9 @@ impl SliceSettings {
             return false;
         }
         if self.extrusion_width <= 0.0 || self.retract_length < 0.0 || self.retract_speed <= 0.0 {
+            return false;
+        }
+        if !self.skirt_distance.is_finite() || self.skirt_distance < 0.0 {
             return false;
         }
         if !self.support_overhang_angle.is_finite()
@@ -508,7 +523,7 @@ impl SliceSettings {
 /// assert_eq!(petg.hotend_temp, 240);
 /// assert_eq!(petg.bed_temp, 80);
 /// assert_eq!(petg.fan_speed_percent, 50);
-/// assert_eq!(petg.first_layer_speed, 15.0);
+/// assert_eq!(petg.first_layer_speed, 5.0);
 ///
 /// let mut settings = SliceSettings::default();
 /// let mut profile = PrinterProfile::default();
@@ -539,7 +554,7 @@ const BUILTIN_MATERIALS: &[MaterialPreset] = &[
         bed_temp: 80,
         fan_speed_percent: 50,
         print_speed: 45.0,
-        first_layer_speed: 15.0,
+        first_layer_speed: 5.0,
         retract_length: 0.8,
     },
     MaterialPreset {
@@ -549,7 +564,7 @@ const BUILTIN_MATERIALS: &[MaterialPreset] = &[
         bed_temp: 60,
         fan_speed_percent: 50,
         print_speed: 50.0,
-        first_layer_speed: 15.0,
+        first_layer_speed: 5.0,
         retract_length: 0.8,
     },
     MaterialPreset {
@@ -559,7 +574,7 @@ const BUILTIN_MATERIALS: &[MaterialPreset] = &[
         bed_temp: 50,
         fan_speed_percent: 50,
         print_speed: 25.0,
-        first_layer_speed: 15.0,
+        first_layer_speed: 5.0,
         retract_length: 0.4,
     },
     MaterialPreset {
@@ -569,7 +584,7 @@ const BUILTIN_MATERIALS: &[MaterialPreset] = &[
         bed_temp: 100,
         fan_speed_percent: 0,
         print_speed: 45.0,
-        first_layer_speed: 15.0,
+        first_layer_speed: 5.0,
         retract_length: 0.8,
     },
     MaterialPreset {
@@ -579,7 +594,7 @@ const BUILTIN_MATERIALS: &[MaterialPreset] = &[
         bed_temp: 100,
         fan_speed_percent: 10,
         print_speed: 45.0,
-        first_layer_speed: 15.0,
+        first_layer_speed: 5.0,
         retract_length: 0.8,
     },
 ];

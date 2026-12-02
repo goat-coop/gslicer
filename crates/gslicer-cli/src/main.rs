@@ -29,7 +29,7 @@ fn print_usage() {
     println!("  --support <mode>           Support mode: none, normal, tree (default: none)");
     println!("  --material <preset>        Material preset: petg, pla, tpu, abs, asa");
     println!("  --fan <pct>                Fan speed percent 0-100 after layer 4 (default: 50)");
-    println!("  --first-layer-speed <mm/s> First layer print speed in mm/s (default: 15)");
+    println!("  --first-layer-speed <mm/s> First layer print & travel speed in mm/s (default: 5)");
 }
 
 fn run(args: &[String]) -> Result<(), String> {

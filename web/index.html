@@ -59,6 +59,7 @@
                     <span id="hud-time">Est. Time: —</span>
                 </div>
                 <div class="toolpath-legend" aria-label="Toolpath color legend">
+                    <span class="legend-item"><i class="legend-dot" style="background:#facc26"></i>Skirt</span>
                     <span class="legend-item"><i class="legend-dot" style="background:#ff8c1a"></i>Perimeter</span>
                     <span class="legend-item"><i class="legend-dot" style="background:#33d9f2"></i>Infill</span>
                     <span class="legend-item"><i class="legend-dot" style="background:#59eb73"></i>Support</span>
@@ -157,7 +158,7 @@
                     </label>
                     <label class="setting-field">
                         <span>First Layer Speed (mm/s)</span>
-                        <input id="set-first-layer-speed" type="number" step="5" min="5" max="200" value="15">
+                        <input id="set-first-layer-speed" type="number" step="1" min="1" max="200" value="5">
                     </label>
                     <label class="setting-field">
                         <span>Travel Speed (mm/s)</span>
@@ -168,7 +169,7 @@
                         <input id="set-fan-speed" type="number" step="5" min="0" max="100" value="50">
                     </label>
                     <label class="setting-field">
-                        <span>Hotend Temp (°C)</span>
+                        <span>Extruder Temp (°C)</span>
                         <input id="set-hotend-temp" type="number" step="5" min="0" max="320" value="240">
                     </label>
                     <label class="setting-field">

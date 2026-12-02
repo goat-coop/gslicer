@@ -111,11 +111,13 @@ impl Polyline2D {
 /// assert_ne!(MoveKind::Perimeter, MoveKind::Travel);
 /// assert_ne!(MoveKind::Perimeter, MoveKind::Infill);
 /// assert_ne!(MoveKind::Support, MoveKind::Infill);
+/// assert_ne!(MoveKind::Skirt, MoveKind::Perimeter);
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MoveKind {
     #[default]
     Travel,
+    Skirt,
     Perimeter,
     Infill,
     Support,
@@ -162,6 +164,7 @@ pub struct SliceLayer {
     pub z: f64,
     pub height: f64,
     pub contours: Vec<Polyline2D>,
+    pub skirt: Vec<Polyline2D>,
     pub perimeters: Vec<Polyline2D>,
     pub infill: Vec<Segment2D>,
     pub supports: Vec<Segment2D>,
@@ -182,6 +185,7 @@ impl SliceLayer {
             z,
             height,
             contours: Vec::new(),
+            skirt: Vec::new(),
             perimeters: Vec::new(),
             infill: Vec::new(),
             supports: Vec::new(),
@@ -206,13 +210,15 @@ impl SliceLayer {
     /// ```
     /// use gslicer_core::{MoveKind, SliceLayer, ToolpathSegment, Vec2};
     /// let mut layer = SliceLayer::new(0, 0.2, 0.2);
+    /// layer.toolpaths.push(ToolpathSegment::new(Vec2::new(-5.0, 0.0), Vec2::new(0.0, 0.0), MoveKind::Skirt));
     /// layer.toolpaths.push(ToolpathSegment::new(Vec2::new(0.0, 0.0), Vec2::new(5.0, 0.0), MoveKind::Perimeter));
     /// layer.toolpaths.push(ToolpathSegment::new(Vec2::new(5.0, 0.0), Vec2::new(8.0, 0.0), MoveKind::Travel));
     /// layer.toolpaths.push(ToolpathSegment::new(Vec2::new(8.0, 0.0), Vec2::new(10.0, 0.0), MoveKind::Support));
     /// let mut no_travel = Vec::new();
     /// layer.append_to_line_buffer_filtered(&mut no_travel, false);
-    /// assert_eq!(no_travel.len(), 24);
-    /// assert!((no_travel[15] - 0.35).abs() < 1.0e-5 && (no_travel[16] - 0.92).abs() < 1.0e-5);
+    /// assert_eq!(no_travel.len(), 36);
+    /// assert!((no_travel[3] - 0.98).abs() < 1.0e-5 && (no_travel[4] - 0.80).abs() < 1.0e-5);
+    /// assert!((no_travel[27] - 0.35).abs() < 1.0e-5 && (no_travel[28] - 0.92).abs() < 1.0e-5);
     /// ```
     pub fn append_to_line_buffer_filtered(&self, buf: &mut Vec<f32>, include_travel: bool) {
         let zf = self.z as f32;
@@ -221,6 +227,7 @@ impl SliceLayer {
                 continue;
             }
             let (r, g, b) = match tp.kind {
+                MoveKind::Skirt => (0.98f32, 0.80f32, 0.15f32),
                 MoveKind::Perimeter => (1.0f32, 0.55f32, 0.1f32),
                 MoveKind::Infill => (0.2f32, 0.85f32, 0.95f32),
                 MoveKind::Support => (0.35f32, 0.92f32, 0.45f32),
@@ -519,6 +526,131 @@ impl Slicer {
         offset_contour_directed(contour, distance, true)
     }
 
+    /// Computes the 2D convex hull of `points` as a CCW closed `Polyline2D` using Andrew's monotone chain.
+    ///
+    /// Returns `None` when fewer than 3 non-collinear finite points are provided.
+    ///
+    /// ```
+    /// use gslicer_core::{Slicer, Vec2};
+    /// let pts = vec![
+    ///     Vec2::new(0.0, 0.0),
+    ///     Vec2::new(5.0, 5.0),
+    ///     Vec2::new(10.0, 0.0),
+    ///     Vec2::new(10.0, 10.0),
+    ///     Vec2::new(0.0, 10.0),
+    /// ];
+    /// let hull = Slicer::convex_hull_2d(&pts).unwrap();
+    /// assert!(hull.closed);
+    /// assert_eq!(hull.points.len(), 4);
+    /// assert!((hull.signed_area() - 100.0).abs() < 1.0e-6);
+    /// ```
+    pub fn convex_hull_2d(points: &[Vec2]) -> Option<Polyline2D> {
+        let mut sorted: Vec<Vec2> = points
+            .iter()
+            .copied()
+            .filter(|p| p.x.is_finite() && p.y.is_finite())
+            .collect();
+        sorted.sort_by(|a, b| a.x.total_cmp(&b.x).then_with(|| a.y.total_cmp(&b.y)));
+
+        let mut pts: Vec<Vec2> = Vec::with_capacity(sorted.len());
+        for p in sorted {
+            if pts.last().map(|q| q.distance_to(p) > 1.0e-7).unwrap_or(true) {
+                pts.push(p);
+            }
+        }
+        if pts.len() < 3 {
+            return None;
+        }
+
+        let mut lower: Vec<Vec2> = Vec::new();
+        for &p in &pts {
+            while lower.len() >= 2
+                && cross_2d(lower[lower.len() - 2], lower[lower.len() - 1], p) <= 1.0e-9
+            {
+                lower.pop();
+            }
+            lower.push(p);
+        }
+
+        let mut upper: Vec<Vec2> = Vec::new();
+        for &p in pts.iter().rev() {
+            while upper.len() >= 2
+                && cross_2d(upper[upper.len() - 2], upper[upper.len() - 1], p) <= 1.0e-9
+            {
+                upper.pop();
+            }
+            upper.push(p);
+        }
+
+        lower.pop();
+        upper.pop();
+        lower.extend(upper);
+        if lower.len() < 3 {
+            return None;
+        }
+        let poly = Polyline2D {
+            points: lower,
+            closed: true,
+        };
+        (poly.signed_area().abs() > 1.0e-6).then_some(poly)
+    }
+
+    /// Generates `loops` convex rounded-offset skirt loops enclosing `contours` and `supports`.
+    ///
+    /// Loops are returned in outermost-to-innermost order so printing flows directly toward the part.
+    ///
+    /// ```
+    /// use gslicer_core::{Polyline2D, Segment2D, Slicer, Vec2};
+    /// let mut sq = Polyline2D::new();
+    /// sq.closed = true;
+    /// sq.points = vec![
+    ///     Vec2::new(0.0, 0.0),
+    ///     Vec2::new(10.0, 0.0),
+    ///     Vec2::new(10.0, 10.0),
+    ///     Vec2::new(0.0, 10.0),
+    /// ];
+    /// let sup = Segment2D::new(Vec2::new(15.0, 2.0), Vec2::new(15.0, 8.0));
+    /// let skirt = Slicer::generate_skirt(&[sq], &[sup], 2, 3.0, 0.42);
+    /// assert_eq!(skirt.len(), 2);
+    /// assert!(skirt[0].closed && skirt[1].closed);
+    /// assert!(skirt[0].signed_area() > skirt[1].signed_area());
+    /// ```
+    pub fn generate_skirt(
+        contours: &[Polyline2D],
+        supports: &[Segment2D],
+        loops: u32,
+        distance: f64,
+        extrusion_width: f64,
+    ) -> Vec<Polyline2D> {
+        if loops == 0 {
+            return Vec::new();
+        }
+        let mut pts = Vec::new();
+        for c in contours {
+            pts.extend_from_slice(&c.points);
+        }
+        for s in supports {
+            pts.push(s.a);
+            pts.push(s.b);
+        }
+        let Some(hull) = Self::convex_hull_2d(&pts) else {
+            return Vec::new();
+        };
+
+        let base_dist = distance.max(0.0);
+        let step_w = extrusion_width.max(0.0);
+        let mut out = Vec::with_capacity(loops as usize);
+        for k in (0..loops).rev() {
+            let d = base_dist + (k as f64) * step_w;
+            if d <= 1.0e-6 {
+                out.push(hull.clone());
+            } else if let Some(ring) = offset_convex_ccw_rounded(&hull, d) {
+                out.push(ring);
+            }
+        }
+        out
+    }
+
     /// Generates parallel rectilinear infill segments across closed contours at `angle_deg`.
     ///
     /// ```
@@ -720,6 +852,16 @@ impl Slicer {
 
         if let Some(plan) = support_plan {
             layer.supports = plan.layer_segments(index, &layer.contours, 0.55);
+        }
+
+        if index == 0 && settings.skirt_loops > 0 {
+            layer.skirt = Self::generate_skirt(
+                &layer.contours,
+                &layer.supports,
+                settings.skirt_loops,
+                settings.skirt_distance,
+                settings.extrusion_width,
+            );
         }
 
         build_layer_toolpaths(&mut layer);
@@ -1073,37 +1215,74 @@ fn point_line_distance(p: Vec2, a: Vec2, b: Vec2) -> f64 {
     ((p.x - a.x) * ab.y - (p.y - a.y) * ab.x).abs() / len
 }
 
+fn cross_2d(o: Vec2, a: Vec2, b: Vec2) -> f64 {
+    (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x)
+}
+
+fn offset_convex_ccw_rounded(hull: &Polyline2D, radius: f64) -> Option<Polyline2D> {
+    let n = hull.points.len();
+    if !hull.closed || n < 3 || radius <= 0.0 {
+        return None;
+    }
+    let mut out_pts: Vec<Vec2> = Vec::with_capacity(n * 3);
+    for i in 0..n {
+        let prev = hull.points[(i + n - 1) % n];
+        let curr = hull.points[i];
+        let next = hull.points[(i + 1) % n];
+
+        let e_in = curr.sub(prev);
+        let e_out = next.sub(curr);
+        let l_in = e_in.length();
+        let l_out = e_out.length();
+        if l_in <= 1.0e-12 || l_out <= 1.0e-12 {
+            continue;
+        }
+
+        // For a CCW polygon, the outward edge normal lies to the right of edge direction.
+        let n_in = Vec2::new(e_in.y / l_in, -e_in.x / l_in);
+        let n_out = Vec2::new(e_out.y / l_out, -e_out.x / l_out);
+        let a0 = n_in.y.atan2(n_in.x);
+        let a1 = n_out.y.atan2(n_out.x);
+        let mut sweep = a1 - a0;
+        if sweep < 0.0 {
+            sweep += 2.0 * PI;
+        }
+        if sweep > PI + 1.0e-6 {
+            sweep = 0.0;
+        }
+
+        let steps = ((sweep / (PI / 8.0)).ceil() as usize).clamp(1, 8);
+        for s in 0..=steps {
+            let theta = a0 + sweep * (s as f64) / (steps as f64);
+            let pt = Vec2::new(curr.x + radius * theta.cos(), curr.y + radius * theta.sin());
+            if out_pts
+                .last()
+                .map(|last| last.distance_to(pt) > 1.0e-6)
+                .unwrap_or(true)
+            {
+                out_pts.push(pt);
+            }
+        }
+    }
+    if out_pts.len() >= 2 && out_pts[0].distance_to(*out_pts.last().unwrap()) <= 1.0e-6 {
+        out_pts.pop();
+    }
+    (out_pts.len() >= 3).then_some(Polyline2D {
+        points: out_pts,
+        closed: true,
+    })
+}
+
 fn build_layer_toolpaths(layer: &mut SliceLayer) {
     let mut cur_pos: Option<Vec2> = None;
 
-    for perim in &layer.perimeters {
-        if perim.points.len() < 2 {
-            continue;
-        }
-        let p0 = perim.points[0];
-        if let Some(pos) = cur_pos {
-            if pos.distance_to(p0) > 1.0e-4 {
-                layer
-                    .toolpaths
-                    .push(ToolpathSegment::new(pos, p0, MoveKind::Travel));
-            }
-        }
-        for w in perim.points.windows(2) {
-            layer
-                .toolpaths
-                .push(ToolpathSegment::new(w[0], w[1], MoveKind::Perimeter));
-        }
-        if perim.closed {
-            let last_p = *perim.points.last().unwrap();
-            layer
-                .toolpaths
-                .push(ToolpathSegment::new(last_p, p0, MoveKind::Perimeter));
-            cur_pos = Some(p0);
-        } else {
-            cur_pos = perim.points.last().copied();
-        }
-    }
-
+    append_polylines(&mut layer.toolpaths, &layer.skirt, MoveKind::Skirt, &mut cur_pos);
+    append_polylines(
+        &mut layer.toolpaths,
+        &layer.perimeters,
+        MoveKind::Perimeter,
+        &mut cur_pos,
+    );
     append_segments_serpentine(&mut layer.toolpaths, &layer.infill, MoveKind::Infill, &mut cur_pos);
     append_segments_serpentine(
         &mut layer.toolpaths,
@@ -1111,6 +1290,35 @@ fn build_layer_toolpaths(layer: &mut SliceLayer) {
         MoveKind::Support,
         &mut cur_pos,
     );
+}
+
+fn append_polylines(
+    toolpaths: &mut Vec<ToolpathSegment>,
+    polys: &[Polyline2D],
+    kind: MoveKind,
+    cur_pos: &mut Option<Vec2>,
+) {
+    for poly in polys {
+        if poly.points.len() < 2 {
+            continue;
+        }
+        let p0 = poly.points[0];
+        if let Some(pos) = *cur_pos {
+            if pos.distance_to(p0) > 1.0e-4 {
+                toolpaths.push(ToolpathSegment::new(pos, p0, MoveKind::Travel));
+            }
+        }
+        for w in poly.points.windows(2) {
+            toolpaths.push(ToolpathSegment::new(w[0], w[1], kind));
+        }
+        if poly.closed {
+            let last_p = *poly.points.last().unwrap();
+            toolpaths.push(ToolpathSegment::new(last_p, p0, kind));
+            *cur_pos = Some(p0);
+        } else {
+            *cur_pos = poly.points.last().copied();
+        }
+    }
 }
 
 fn append_segments_serpentine(
