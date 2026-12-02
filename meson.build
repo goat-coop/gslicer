@@ -13,10 +13,13 @@ glib_dep = dependency('glib-2.0')
 gobject_dep = dependency('gobject-2.0')
 gio_dep = dependency('gio-2.0')
 gee_dep = dependency('gee-0.8')
+gmodule_dep = dependency('gmodule-2.0')
 gtk4_dep = dependency('gtk4')
 webkitgtk_dep = dependency('webkitgtk-6.0')
 
 valac_doctest = find_program('valac-0.58', 'valac')
+
+drivers_install_dir = get_option('prefix') / get_option('libdir') / 'gslicer' / 'drivers'
 
 gslicer_resources = gnome.compile_resources(
     'gslicer-resources',
@@ -29,20 +32,36 @@ core_deps = [
     gobject_dep,
     gio_dep,
     gee_dep,
+    gmodule_dep,
     m_dep,
 ]
 
 core_sources = files(
+    'src/core/platform_helpers.c',
     'src/core/async_utils.vala',
     'src/core/geometry.gs',
     'src/core/stl.gs',
     'src/core/settings.gs',
     'src/core/slicer.gs',
     'src/core/gcode.gs',
-    'src/core/flashforge.gs',
+    'src/core/driver.gs',
     'src/core/printers.gs',
     'src/core/viewport_protocol.gs',
 )
+
+gslicer_core_lib = shared_library(
+    'gslicer-core',
+    core_sources,
+    dependencies: core_deps,
+    vala_header: 'gslicer-core.h',
+    vala_vapi: 'gslicer-core.vapi',
+    c_args: [
+        '-DGSLICER_SYSTEM_DRIVER_DIR="' + drivers_install_dir + '"',
+    ],
+    install: true,
+)
+
+subdir('drivers')
 
 ui_sources = files(
     'src/ui/viewport.gs',
@@ -52,11 +71,13 @@ ui_sources = files(
 
 gslicer_exe = executable(
     'gslicer',
-    core_sources + ui_sources + files('src/main.gs') + [gslicer_resources],
+    ui_sources + files('src/main.gs') + [gslicer_resources],
+    link_with: gslicer_core_lib,
     dependencies: core_deps + [
         gtk4_dep,
         webkitgtk_dep,
     ],
+    build_rpath: meson.project_build_root(),
     install: true,
 )
 
@@ -69,14 +90,17 @@ test(
         '--pkg=glib-2.0',
         '--pkg=gio-2.0',
         '--pkg=gee-0.8',
+        '--pkg=gmodule-2.0',
         '-X', '-lm',
+        '-X', '-DGSLICER_SYSTEM_DRIVER_DIR="' + drivers_install_dir + '"',
+        meson.project_source_root() / 'src/core/platform_helpers.c',
         meson.project_source_root() / 'src/core/async_utils.vala',
         meson.project_source_root() / 'src/core/geometry.gs',
         meson.project_source_root() / 'src/core/stl.gs',
         meson.project_source_root() / 'src/core/settings.gs',
         meson.project_source_root() / 'src/core/slicer.gs',
         meson.project_source_root() / 'src/core/gcode.gs',
-        meson.project_source_root() / 'src/core/flashforge.gs',
+        meson.project_source_root() / 'src/core/driver.gs',
         meson.project_source_root() / 'src/core/printers.gs',
         meson.project_source_root() / 'src/core/viewport_protocol.gs',
     ],
@@ -84,10 +108,37 @@ test(
     timeout: 240,
 )
 
+test(
+    'doctests-flashforge-driver',
+    valac_doctest,
+    args: [
+        '--doctest',
+        '--doctest-format=tap',
+        '--pkg=glib-2.0',
+        '--pkg=gio-2.0',
+        '--pkg=gee-0.8',
+        '--pkg=gmodule-2.0',
+        '--vapidir=' + meson.project_build_root(),
+        '--pkg=gslicer-core',
+        '-X', '-I' + meson.project_build_root(),
+        '-X', '-L' + meson.project_build_root(),
+        '-X', '-lgslicer-core',
+        '-X', '-Wl,-rpath,' + meson.project_build_root(),
+        '-X', '-lm',
+        meson.project_source_root() / 'drivers/flashforge/flashforge.gs',
+        meson.project_source_root() / 'drivers/flashforge/driver.gs',
+    ],
+    depends: [gslicer_core_lib],
+    protocol: 'tap',
+    timeout: 180,
+)
+
 test_core_exe = executable(
     'test_core_pipeline',
-    core_sources + files('tests/test_core_pipeline.gs'),
+    files('tests/test_core_pipeline.gs'),
+    link_with: gslicer_core_lib,
     dependencies: core_deps,
+    build_rpath: meson.project_build_root(),
     install: false,
 )
 
@@ -97,10 +148,29 @@ test(
     timeout: 60,
 )
 
+test_plugins_exe = executable(
+    'test_driver_plugins',
+    files('tests/test_driver_plugins.gs'),
+    link_with: gslicer_core_lib,
+    dependencies: core_deps,
+    build_rpath: meson.project_build_root(),
+    install: false,
+)
+
+test(
+    'integration-driver-plugins',
+    test_plugins_exe,
+    args: [flashforge_driver_mod.full_path()],
+    depends: [flashforge_driver_mod],
+    timeout: 60,
+)
+
 test_cli_exe = executable(
     'test_cli_integration',
-    core_sources + files('tests/test_cli_integration.gs'),
+    files('tests/test_cli_integration.gs'),
+    link_with: gslicer_core_lib,
     dependencies: core_deps,
+    build_rpath: meson.project_build_root(),
     install: false,
 )
 
@@ -108,32 +178,40 @@ test(
     'integration-cli',
     test_cli_exe,
     args: [gslicer_exe.full_path()],
+    depends: [flashforge_driver_mod],
     timeout: 60,
 )
 
 test_ff_exe = executable(
     'test_flashforge_network',
-    core_sources + files('tests/test_flashforge_network.gs'),
+    files('tests/test_flashforge_network.gs'),
+    link_with: gslicer_core_lib,
     dependencies: core_deps,
+    build_rpath: meson.project_build_root(),
     install: false,
 )
 
 test(
     'integration-flashforge-network',
     test_ff_exe,
+    args: [flashforge_driver_mod.full_path()],
+    depends: [flashforge_driver_mod],
     timeout: 60,
 )
 
 test_pv_exe = executable(
     'test_printers_and_viewport',
-    core_sources + files('tests/test_printers_and_viewport.gs'),
+    files('tests/test_printers_and_viewport.gs'),
+    link_with: gslicer_core_lib,
     dependencies: core_deps,
+    build_rpath: meson.project_build_root(),
     install: false,
 )
 
 test(
     'integration-printers-and-viewport',
     test_pv_exe,
-    args: [meson.project_source_root()],
+    args: [meson.project_source_root(), flashforge_driver_mod.full_path()],
+    depends: [flashforge_driver_mod],
     timeout: 60,
 )

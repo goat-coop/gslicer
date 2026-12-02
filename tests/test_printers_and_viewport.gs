@@ -5,33 +5,37 @@ uses Gee
 uses GSlicer
 
 init : int
-    if args.length < 2
-        printerr("Usage: %s <project-source-root>\n", args[0])
+    if args.length < 3
+        printerr("Usage: %s <project-source-root> <flashforge-plugin.so>\n", args[0])
         return 1
 
     var src_root = args[1]
+    var plugin_path = args[2]
     tmp : string? = null
     cfg_path : string? = null
     ok : bool = true
 
     try
+        DriverRegistry.get_default().load_plugin_file(plugin_path)
+
         tmp = DirUtils.make_tmp("gslicer-printers-vp-XXXXXX")
         cfg_path = Path.build_filename((!) tmp, "printers.ini")
 
-        // 1. Supported models: only Adventurer 3 Lite right now
+        // 1. Supported models populated by dynamically loaded FlashForge driver
         var models = PrinterStore.supported_models()
         assert(models.size == 1)
-        assert(models.get(0).model_id == FlashForge.ADVENTURER_3_LITE_MODEL_ID)
+        assert(models.get(0).model_id == "flashforge-adventurer-3-lite")
 
         // 2. Multi-printer CRUD + INI persistence
         var store = new PrinterStore((!) cfg_path)
         assert(store.printers.size == 1)
         var p1 = store.get_active_printer()
         assert(p1.id == "adventurer-3-lite")
+        assert(p1.driver_id == "flashforge")
         assert(p1.uses_center_origin())
 
         var p2 = PrinterStore.create_from_model(
-            FlashForge.ADVENTURER_3_LITE_MODEL_ID,
+            "flashforge-adventurer-3-lite",
             "",
             "Workshop Adv3",
             "192.168.1.55",
@@ -59,6 +63,7 @@ init : int
         reloaded.load()
         assert(reloaded.printers.size == 3)
         assert(reloaded.get_active_printer().id == id2)
+        assert(reloaded.get_active_printer().driver_id == "flashforge")
         assert(reloaded.get_active_printer().host == "192.168.1.55")
         assert(reloaded.get_active_printer().hotend_temp == 215)
         assert(reloaded.get_printer(id3) != null)

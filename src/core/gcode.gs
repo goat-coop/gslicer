@@ -85,7 +85,7 @@ namespace GSlicer
          * assert(Math.fabs(GCodeEmitter.estimate_filament_mm(gcode) - expected_e) < 1.0e-3)
          *
          * var ff = new PrinterProfile()
-         * ff.dialect = GCodeDialect.FLASHFORGE_GX
+         * ff.use_g1_for_travel = true
          * ff.start_gcode = "M118 X{bound_x} Y{bound_y} Z{bound_z} T0\nM104 S{hotend_temp} T0\n"
          * ff.end_gcode = "M104 S0 T0\n"
          * var ff_gcode = GCodeEmitter.emit(layers, ff, settings)
@@ -93,6 +93,16 @@ namespace GSlicer
          * assert(ff_gcode.contains("G1 Z0.200 F1200"))
          * assert(ff_gcode.contains("G1 X10.000 Y10.000 F7200"))
          * assert(ff_gcode.contains("M118 X20.00 Y20.00 Z0.20 T0"))
+         *
+         * var multi = new SliceLayer(0, 0.2, 0.2)
+         * multi.toolpaths.add(ToolpathSegment(Vec2(0.0, 0.0), Vec2(10.0, 0.0), MoveKind.PERIMETER))
+         * multi.toolpaths.add(ToolpathSegment(Vec2(10.0, 0.0), Vec2(10.0, 10.0), MoveKind.PERIMETER))
+         * var multi_layers = new list of SliceLayer
+         * multi_layers.add(multi)
+         * var multi_gcode = GCodeEmitter.emit(multi_layers, profile, settings)
+         * assert(multi_gcode.contains("G1 X10.000 Y0.000 E"))
+         * assert(multi_gcode.contains("F3000\nG1 X10.000 Y10.000 E"))
+         * assert(not multi_gcode.contains("Y10.000 E0.40000 F3000"))
          * }}}
          */
         def static emit(layers : list of (SliceLayer), profile : PrinterProfile, settings : SliceSettings) : string
@@ -122,7 +132,7 @@ namespace GSlicer
             if start_gcode.length > 0 and not start_gcode.has_suffix("\n")
                 sb.append("\n")
 
-            var use_g1_travel = (profile.dialect == GCodeDialect.FLASHFORGE_GX)
+            var use_g1_travel = profile.use_g1_for_travel or (profile.dialect.ascii_down() == "flashforge-gx")
             var travel_cmd = use_g1_travel ? "G1" : "G0"
             cur_x : double = 0.0
             cur_y : double = 0.0
@@ -134,6 +144,7 @@ namespace GSlicer
             for var layer in layers
                 var z_str = format_num(layer.z)
                 sb.append(@";LAYER:$(layer.index)\n;Z:$z_str\n$travel_cmd Z$z_str F1200\n")
+                last_f : int = -1
                 var e_per_mm = settings.extrusion_per_mm(layer.height, profile.filament_diameter)
                 if layer.toolpaths == null
                     continue
@@ -144,23 +155,23 @@ namespace GSlicer
                     if s.kind == MoveKind.TRAVEL
                         var d = s.start.distance_to(s.end)
                         if not retracted and settings.retract_length > 0.0 and d > 1.0
-                            _emit_retract(sb, -settings.retract_length, retract_f)
+                            _emit_retract(sb, -settings.retract_length, retract_f, ref last_f)
                             retracted = true
-                        _emit_travel(sb, s.end, travel_f, travel_cmd)
+                        _emit_travel(sb, s.end, travel_f, travel_cmd, ref last_f)
                         cur_x = s.end.x
                         cur_y = s.end.y
                     else
                         if (cur_x - s.start.x).abs() > 1.0e-4 or (cur_y - s.start.y).abs() > 1.0e-4
-                            _emit_travel(sb, s.start, travel_f, travel_cmd)
+                            _emit_travel(sb, s.start, travel_f, travel_cmd, ref last_f)
                             cur_x = s.start.x
                             cur_y = s.start.y
                         if retracted and settings.retract_length > 0.0
-                            _emit_retract(sb, settings.retract_length, retract_f)
+                            _emit_retract(sb, settings.retract_length, retract_f, ref last_f)
                             retracted = false
                         var seg_len = s.start.distance_to(s.end)
                         if seg_len > 1.0e-6
                             var e_val = seg_len * e_per_mm
-                            _emit_extrude(sb, s.end, e_val, print_f)
+                            _emit_extrude(sb, s.end, e_val, print_f, ref last_f)
                             cur_x = s.end.x
                             cur_y = s.end.y
 
@@ -205,20 +216,32 @@ namespace GSlicer
             var rounded = (int) Math.ceil(total_sec)
             return rounded > 0 ? rounded : 1
 
-        def static _emit_travel(sb : GLib.StringBuilder, pt : Vec2, feedrate : int, travel_cmd : string)
+        def static _emit_travel(sb : GLib.StringBuilder, pt : Vec2, feedrate : int, travel_cmd : string, ref last_f : int)
             var x_str = format_num(pt.x)
             var y_str = format_num(pt.y)
-            sb.append(@"$travel_cmd X$x_str Y$y_str F$feedrate\n")
+            if feedrate != last_f
+                sb.append(@"$travel_cmd X$x_str Y$y_str F$feedrate\n")
+                last_f = feedrate
+            else
+                sb.append(@"$travel_cmd X$x_str Y$y_str\n")
 
-        def static _emit_extrude(sb : GLib.StringBuilder, pt : Vec2, e_val : double, feedrate : int)
+        def static _emit_extrude(sb : GLib.StringBuilder, pt : Vec2, e_val : double, feedrate : int, ref last_f : int)
             var x_str = format_num(pt.x)
             var y_str = format_num(pt.y)
             var e_str = format_num(e_val, "%.5f")
-            sb.append(@"G1 X$x_str Y$y_str E$e_str F$feedrate\n")
+            if feedrate != last_f
+                sb.append(@"G1 X$x_str Y$y_str E$e_str F$feedrate\n")
+                last_f = feedrate
+            else
+                sb.append(@"G1 X$x_str Y$y_str E$e_str\n")
 
-        def static _emit_retract(sb : GLib.StringBuilder, delta_e : double, feedrate : int)
+        def static _emit_retract(sb : GLib.StringBuilder, delta_e : double, feedrate : int, ref last_f : int)
             var e_str = format_num(delta_e, "%.5f")
-            sb.append(@"G1 E$e_str F$feedrate\n")
+            if feedrate != last_f
+                sb.append(@"G1 E$e_str F$feedrate\n")
+                last_f = feedrate
+            else
+                sb.append(@"G1 E$e_str\n")
 
         /**
          * Writes G-code text to the file at path.

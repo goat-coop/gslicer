@@ -18,46 +18,11 @@ namespace GSlicer
 
 
     /**
-     * Firmware G-code dialect emitted by GCodeEmitter.
-     *
-     * {{{ #!genie
-     * uses GSlicer
-     * assert(GCodeDialect.REPRAP != GCodeDialect.FLASHFORGE_GX)
-     * }}}
-     */
-    enum GCodeDialect
-        REPRAP
-        FLASHFORGE_GX
-
-
-    /**
-     * Exported print file container format.
-     *
-     * {{{ #!genie
-     * uses GSlicer
-     * assert(OutputFormat.GCODE != OutputFormat.GX)
-     * }}}
-     */
-    enum OutputFormat
-        GCODE
-        GX
-
-
-    /**
-     * Network transport backend used to communicate with a printer.
-     *
-     * {{{ #!genie
-     * uses GSlicer
-     * assert(PrinterTransport.NONE != PrinterTransport.FLASHFORGE_TCP)
-     * }}}
-     */
-    enum PrinterTransport
-        NONE
-        FLASHFORGE_TCP
-
-
-    /**
      * Printer hardware profile and start/end G-code templates.
+     *
+     * Dialect, output format, and transport identifiers are open strings so
+     * dynamically loaded printer driver plugins can define new formats and
+     * protocols without modifying core GSlicer types.
      *
      * {{{ #!genie
      * uses GSlicer
@@ -71,9 +36,10 @@ namespace GSlicer
      * assert(p.hotend_temp == 205)
      * assert(p.bed_temp == 60)
      * assert(p.origin_mode == OriginMode.CORNER)
-     * assert(p.dialect == GCodeDialect.REPRAP)
-     * assert(p.output_format == OutputFormat.GCODE)
-     * assert(p.transport == PrinterTransport.NONE)
+     * assert(p.dialect == "reprap")
+     * assert(p.output_format == "gcode")
+     * assert(p.transport == "none")
+     * assert(not p.use_g1_for_travel)
      * assert(p.validate())
      * }}}
      */
@@ -81,13 +47,15 @@ namespace GSlicer
         prop id : string = "reprap-diy"
         prop name : string = "RepRapFirmware DIY"
         prop model : string = "reprap-generic"
+        prop driver_id : string = ""
         prop bed_width : double = 150.0
         prop bed_depth : double = 150.0
         prop bed_height : double = 150.0
         prop origin_mode : OriginMode = OriginMode.CORNER
-        prop dialect : GCodeDialect = GCodeDialect.REPRAP
-        prop output_format : OutputFormat = OutputFormat.GCODE
-        prop transport : PrinterTransport = PrinterTransport.NONE
+        prop use_g1_for_travel : bool = false
+        prop dialect : string = "reprap"
+        prop output_format : string = "gcode"
+        prop transport : string = "none"
         prop host : string = ""
         prop port : int = 0
         prop nozzle_diameter : double = 0.4
@@ -166,18 +134,25 @@ namespace GSlicer
             return origin_mode == OriginMode.CENTER
 
         /**
-         * Returns the preferred output file extension (".gcode" or ".gx").
+         * Returns the preferred output file extension (e.g. ".gcode" or ".gx").
          *
          * {{{ #!genie
          * uses GSlicer
          * var p = new PrinterProfile()
          * assert(p.file_extension() == ".gcode")
-         * p.output_format = OutputFormat.GX
+         * p.output_format = "gx"
          * assert(p.file_extension() == ".gx")
+         * p.output_format = ".3mf"
+         * assert(p.file_extension() == ".3mf")
          * }}}
          */
         def file_extension() : string
-            return output_format == OutputFormat.GX ? ".gx" : ".gcode"
+            var fmt = output_format.strip().ascii_down()
+            if fmt.length == 0 or fmt == "gcode"
+                return ".gcode"
+            if fmt.has_prefix(".")
+                return fmt
+            return "." + fmt
 
         /**
          * Returns true when a network transport, non-empty host, and valid port are configured.
@@ -186,14 +161,17 @@ namespace GSlicer
          * uses GSlicer
          * var p = new PrinterProfile()
          * assert(not p.has_network())
-         * p.transport = PrinterTransport.FLASHFORGE_TCP
+         * p.transport = "tcp-upload"
          * p.host = "192.168.1.50"
          * p.port = 8899
          * assert(p.has_network())
+         * p.transport = "none"
+         * assert(not p.has_network())
          * }}}
          */
         def has_network() : bool
-            return transport != PrinterTransport.NONE and host.strip().length > 0 and port > 0
+            var tr = transport.strip().ascii_down()
+            return tr.length > 0 and tr != "none" and host.strip().length > 0 and port > 0
 
         /**
          * Returns an independent copy of this PrinterProfile.
@@ -202,10 +180,14 @@ namespace GSlicer
          * uses GSlicer
          * var p = new PrinterProfile()
          * p.name = "Copy Source"
+         * p.driver_id = "example-driver"
+         * p.use_g1_for_travel = true
          * p.hotend_temp = 215
          * var c = p.clone()
          * c.name = "Mutated"
          * assert(p.name == "Copy Source")
+         * assert(c.driver_id == "example-driver")
+         * assert(c.use_g1_for_travel)
          * assert(c.hotend_temp == 215)
          * }}}
          */
@@ -214,10 +196,12 @@ namespace GSlicer
             copy.id = id
             copy.name = name
             copy.model = model
+            copy.driver_id = driver_id
             copy.bed_width = bed_width
             copy.bed_depth = bed_depth
             copy.bed_height = bed_height
             copy.origin_mode = origin_mode
+            copy.use_g1_for_travel = use_g1_for_travel
             copy.dialect = dialect
             copy.output_format = output_format
             copy.transport = transport
@@ -305,63 +289,6 @@ namespace GSlicer
          */
         def static origin_mode_from_string(raw : string) : OriginMode
             return raw.strip().ascii_down() == "center" ? OriginMode.CENTER : OriginMode.CORNER
-
-        /**
-         * Serializes GCodeDialect to its config string ("reprap" or "flashforge-gx").
-         *
-         * {{{ #!genie
-         * uses GSlicer
-         * assert(PrinterProfile.dialect_to_string(GCodeDialect.FLASHFORGE_GX) == "flashforge-gx")
-         * assert(PrinterProfile.dialect_from_string("flashforge-gx") == GCodeDialect.FLASHFORGE_GX)
-         * assert(PrinterProfile.dialect_from_string("reprap") == GCodeDialect.REPRAP)
-         * }}}
-         */
-        def static dialect_to_string(dialect : GCodeDialect) : string
-            return dialect == GCodeDialect.FLASHFORGE_GX ? "flashforge-gx" : "reprap"
-
-        /**
-         * Parses GCodeDialect from a config string, defaulting to REPRAP.
-         */
-        def static dialect_from_string(raw : string) : GCodeDialect
-            return raw.strip().ascii_down() == "flashforge-gx" ? GCodeDialect.FLASHFORGE_GX : GCodeDialect.REPRAP
-
-        /**
-         * Serializes OutputFormat to its config string ("gcode" or "gx").
-         *
-         * {{{ #!genie
-         * uses GSlicer
-         * assert(PrinterProfile.output_format_to_string(OutputFormat.GX) == "gx")
-         * assert(PrinterProfile.output_format_from_string("gx") == OutputFormat.GX)
-         * assert(PrinterProfile.output_format_from_string("gcode") == OutputFormat.GCODE)
-         * }}}
-         */
-        def static output_format_to_string(fmt : OutputFormat) : string
-            return fmt == OutputFormat.GX ? "gx" : "gcode"
-
-        /**
-         * Parses OutputFormat from a config string, defaulting to GCODE.
-         */
-        def static output_format_from_string(raw : string) : OutputFormat
-            return raw.strip().ascii_down() == "gx" ? OutputFormat.GX : OutputFormat.GCODE
-
-        /**
-         * Serializes PrinterTransport to its config string ("none" or "flashforge-tcp").
-         *
-         * {{{ #!genie
-         * uses GSlicer
-         * assert(PrinterProfile.transport_to_string(PrinterTransport.FLASHFORGE_TCP) == "flashforge-tcp")
-         * assert(PrinterProfile.transport_from_string("flashforge-tcp") == PrinterTransport.FLASHFORGE_TCP)
-         * assert(PrinterProfile.transport_from_string("none") == PrinterTransport.NONE)
-         * }}}
-         */
-        def static transport_to_string(transport : PrinterTransport) : string
-            return transport == PrinterTransport.FLASHFORGE_TCP ? "flashforge-tcp" : "none"
-
-        /**
-         * Parses PrinterTransport from a config string, defaulting to NONE.
-         */
-        def static transport_from_string(raw : string) : PrinterTransport
-            return raw.strip().ascii_down() == "flashforge-tcp" ? PrinterTransport.FLASHFORGE_TCP : PrinterTransport.NONE
 
         def _format_gcode(template : string) : string
             var result = template.replace("{bed_temp}", bed_temp.to_string())

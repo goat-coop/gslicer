@@ -3,9 +3,48 @@
 uses GLib
 uses Gee
 uses GSlicer
-uses GSlicerTest
 
 namespace GSlicerTest
+
+    const FF_PACKET_SIZE : int = 4112
+    const FF_PACKET_PAYLOAD_SIZE : int = 4096
+    const FF_GX_GCODE_OFFSET : int = 14512
+
+    def _test_crc32(data : array of uint8, offset : int, length : int) : uint32
+        crc : uint32 = 0xFFFFFFFFU
+        var i = 0
+        while i < length
+            crc = crc ^ (uint32) data[offset + i]
+            var bit = 0
+            while bit < 8
+                if (crc & 1U) != 0U
+                    crc = (crc >> 1) ^ 0xEDB88320U
+                else
+                    crc = crc >> 1
+                bit++
+            i++
+        return crc ^ 0xFFFFFFFFU
+
+    def _read_u32_be(buf : array of uint8, off : int) : uint32
+        return (((uint32) buf[off]) << 24) | \
+            (((uint32) buf[off + 1]) << 16) | \
+            (((uint32) buf[off + 2]) << 8) | \
+            ((uint32) buf[off + 3])
+
+    def _verify_packet(pkt : array of uint8, out counter : uint32, out plen : uint32) : bool
+        counter = 0U
+        plen = 0U
+        if pkt.length != FF_PACKET_SIZE
+            return false
+        if pkt[0] != 0x5A or pkt[1] != 0x5A or pkt[2] != 0xA5 or pkt[3] != 0xA5
+            return false
+        counter = _read_u32_be(pkt, 4)
+        plen = _read_u32_be(pkt, 8)
+        var crc = _read_u32_be(pkt, 12)
+        if plen == 0U or plen > (uint32) FF_PACKET_PAYLOAD_SIZE
+            return false
+        return _test_crc32(pkt, 16, (int) plen) == crc
+
 
     class MockAdventurer3Server : Object
         prop service : SocketService
@@ -98,16 +137,15 @@ namespace GSlicerTest
                             expected_counter : uint32 = 0U
                             packets_received = 0
                             while got < expected_size
-                                var pkt = new array of uint8[FlashForge.PACKET_SIZE]
+                                var pkt = new array of uint8[FF_PACKET_SIZE]
                                 read_n : size_t = 0
                                 var ok_read = yield din.read_all_async(pkt, Priority.DEFAULT, null, out read_n)
-                                if not ok_read or read_n != FlashForge.PACKET_SIZE
+                                if not ok_read or read_n != FF_PACKET_SIZE
                                     yield _write_str(dout, "error\r\n")
                                     break
                                 counter : uint32 = 0U
                                 plen : uint32 = 0U
-                                crc : uint32 = 0U
-                                var valid = FlashForge.parse_data_packet_header(pkt, out counter, out plen, out crc)
+                                var valid = _verify_packet(pkt, out counter, out plen)
                                 assert(valid)
                                 assert(counter == expected_counter)
                                 assert(got + (int) plen <= expected_size)
@@ -155,12 +193,14 @@ namespace GSlicerTest
         prop last_total : int64 = 0
         prop progress_calls : int = 0
         _loop : MainLoop
-        _client : FlashForgeClient
+        _driver : PrinterDriver
+        _profile : PrinterProfile
         _gx_bytes : array of uint8
 
-        construct(loop : MainLoop, client : FlashForgeClient, gx_bytes : array of uint8)
+        construct(loop : MainLoop, driver : PrinterDriver, profile : PrinterProfile, gx_bytes : array of uint8)
             _loop = loop
-            _client = client
+            _driver = driver
+            _profile = profile
             _gx_bytes = gx_bytes
 
         def run()
@@ -180,39 +220,37 @@ namespace GSlicerTest
             _loop.quit()
 
         def async _run_async() raises GLib.Error
-            yield _client.connect_async()
-            try
-                var info = yield _client.get_info_async()
-                assert(info.machine_type == "FlashForge Adventurer 3 Lite")
-                assert(info.machine_name == "TestAdv3Lite")
-                assert(info.serial_number == "SNADV3LITE001")
-                assert(info.x_size == 150 and info.y_size == 150 and info.z_size == 150)
+            var info = yield _driver.fetch_info_async(_profile)
+            assert(info.machine_type == "FlashForge Adventurer 3 Lite")
+            assert(info.machine_name == "TestAdv3Lite")
+            assert(info.serial_number == "SNADV3LITE001")
+            assert(info.x_size == 150 and info.y_size == 150 and info.z_size == 150)
 
-                var files = yield _client.list_files_async()
-                assert(files.size == 1)
-                assert(files.get(0) == "0:/user/sample.gx")
+            var files = yield _driver.list_files_async(_profile)
+            assert(files.size == 1)
+            assert(files.get(0) == "0:/user/sample.gx")
 
-                var remote = yield _client.upload_and_print_async("test cube.stl", _gx_bytes, true, _on_progress)
-                assert(remote == "test_cube.gx")
+            var remote = yield _driver.upload_file_async(_profile, "test cube.stl", _gx_bytes, true, _on_progress)
+            assert(remote == "test_cube.gx")
 
-                var st = yield _client.get_status_async()
-                assert(st.machine_status == "BUILDING_FROM_SD")
-                assert(st.nozzle_temp == 205 and st.nozzle_target == 205)
-                assert(st.bed_temp == 60 and st.bed_target == 60)
-                assert(st.total_bytes == _gx_bytes.length)
-                assert(st.progress_percent() > 40.0)
-            finally
-                yield _client.disconnect_async()
+            var st = yield _driver.fetch_status_async(_profile)
+            assert(st.machine_status == "BUILDING_FROM_SD")
+            assert(st.nozzle_temp == 205 and st.nozzle_target == 205)
+            assert(st.bed_temp == 60 and st.bed_target == 60)
+            assert(st.total_bytes == _gx_bytes.length)
+            assert(st.progress_percent() > 40.0)
 
 
     class _M24FallbackRunner : Object
         prop err_msg : string? = null
         _loop : MainLoop
-        _client : FlashForgeClient
+        _driver : PrinterDriver
+        _profile : PrinterProfile
 
-        construct(loop : MainLoop, client : FlashForgeClient)
+        construct(loop : MainLoop, driver : PrinterDriver, profile : PrinterProfile)
             _loop = loop
-            _client = client
+            _driver = driver
+            _profile = profile
 
         def run()
             _run_async.begin(_on_done)
@@ -226,20 +264,55 @@ namespace GSlicerTest
             _loop.quit()
 
         def async _run_async() raises GLib.Error
-            yield _client.connect_async()
+            yield _driver.start_print_async(_profile, "test_cube.gx")
+
+
+    class _BenchmarkRunner : Object
+        prop async_err : string? = null
+        prop elapsed_us : int64 = 0
+        _loop : MainLoop
+        _driver : PrinterDriver
+        _profile : PrinterProfile
+        _payload : array of uint8
+
+        construct(loop : MainLoop, driver : PrinterDriver, profile : PrinterProfile, payload : array of uint8)
+            _loop = loop
+            _driver = driver
+            _profile = profile
+            _payload = payload
+
+        def run()
+            _run_async.begin(_on_done)
+            _loop.run()
+
+        def _on_done(obj : GLib.Object?, res : AsyncResult)
             try
-                yield _client.start_print_async("test_cube.gx")
-            finally
-                yield _client.disconnect_async()
+                _run_async.end(res)
+            except e : GLib.Error
+                async_err = e.message
+            _loop.quit()
+
+        def async _run_async() raises GLib.Error
+            var t0 = get_monotonic_time()
+            var remote = yield _driver.upload_file_async(_profile, "bench_512k.gx", _payload, false)
+            elapsed_us = get_monotonic_time() - t0
+            assert(remote == "bench_512k.gx")
 
 
 init : int
+    if args.length < 2
+        printerr("Usage: %s <flashforge-plugin.so>\n", args[0])
+        return 1
+
     var ok = true
-    server : MockAdventurer3Server? = null
+    server : GSlicerTest.MockAdventurer3Server? = null
 
     try
+        var reg = DriverRegistry.get_default()
+        var drv = reg.load_plugin_file(args[1])
+
         // 1. Slice a 20 mm cube with Adventurer 3 Lite profile & verify center-origin + no G0
-        var profile = FlashForge.adventurer_3_lite_profile("adv3-test", "Test Adv3 Lite", "127.0.0.1", 8899)
+        var profile = drv.create_profile("adventurer-3-lite", "adv3-test", "Test Adv3 Lite", "127.0.0.1", 8899)
         var settings = new SliceSettings()
         settings.layer_height = 0.4
         settings.first_layer_height = 0.4
@@ -264,22 +337,17 @@ init : int
         assert(gcode.contains("M140 S60 T0"))
         assert(gcode.contains("G1 Z0.400 F1200"))
 
-        var meta = FlashForge.build_gx_metadata(layers, gcode, profile, settings)
-        var gx_bytes = FlashForge.encode_gx(gcode, meta, cube, profile.bed_width, profile.bed_depth, true)
-        assert(gx_bytes.length > FlashForge.GX_GCODE_OFFSET + 1000)
-        assert(gx_bytes.length > FlashForge.PACKET_PAYLOAD_SIZE * 3)
-        var parsed_meta = FlashForge.parse_gx_header(gx_bytes)
-        assert(parsed_meta.bed_temp == 60)
-        assert(parsed_meta.right_temp == 205)
-        assert(FlashForge.extract_gx_gcode(gx_bytes) == gcode)
+        var gx_bytes = drv.package_payload(layers, gcode, profile, settings, cube)
+        assert(gx_bytes.length == GSlicerTest.FF_GX_GCODE_OFFSET + gcode.length)
+        assert(gx_bytes.length > GSlicerTest.FF_PACKET_PAYLOAD_SIZE * 3)
 
-        // 2. Spin up loopback mock Adventurer 3 Lite server & test TCP 8899 client
-        server = new MockAdventurer3Server()
+        // 2. Spin up loopback mock Adventurer 3 Lite server & test TCP 8899 via driver
+        server = new GSlicerTest.MockAdventurer3Server()
         var srv = (!) server
-        var client = new FlashForgeClient("127.0.0.1", (int) srv.port)
+        profile.port = (int) srv.port
 
         var loop = new MainLoop()
-        var runner = new _FlowRunner(loop, client, gx_bytes)
+        var runner = new GSlicerTest._FlowRunner(loop, drv, profile, gx_bytes)
         runner.run()
 
         if runner.async_err != null
@@ -302,7 +370,7 @@ init : int
         srv.machine_status = "READY"
         srv.m24_count = 0
         var loop2 = new MainLoop()
-        var runner2 = new _M24FallbackRunner(loop2, client)
+        var runner2 = new GSlicerTest._M24FallbackRunner(loop2, drv, profile)
         runner2.run()
         if runner2.err_msg != null
             printerr("M24 fallback test failed: %s\n", (!) runner2.err_msg)
@@ -314,20 +382,62 @@ init : int
         srv.auto_start_on_m23 = true
         srv.machine_status = "READY"
         srv.uploaded_bytes = new array of uint8[0]
-        var small_gx = FlashForge.encode_gx("G28\nM132 X Y Z A B\n", meta)
-        var client_v21 = new FlashForgeClient("127.0.0.1", (int) srv.port)
+        var small_gx = drv.package_payload(layers, "G28\nM132 X Y Z A B\n", profile, settings, null)
         var loop3 = new MainLoop()
-        var runner3 = new _FlowRunner(loop3, client_v21, small_gx)
+        var runner3 = new GSlicerTest._FlowRunner(loop3, drv, profile, small_gx)
         runner3.run()
         if runner3.async_err != null
             printerr("V2.1 raw upload test failed: %s\n", (!) runner3.async_err)
             return 1
-        assert(client_v21.use_raw_upload)
         assert(srv.uploaded_bytes.length == small_gx.length)
         var ri = 0
         while ri < small_gx.length
             assert(srv.uploaded_bytes[ri] == small_gx[ri])
             ri++
+
+        // 5. Throughput benchmark: 512 KiB V2.1 raw upload (old 45ms/4KB pace was ~79 KB/s => ~6.5s)
+        var bench_size = 512 * 1024
+        var bench_buf = new array of uint8[bench_size]
+        var ki = 0
+        while ki < bench_size
+            bench_buf[ki] = (uint8) ((ki * 31 + 7) & 0xFF)
+            ki++
+
+        srv.raw_v21_mode = true
+        srv.uploaded_bytes = new array of uint8[0]
+        var loop4 = new MainLoop()
+        var bench_raw = new GSlicerTest._BenchmarkRunner(loop4, drv, profile, bench_buf)
+        bench_raw.run()
+        if bench_raw.async_err != null
+            printerr("V2.1 raw benchmark failed: %s\n", (!) bench_raw.async_err)
+            return 1
+        assert(srv.uploaded_bytes.length == bench_size)
+        var bvi = 0
+        while bvi < bench_size
+            assert(srv.uploaded_bytes[bvi] == bench_buf[bvi])
+            bvi++
+
+        var raw_sec = ((double) bench_raw.elapsed_us) / 1000000.0
+        var raw_kbps = ((double) bench_size / 1024.0) / Math.fmax(raw_sec, 1.0e-6)
+        print("Benchmark V2.1 raw 512 KiB upload: %.2f ms (%.1f KB/s, %.1fx over 79 KB/s baseline)", raw_sec * 1000.0, raw_kbps, raw_kbps / 79.0)
+        assert(raw_kbps >= 316.0)
+
+        // 6. Throughput benchmark: 256 KiB legacy 4112-byte CRC32 framed upload
+        var framed_size = 256 * 1024
+        var framed_buf = bench_buf[0:framed_size]
+        srv.raw_v21_mode = false
+        srv.uploaded_bytes = new array of uint8[0]
+        var loop5 = new MainLoop()
+        var bench_framed = new GSlicerTest._BenchmarkRunner(loop5, drv, profile, framed_buf)
+        bench_framed.run()
+        if bench_framed.async_err != null
+            printerr("Framed benchmark failed: %s\n", (!) bench_framed.async_err)
+            return 1
+        assert(srv.uploaded_bytes.length == framed_size)
+        var framed_sec = ((double) bench_framed.elapsed_us) / 1000000.0
+        var framed_kbps = ((double) framed_size / 1024.0) / Math.fmax(framed_sec, 1.0e-6)
+        print("Benchmark framed 4112B 256 KiB upload: %.2f ms (%.1f KB/s)", framed_sec * 1000.0, framed_kbps)
+        assert(framed_kbps >= 316.0)
     except e : GLib.Error
         printerr("FAIL: %s\n", e.message)
         ok = false

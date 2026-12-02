@@ -34,6 +34,23 @@ init : int
         assert(Process.check_wait_status(ver_status))
         assert(ver_out.contains("gslicer"))
 
+        // Verify dynamic driver plugin discovery via --list-drivers
+        drv_out : string = ""
+        drv_err : string = ""
+        drv_status : int = 0
+        drv_argv : array of string = { gslicer_bin, "--list-drivers" }
+        Process.spawn_sync(
+            null,
+            drv_argv,
+            null,
+            SpawnFlags.SEARCH_PATH,
+            null,
+            out drv_out,
+            out drv_err,
+            out drv_status)
+        assert(Process.check_wait_status(drv_status))
+        assert(drv_out.contains("flashforge"))
+
         tmp = DirUtils.make_tmp("gslicer-cli-test-XXXXXX")
         stl_path = Path.build_filename((!) tmp, "part.stl")
         gcode_path = Path.build_filename((!) tmp, "part.gcode")
@@ -83,7 +100,7 @@ init : int
         assert(gcode.contains("M84"))
         assert(GCodeEmitter.estimate_filament_mm(gcode) > 0.0)
 
-        // FlashForge Adventurer 3 Lite .gx slicing + --list-printers
+        // FlashForge Adventurer 3 Lite .gx slicing + --list-printers (via dynamically loaded driver)
         list_out : string = ""
         list_err : string = ""
         list_status : int = 0
@@ -132,10 +149,21 @@ init : int
 
         gx_bytes : array of uint8
         FileUtils.get_data((!) gx_path, out gx_bytes)
-        assert(gx_bytes.length > FlashForge.GX_GCODE_OFFSET)
-        var gx_meta = FlashForge.parse_gx_header(gx_bytes)
-        assert(gx_meta.layer_height_um == 400)
-        var gx_gcode = FlashForge.extract_gx_gcode(gx_bytes)
+        var gx_gcode_offset = 14512
+        assert(gx_bytes.length > gx_gcode_offset)
+        var magic = "xgcode 1.0\n"
+        var mi = 0
+        while mi < magic.length
+            assert(gx_bytes[mi] == magic.data[mi])
+            mi++
+        assert(gx_bytes[11] == 0)
+        assert(gx_bytes[58] == 'B' and gx_bytes[59] == 'M')
+
+        var gcode_len = gx_bytes.length - gx_gcode_offset
+        var gbuf = new array of uint8[gcode_len + 1]
+        GLib.Memory.copy(gbuf, &gx_bytes[gx_gcode_offset], gcode_len)
+        gbuf[gcode_len] = 0
+        var gx_gcode = (string) gbuf
         assert(not gx_gcode.contains("G0 "))
         assert(gx_gcode.contains("M132 X Y Z A B"))
         assert(gx_gcode.contains("M118 X"))

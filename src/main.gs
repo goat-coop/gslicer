@@ -18,6 +18,7 @@ namespace GSlicer
             Object(
                 application_id: "org.gslicer.GSlicer",
                 flags: ApplicationFlags.HANDLES_OPEN)
+            DriverRegistry.get_default().load_default_plugins()
 
         /**
          * Creates and presents the main window on normal activation.
@@ -41,6 +42,7 @@ namespace GSlicer
         print("Usage:")
         print("  gslicer [MODEL.stl]")
         print("  gslicer --slice <input.stl> [-o <output.gcode|output.gx>] [options]")
+        print("  gslicer --list-drivers")
         print("  gslicer --list-printers [--config <printers.ini>]")
         print("  gslicer --discover-printers")
         print("  gslicer --printer-status [--printer <id|model>] [--host <ip>] [--port <port>]")
@@ -49,16 +51,17 @@ namespace GSlicer
         print("  -V, --version              Show version and exit")
         print("  -h, --help                 Show this help message and exit")
         print("  --config <path>            Use custom printers.ini configuration file")
-        print("  --printer <id|model>       Select configured printer ID or model (adventurer-3-lite)")
+        print("  --printer <id|model>       Select configured printer ID or model")
         print("  --host <ip>                Override target printer host/IP")
-        print("  --port <port>              Override target printer TCP port (default: 8899)")
+        print("  --port <port>              Override target printer port")
+        print("  --list-drivers             List dynamically loaded printer driver plugins and exit")
         print("  --list-printers            List configured printers and exit")
-        print("  --discover-printers        Scan LAN for FlashForge printers and exit")
-        print("  --printer-status           Query live printer info and status via TCP 8899")
+        print("  --discover-printers        Scan LAN for supported network printers and exit")
+        print("  --printer-status           Query live printer info and status via network driver")
         print("  --slice <input.stl>        Slice STL headlessly without starting GTK")
-        print("  -o <output.gcode|.gx>      Output G-code or FlashForge .gx file path")
-        print("  --send                     Upload sliced .gx to network printer (no auto-start)")
-        print("  --print                    Upload sliced .gx and start print on network printer")
+        print("  -o <output>                Output G-code or driver-formatted file path")
+        print("  --send                     Upload sliced job to network printer (no auto-start)")
+        print("  --print                    Upload sliced job and start print on network printer")
         print("  --layer-height <val>       Layer height in mm (default: 0.2)")
         print("  --infill <pct>             Infill percentage 0-100 (default: 20)")
         print("  --perimeters <n>           Perimeter count >= 1 (default: 2)")
@@ -98,25 +101,35 @@ namespace GSlicer
                 return ((!) found).clone()
             if PrinterStore.is_supported_model(pid)
                 try
-                    return PrinterStore.create_from_model(pid, pid, "FlashForge Adventurer 3 Lite")
+                    return PrinterStore.create_from_model(pid, pid, pid)
                 except
                     return null
             printerr("Error: unknown printer ID or model: %s\n", pid)
             return null
 
-        if output_path != null and ((!) output_path).ascii_down().has_suffix(".gx")
-            return FlashForge.adventurer_3_lite_profile()
+        if output_path != null
+            var drv = DriverRegistry.get_default().find_driver_for_output_path((!) output_path)
+            if drv != null
+                var models = ((!) drv).supported_models()
+                if models.size > 0
+                    var m0 = models.get(0)
+                    try
+                        return ((!) drv).create_profile(m0.model_id, m0.model_id, m0.display_name)
+                    except
+                        pass
 
         return new PrinterProfile()
 
     class _CliStatusRunner : Object
         prop exit_code : int = 0
         _loop : MainLoop
-        _client : FlashForgeClient
+        _driver : PrinterDriver
+        _profile : PrinterProfile
 
-        construct(loop : MainLoop, client : FlashForgeClient)
+        construct(loop : MainLoop, driver : PrinterDriver, profile : PrinterProfile)
             _loop = loop
-            _client = client
+            _driver = driver
+            _profile = profile
 
         def run()
             _fetch_status_cli_async.begin(_on_done)
@@ -131,74 +144,72 @@ namespace GSlicer
             _loop.quit()
 
         def async _fetch_status_cli_async() raises GLib.Error
-            yield _client.connect_async()
-            try
-                var info = yield _client.get_info_async()
-                var st = yield _client.get_status_async()
-                print("Type: %s", info.machine_type)
-                print("Name: %s", info.machine_name)
-                print("Firmware: %s", info.firmware)
-                print("SN: %s", info.serial_number)
-                print("Status: %s (%s)", st.machine_status, st.move_mode)
-                print("Nozzle: %d / %d C", st.nozzle_temp, st.nozzle_target)
-                print("Bed: %d / %d C", st.bed_temp, st.bed_target)
-                if st.total_bytes > 0
-                    print("Progress: %.1f%% (%s / %s bytes)", st.progress_percent(), st.progress_bytes.to_string(), st.total_bytes.to_string())
-            finally
-                yield _client.disconnect_async()
+            var info = yield _driver.fetch_info_async(_profile)
+            var st = yield _driver.fetch_status_async(_profile)
+            print("Type: %s", info.machine_type)
+            print("Name: %s", info.machine_name)
+            print("Firmware: %s", info.firmware)
+            print("SN: %s", info.serial_number)
+            print("Status: %s (%s)", st.machine_status, st.move_mode)
+            print("Nozzle: %d / %d C", st.nozzle_temp, st.nozzle_target)
+            print("Bed: %d / %d C", st.bed_temp, st.bed_target)
+            if st.total_bytes > 0
+                print("Progress: %.1f%% (%s / %s bytes)", st.progress_percent(), st.progress_bytes.to_string(), st.total_bytes.to_string())
 
     class _CliSendRunner : Object
         prop exit_code : int = 0
         _loop : MainLoop
-        _client : FlashForgeClient
+        _driver : PrinterDriver
         _profile : PrinterProfile
         _remote_name : string
-        _gx_bytes : array of uint8
+        _payload : array of uint8
         _start_now : bool
 
-        construct(loop : MainLoop, client : FlashForgeClient, profile : PrinterProfile, remote_name : string, gx_bytes : array of uint8, start_now : bool)
+        construct(loop : MainLoop, driver : PrinterDriver, profile : PrinterProfile, remote_name : string, payload : array of uint8, start_now : bool)
             _loop = loop
-            _client = client
+            _driver = driver
             _profile = profile
             _remote_name = remote_name
-            _gx_bytes = gx_bytes
+            _payload = payload
             _start_now = start_now
 
         def run()
-            _client.send_gx_once_async.begin(_remote_name, _gx_bytes, _start_now, null, null, _on_done)
+            _driver.upload_file_async.begin(_profile, _remote_name, _payload, _start_now, null, null, _on_done)
             _loop.run()
 
         def _on_done(obj : GLib.Object?, res : AsyncResult)
             try
-                var uploaded = _client.send_gx_once_async.end(res)
+                var uploaded = _driver.upload_file_async.end(res)
                 if _start_now
-                    print("Uploaded and started print: 0:/user/%s on %s:%d", uploaded, _profile.host, _profile.port)
+                    print("Uploaded and started print: %s on %s:%d", uploaded, _profile.host, _profile.port)
                 else
-                    print("Uploaded: 0:/user/%s on %s:%d", uploaded, _profile.host, _profile.port)
+                    print("Uploaded: %s on %s:%d", uploaded, _profile.host, _profile.port)
             except e : GLib.Error
                 printerr("Error: %s\n", e.message)
                 exit_code = 1
             _loop.quit()
 
     def _run_printer_status_cli(profile : PrinterProfile) : int
+        var drv = DriverRegistry.get_default().find_driver_for_profile(profile)
+        if drv == null or not ((!) drv).supports_network()
+            printerr("Error: no network driver found for printer '%s'.\n", profile.model)
+            return 1
         if not profile.has_network()
             printerr("Error: printer host and port are required for --printer-status.\n")
             return 1
 
         var loop = new MainLoop()
-        var client = new FlashForgeClient(profile.host, profile.port)
-        var runner = new _CliStatusRunner(loop, client)
+        var runner = new _CliStatusRunner(loop, (!) drv, profile)
         runner.run()
         return runner.exit_code
 
-    def _run_send_gx_cli(profile : PrinterProfile, remote_name : string, gx_bytes : array of uint8, start_now : bool) : int
-        if not profile.has_network()
-            printerr("Error: printer host and port are required for --send / --print.\n")
+    def _run_send_cli(driver : PrinterDriver, profile : PrinterProfile, remote_name : string, payload : array of uint8, start_now : bool) : int
+        if not driver.supports_network() or not profile.has_network()
+            printerr("Error: printer host, port, and network driver are required for --send / --print.\n")
             return 1
 
         var loop = new MainLoop()
-        var client = new FlashForgeClient(profile.host, profile.port)
-        var runner = new _CliSendRunner(loop, client, profile, remote_name, gx_bytes, start_now)
+        var runner = new _CliSendRunner(loop, driver, profile, remote_name, payload, start_now)
         runner.run()
         return runner.exit_code
 
@@ -212,6 +223,7 @@ namespace GSlicer
         bed_w_override : double = -1.0
         bed_d_override : double = -1.0
 
+        do_list_drivers : bool = false
         do_list_printers : bool = false
         do_discover : bool = false
         do_status : bool = false
@@ -249,6 +261,8 @@ namespace GSlicer
                     return 1
                 if not _parse_int_arg(arg, raw_val, out port_override)
                     return 1
+            else if arg == "--list-drivers"
+                do_list_drivers = true
             else if arg == "--list-printers"
                 do_list_printers = true
             else if arg == "--discover-printers"
@@ -296,6 +310,20 @@ namespace GSlicer
                 return 1
             i++
 
+        var reg = DriverRegistry.get_default()
+        reg.load_default_plugins()
+
+        if do_list_drivers
+            var drivers = reg.list_drivers()
+            if drivers.size == 0
+                print("No printer driver plugins loaded.")
+                return 0
+            for var d in drivers
+                var models = d.supported_models()
+                var path = d.plugin_path.length > 0 ? d.plugin_path : "(built-in)"
+                print("%s | %s v%s | %d model(s) | %s", d.get_driver_id(), d.get_display_name(), d.get_version(), models.size, path)
+            return 0
+
         var store = new PrinterStore(config_path)
         try
             store.load()
@@ -311,12 +339,12 @@ namespace GSlicer
             return 0
 
         if do_discover
-            var found = FlashForge.discover_printers()
+            var found = reg.discover_all_printers()
             if found.size == 0
-                print("No FlashForge printers discovered on LAN.")
+                print("No network printers discovered on LAN.")
                 return 0
             for var d in found
-                print("%s:%d | %s | %s", d.ip, d.port, d.name, d.serial_or_mac)
+                print("%s | %s:%d | %s | %s", d.driver_id, d.ip, d.port, d.name, d.serial_or_mac)
             return 0
 
         var resolved = _resolve_cli_profile(store, printer_arg, output_path)
@@ -328,11 +356,16 @@ namespace GSlicer
         if (do_send or do_print) and printer_arg == null and output_path == null
             profile = store.get_active_printer().clone()
 
+        var active_driver = reg.find_driver_for_profile(profile)
+        if active_driver == null and output_path != null
+            active_driver = reg.find_driver_for_output_path((!) output_path)
+
         if host_override != null
             profile.host = ((!) host_override).strip()
-            profile.transport = PrinterTransport.FLASHFORGE_TCP
-            if profile.port <= 0
-                profile.port = FlashForge.DEFAULT_PORT
+            if profile.transport.strip().length == 0 or profile.transport.ascii_down() == "none"
+                profile.transport = "driver"
+            if profile.port <= 0 and active_driver != null
+                profile.port = ((!) active_driver).default_port()
         if port_override >= 0
             profile.port = port_override
         if bed_w_override >= 0.0
@@ -347,7 +380,7 @@ namespace GSlicer
             printerr("Error: --slice <input.stl> is required.\n")
             return 1
         if (output_path == null or ((!) output_path).length == 0) and not do_send and not do_print
-            printerr("Error: -o <output.gcode|output.gx> is required.\n")
+            printerr("Error: -o <output> is required.\n")
             return 1
         if not profile.validate()
             printerr("Error: invalid printer profile dimensions or settings.\n")
@@ -363,27 +396,26 @@ namespace GSlicer
             var gcode = GCodeEmitter.emit(layers, profile, settings)
             var filament_mm = GCodeEmitter.estimate_filament_mm(gcode)
 
-            var emit_gx = (profile.output_format == OutputFormat.GX) or \
-                (output_path != null and ((!) output_path).ascii_down().has_suffix(".gx")) or \
-                do_send or do_print
-
-            gx_bytes : array of uint8 = new array of uint8[0]
-            if emit_gx
-                var meta = FlashForge.build_gx_metadata(layers, gcode, profile, settings)
-                var centered = profile.uses_center_origin()
-                gx_bytes = FlashForge.encode_gx(gcode, meta, mesh, profile.bed_width, profile.bed_depth, centered)
+            payload : array of uint8
+            if active_driver != null
+                payload = ((!) active_driver).package_payload(layers, gcode, profile, settings, mesh)
+            else
+                payload = gcode.data
 
             if output_path != null and ((!) output_path).length > 0
                 var out_p = (!) output_path
-                if emit_gx
-                    FlashForge.write_gx_file(out_p, gx_bytes)
+                if active_driver != null
+                    ((!) active_driver).write_output_file(out_p, payload)
                 else
                     GCodeEmitter.write_file(out_p, gcode)
                 print("Sliced %d layers, filament %s mm -> %s", layers.size, GCodeEmitter.format_num(filament_mm, "%.2f"), out_p)
 
             if do_send or do_print
+                if active_driver == null
+                    printerr("Error: no driver plugin found for printer '%s'.\n", profile.model)
+                    return 1
                 var target_name = output_path != null ? Path.get_basename((!) output_path) : Path.get_basename((!) input_path)
-                return _run_send_gx_cli(profile, target_name, gx_bytes, do_print)
+                return _run_send_cli((!) active_driver, profile, target_name, payload, do_print)
 
             return 0
         except e : GLib.Error

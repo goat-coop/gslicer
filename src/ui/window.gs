@@ -22,6 +22,13 @@ namespace GSlicer
         _busy_network : bool = false
         _slice_job : SliceJob? = null
 
+        _cached_bounds_str : string = ""
+        _cached_filament_mm : double = 0.0
+        _cached_est_time_sec : int = 0
+        _upload_start_us : int64 = 0
+        _last_progress_pct : int = -1
+        _last_progress_us : int64 = 0
+
         _printer_dropdown : Gtk.DropDown
         _printer_ids : list of string
         _printer_info_label : Gtk.Label
@@ -52,6 +59,7 @@ namespace GSlicer
             default_width = 1140
             default_height = 740
 
+            DriverRegistry.get_default().load_default_plugins()
             _store = new PrinterStore()
             try
                 _store.load()
@@ -195,6 +203,13 @@ namespace GSlicer
             parent.append(row)
             return spin
 
+        def _active_driver() : PrinterDriver?
+            return DriverRegistry.get_default().find_driver_for_profile(_profile)
+
+        def _has_network_driver() : bool
+            var drv = _active_driver()
+            return _profile.has_network() and drv != null and ((!) drv).supports_network()
+
         def _refresh_printer_controls()
             _syncing_ui = true
             _printer_ids.clear()
@@ -227,15 +242,16 @@ namespace GSlicer
             var orig = _profile.uses_center_origin() ? "Center" : "Corner"
             var net = _profile.has_network() ? @"$(_profile.host):$(_profile.port)" : "No IP set"
             _printer_info_label.label = @"$(_profile.file_extension()) · $orig · $net"
-            _status_btn.sensitive = _profile.has_network() and not _busy_network
+            _status_btn.sensitive = _has_network_driver() and not _busy_network
 
         def _update_action_sensitivity()
             var has_gcode = _gcode.length > 0
             var slicing = _slice_job != null
+            var can_net = _has_network_driver()
             _slice_btn.sensitive = _mesh != null and not slicing
             _export_btn.sensitive = has_gcode and not slicing
-            _print_btn.sensitive = has_gcode and _profile.has_network() and not _busy_network and not slicing
-            _status_btn.sensitive = _profile.has_network() and not _busy_network
+            _print_btn.sensitive = has_gcode and can_net and not _busy_network and not slicing
+            _status_btn.sensitive = can_net and not _busy_network
 
         def _on_printer_dropdown_changed(pspec : ParamSpec)
             if _syncing_ui
@@ -263,11 +279,20 @@ namespace GSlicer
             _refresh_printer_controls()
             _recenter_existing_mesh(null)
 
+        def _cache_mesh_bounds(m : Mesh)
+            var b = m.bounds()
+            var sz = b.size()
+            var sx = GCodeEmitter.format_num(sz.x, "%.1f")
+            var sy = GCodeEmitter.format_num(sz.y, "%.1f")
+            var sz_str = GCodeEmitter.format_num(sz.z, "%.1f")
+            _cached_bounds_str = @"$sx × $sy × $sz_str mm"
+
         def _recenter_existing_mesh(note : string?)
             if _mesh == null
                 return
             var m = (!) _mesh
             m.center_on_bed_with_origin(_profile.bed_width, _profile.bed_depth, _profile.uses_center_origin())
+            _cache_mesh_bounds(m)
             _clear_slice_state()
             _viewport.set_mesh(m)
             _viewport.set_show_mesh(true)
@@ -290,6 +315,7 @@ namespace GSlicer
         def _apply_loaded_mesh(mesh : Mesh)
             mesh.center_on_bed_with_origin(_profile.bed_width, _profile.bed_depth, _profile.uses_center_origin())
             _mesh = mesh
+            _cache_mesh_bounds(mesh)
             _clear_slice_state()
             _slice_btn.sensitive = true
             _viewport.set_mesh(_mesh)
@@ -302,6 +328,8 @@ namespace GSlicer
                 _slice_job = null
             _layers.clear()
             _gcode = ""
+            _cached_filament_mm = 0.0
+            _cached_est_time_sec = 0
             _show_toolpaths_check.active = false
             _layer_scale.sensitive = false
             _layer_scale.set_range(0.0, 1.0)
@@ -361,6 +389,8 @@ namespace GSlicer
                 return
 
             _gcode = GCodeEmitter.emit(_layers, _profile, _settings)
+            _cached_filament_mm = GCodeEmitter.estimate_filament_mm(_gcode)
+            _cached_est_time_sec = GCodeEmitter.estimate_print_time_sec(_layers, _settings)
             _update_action_sensitivity()
             if _layers.size > 1
                 _layer_scale.set_range(0.0, (double) (_layers.size - 1))
@@ -413,44 +443,37 @@ namespace GSlicer
                 return
 
             var m = (!) _mesh
-            var b = m.bounds()
-            var sz = b.size()
             var sb = new GLib.StringBuilder()
             sb.append(@"Model: $(m.name)\n")
             sb.append("Triangles: %d\n".printf(m.triangle_count()))
-            var sx = GCodeEmitter.format_num(sz.x, "%.1f")
-            var sy = GCodeEmitter.format_num(sz.y, "%.1f")
-            var sz_str = GCodeEmitter.format_num(sz.z, "%.1f")
-            sb.append(@"Bounds: $sx × $sy × $sz_str mm")
+            sb.append(@"Bounds: $_cached_bounds_str")
             if _layers.size > 0
-                var fil_mm = GCodeEmitter.estimate_filament_mm(_gcode)
-                var est_sec = GCodeEmitter.estimate_print_time_sec(_layers, _settings)
-                var mins = est_sec / 60
-                var secs = est_sec % 60
+                var mins = _cached_est_time_sec / 60
+                var secs = _cached_est_time_sec % 60
                 sb.append(@"\nLayers: $(_layers.size)")
-                sb.append("\nFilament: %s mm".printf(GCodeEmitter.format_num(fil_mm, "%.1f")))
+                sb.append("\nFilament: %s mm".printf(GCodeEmitter.format_num(_cached_filament_mm, "%.1f")))
                 sb.append(@"\nEst. time: $(mins)m $(secs)s")
             if note != null and ((!) note).length > 0
                 sb.append("\n" + (!) note)
             _status_label.label = sb.str
 
-        def _build_gx_payload() : array of uint8
-            var meta = FlashForge.build_gx_metadata(_layers, _gcode, _profile, _settings)
-            var centered = _profile.uses_center_origin()
-            return FlashForge.encode_gx(_gcode, meta, _mesh, _profile.bed_width, _profile.bed_depth, centered)
+        def _build_payload(driver : PrinterDriver?) : array of uint8 raises GLib.Error
+            if driver != null
+                return ((!) driver).package_payload(_layers, _gcode, _profile, _settings, _mesh)
+            return _gcode.data
 
         def _on_printer_status_clicked()
-            if not _profile.has_network() or _busy_network
+            var drv = _active_driver()
+            if drv == null or not ((!) drv).supports_network() or not _profile.has_network() or _busy_network
                 return
             _busy_network = true
             _update_action_sensitivity()
             _update_status(@"Querying $(_profile.host):$(_profile.port)…")
-            _poll_printer_status.begin()
+            _poll_printer_status.begin((!) drv, _profile.clone())
 
-        def async _poll_printer_status()
-            var client = new FlashForgeClient(_profile.host, _profile.port)
+        def async _poll_printer_status(driver : PrinterDriver, profile : PrinterProfile)
             try
-                var st = yield client.fetch_status_once_async()
+                var st = yield driver.fetch_status_async(profile)
                 var msg = @"Printer: $(st.machine_status) | E0 $(st.nozzle_temp)/$(st.nozzle_target)°C | Bed $(st.bed_temp)/$(st.bed_target)°C"
                 if st.total_bytes > 0
                     msg += " | %.0f%%".printf(st.progress_percent())
@@ -462,24 +485,52 @@ namespace GSlicer
                 _update_action_sensitivity()
 
         def _on_print_clicked()
-            if _gcode.length == 0 or not _profile.has_network() or _busy_network
+            var drv = _active_driver()
+            if drv == null or not ((!) drv).supports_network() or _gcode.length == 0 or not _profile.has_network() or _busy_network
                 return
-            var payload = _build_gx_payload()
+            payload : array of uint8
+            try
+                payload = _build_payload(drv)
+            except e : GLib.Error
+                _update_status("Packaging failed: " + e.message)
+                return
+
             var filename = _default_gcode_filename()
             _busy_network = true
+            _upload_start_us = get_monotonic_time()
+            _last_progress_pct = -1
+            _last_progress_us = 0
             _update_action_sensitivity()
             _update_status(@"Uploading $filename to $(_profile.host):$(_profile.port)…")
-            _send_to_printer.begin(filename, payload)
+            _send_to_printer.begin((!) drv, _profile.clone(), filename, payload)
 
         def _on_upload_progress(sent : int64, total : int64)
             var pct = total > 0 ? ((int) ((sent * 100) / total)) : 0
-            _update_status(@"Uploading: $pct%")
+            var now = get_monotonic_time()
+            if pct == _last_progress_pct and sent < total and (now - _last_progress_us) < 100000
+                return
+            _last_progress_pct = pct
+            _last_progress_us = now
 
-        def async _send_to_printer(filename : string, payload : array of uint8)
-            var client = new FlashForgeClient(_profile.host, _profile.port)
+            var elapsed_s = ((double) (now - _upload_start_us)) / 1000000.0
+            if elapsed_s > 0.05 and sent > 0
+                var kbps = ((double) sent / 1024.0) / elapsed_s
+                if kbps >= 1024.0
+                    _update_status("Uploading: %d%% (%.2f MB/s)".printf(pct, kbps / 1024.0))
+                else
+                    _update_status("Uploading: %d%% (%.0f KB/s)".printf(pct, kbps))
+            else
+                _update_status(@"Uploading: $pct%")
+
+        def async _send_to_printer(driver : PrinterDriver, profile : PrinterProfile, filename : string, payload : array of uint8)
             try
-                var remote = yield client.send_gx_once_async(filename, payload, true, _on_upload_progress)
-                _update_status(@"Printing $remote on $(_profile.name)")
+                var remote = yield driver.upload_file_async(profile, filename, payload, true, _on_upload_progress)
+                var elapsed_s = ((double) (get_monotonic_time() - _upload_start_us)) / 1000000.0
+                if elapsed_s > 0.01 and payload.length > 0
+                    var kbps = ((double) payload.length / 1024.0) / elapsed_s
+                    _update_status("Printing %s on %s (%.0f KB/s)".printf(remote, profile.name, kbps))
+                else
+                    _update_status(@"Printing $remote on $(profile.name)")
             except e : GLib.Error
                 _update_status("Print upload failed: " + e.message)
             finally
@@ -511,8 +562,9 @@ namespace GSlicer
         def async _pick_save_gcode()
             if _gcode.length == 0
                 return
+            var ext = _profile.file_extension()
             var dialog = new Gtk.FileDialog()
-            dialog.title = _profile.output_format == OutputFormat.GX ? "Export FlashForge .gx" : "Export G-code"
+            dialog.title = @"Export Print File (*$ext)"
             dialog.initial_name = _default_gcode_filename()
 
             var filters = new GLib.ListStore(typeof(Gtk.FileFilter))
@@ -520,6 +572,8 @@ namespace GSlicer
             gcode_filter.set_filter_name("Print Files (*.gx, *.gcode)")
             gcode_filter.add_pattern("*.gx")
             gcode_filter.add_pattern("*.gcode")
+            if ext != ".gx" and ext != ".gcode"
+                gcode_filter.add_pattern("*" + ext)
             filters.append(gcode_filter)
             dialog.filters = filters
             dialog.default_filter = gcode_filter
@@ -529,8 +583,13 @@ namespace GSlicer
                 var path = file.get_path()
                 if path != null
                     var p = (!) path
-                    if _profile.output_format == OutputFormat.GX or p.ascii_down().has_suffix(".gx")
-                        FlashForge.write_gx_file(p, _build_gx_payload())
+                    var reg = DriverRegistry.get_default()
+                    var drv = reg.find_driver_for_output_path(p)
+                    if drv == null
+                        drv = _active_driver()
+                    if drv != null
+                        var payload = _build_payload(drv)
+                        ((!) drv).write_output_file(p, payload)
                     else
                         GCodeEmitter.write_file(p, _gcode)
                     _update_status("Exported: " + Path.get_basename(p))

@@ -2,14 +2,15 @@
 
 uses GLib
 uses Gee
+uses GSlicer
 
-namespace GSlicer
+namespace GSlicerFlashForge
 
     /**
      * Error domain raised by FlashForge file formatting and network transport operations.
      *
      * {{{ #!genie
-     * uses GSlicer
+     * uses GSlicerFlashForge
      * var caught = false
      * try
      *     raise new FlashForgeError.PROTOCOL_ERROR("bad reply")
@@ -31,7 +32,7 @@ namespace GSlicer
      * Supported FlashForge hardware models.
      *
      * {{{ #!genie
-     * uses GSlicer
+     * uses GSlicerFlashForge
      * var m = FlashForgeModel.ADVENTURER_3_LITE
      * assert(m == FlashForgeModel.ADVENTURER_3_LITE)
      * }}}
@@ -41,92 +42,10 @@ namespace GSlicer
 
 
     /**
-     * Static printer identification returned by FlashForge ~M115.
-     *
-     * {{{ #!genie
-     * uses GSlicer
-     * var info = new FlashForgePrinterInfo()
-     * assert(info.tool_count == 1)
-     * }}}
-     */
-    class FlashForgePrinterInfo : Object
-        prop machine_type : string = ""
-        prop machine_name : string = ""
-        prop firmware : string = ""
-        prop serial_number : string = ""
-        prop x_size : int = 0
-        prop y_size : int = 0
-        prop z_size : int = 0
-        prop tool_count : int = 1
-        prop mac_address : string = ""
-        prop raw_response : string = ""
-
-
-    /**
-     * Live printer status, temperatures, and print progress from ~M119, ~M105, and ~M27.
-     *
-     * {{{ #!genie
-     * uses GSlicer
-     * var st = new FlashForgeStatus()
-     * st.progress_bytes = 500
-     * st.total_bytes = 1000
-     * assert(Math.fabs(st.progress_percent() - 50.0) < 1.0e-6)
-     * }}}
-     */
-    class FlashForgeStatus : Object
-        prop machine_status : string = ""
-        prop move_mode : string = ""
-        prop current_file : string = ""
-        prop nozzle_temp : int = 0
-        prop nozzle_target : int = 0
-        prop bed_temp : int = 0
-        prop bed_target : int = 0
-        prop progress_bytes : int64 = 0
-        prop total_bytes : int64 = 0
-
-        /**
-         * Returns print completion percentage in [0.0, 100.0].
-         *
-         * {{{ #!genie
-         * uses GSlicer
-         * var st = new FlashForgeStatus()
-         * assert(st.progress_percent() == 0.0)
-         * st.progress_bytes = 250
-         * st.total_bytes = 1000
-         * assert(Math.fabs(st.progress_percent() - 25.0) < 1.0e-6)
-         * }}}
-         */
-        def progress_percent() : double
-            if total_bytes <= 0
-                return 0.0
-            var pct = ((double) progress_bytes * 100.0) / (double) total_bytes
-            return Math.fmin(100.0, Math.fmax(0.0, pct))
-
-
-    /**
-     * Printer entry returned by FlashForge UDP LAN discovery.
-     *
-     * {{{ #!genie
-     * uses GSlicer
-     * var d = new FlashForgeDiscoveredPrinter()
-     * d.ip = "192.168.1.50"
-     * d.port = 8899
-     * assert(d.ip == "192.168.1.50")
-     * }}}
-     */
-    class FlashForgeDiscoveredPrinter : Object
-        prop ip : string = ""
-        prop port : int = 8899
-        prop name : string = ""
-        prop serial_or_mac : string = ""
-        prop raw_response : string = ""
-
-
-    /**
      * Metadata fields stored in the 58-byte FlashForge .gx (xgcode 1.0) header.
      *
      * {{{ #!genie
-     * uses GSlicer
+     * uses GSlicerFlashForge
      * var meta = GxMetadata()
      * meta.layer_height_um = 200
      * meta.bed_temp = 60
@@ -164,20 +83,14 @@ namespace GSlicer
 
 
     /**
-     * Progress callback invoked after each 4112-byte chunk is acknowledged during upload.
-     */
-    delegate FlashForgeProgressCallback(bytes_sent : int64, total_bytes : int64)
-
-
-    /**
      * FlashForge protocol, .gx container encoding, discovery, and printer profile helpers.
      *
-     * All FlashForge printer support lives in this module. Currently implements the
-     * FlashForge Adventurer 3 Lite (center-origin 150x150x150, xgcode 1.0 .gx format,
-     * TCP port 8899 ~M601/~M28/~M29/~M23/~M115/~M119/~M105/~M27 protocol).
+     * Implements the FlashForge Adventurer 3 Lite (center-origin 150x150x150, xgcode 1.0
+     * .gx format, TCP port 8899 ~M601/~M28/~M29/~M23/~M115/~M119/~M105/~M27 protocol).
      */
     class FlashForge : Object
 
+        const DRIVER_ID : string = "flashforge"
         const DEFAULT_PORT : int = 8899
         const GX_HEADER_SIZE : int = 58
         const GX_BMP_WIDTH : int = 80
@@ -186,7 +99,11 @@ namespace GSlicer
         const GX_GCODE_OFFSET : int = 14512
         const PACKET_SIZE : int = 4112
         const PACKET_PAYLOAD_SIZE : int = 4096
+        const RAW_CHUNK_SIZE : int = 16384
+        const DEFAULT_SEND_BUFFER_BYTES : int = 32768
         const ADVENTURER_3_LITE_MODEL_ID : string = "flashforge-adventurer-3-lite"
+
+        _crc32_table : static array of uint32 = new array of uint32[0]
 
         /**
          * Builds a configured PrinterProfile for the FlashForge Adventurer 3 Lite.
@@ -195,14 +112,16 @@ namespace GSlicer
          * temperatures with T0, M132 EEPROM offset recall, and TCP 8899 transport.
          *
          * {{{ #!genie
-         * uses GSlicer
+         * uses GSlicer, GSlicerFlashForge
          * var p = FlashForge.adventurer_3_lite_profile("adv3", "Lab Adv3", "192.168.1.42", 8899)
          * assert(p.id == "adv3")
+         * assert(p.driver_id == FlashForge.DRIVER_ID)
          * assert(p.model == FlashForge.ADVENTURER_3_LITE_MODEL_ID)
          * assert(p.uses_center_origin())
-         * assert(p.dialect == GCodeDialect.FLASHFORGE_GX)
-         * assert(p.output_format == OutputFormat.GX)
-         * assert(p.transport == PrinterTransport.FLASHFORGE_TCP)
+         * assert(p.use_g1_for_travel)
+         * assert(p.dialect == "flashforge-gx")
+         * assert(p.output_format == "gx")
+         * assert(p.transport == "flashforge-tcp")
          * assert(p.has_network())
          * assert(p.max_hotend_temp == 240)
          * assert(p.max_bed_temp == 100)
@@ -215,13 +134,15 @@ namespace GSlicer
             p.id = id
             p.name = name
             p.model = ADVENTURER_3_LITE_MODEL_ID
+            p.driver_id = DRIVER_ID
             p.bed_width = 150.0
             p.bed_depth = 150.0
             p.bed_height = 150.0
             p.origin_mode = OriginMode.CENTER
-            p.dialect = GCodeDialect.FLASHFORGE_GX
-            p.output_format = OutputFormat.GX
-            p.transport = PrinterTransport.FLASHFORGE_TCP
+            p.use_g1_for_travel = true
+            p.dialect = "flashforge-gx"
+            p.output_format = "gx"
+            p.transport = "flashforge-tcp"
             p.host = host
             p.port = port > 0 ? port : DEFAULT_PORT
             p.nozzle_diameter = 0.4
@@ -262,13 +183,28 @@ namespace GSlicer
             return p
 
         /**
+         * Returns true if model_id identifies a FlashForge Adventurer 3 Lite alias.
+         *
+         * {{{ #!genie
+         * uses GSlicerFlashForge
+         * assert(FlashForge.is_adventurer_3_lite_model("flashforge-adventurer-3-lite"))
+         * assert(FlashForge.is_adventurer_3_lite_model("adventurer-3-lite"))
+         * assert(FlashForge.is_adventurer_3_lite_model("adv3-lite"))
+         * assert(not FlashForge.is_adventurer_3_lite_model("other-printer"))
+         * }}}
+         */
+        def static is_adventurer_3_lite_model(model_id : string) : bool
+            var clean = model_id.strip().ascii_down()
+            return clean == ADVENTURER_3_LITE_MODEL_ID or clean == "adventurer-3-lite" or clean == "adv3-lite"
+
+        /**
          * Sanitizes a model or file name into a short ASCII .gx filename safe for 0:/user/.
          *
          * Keeps only [A-Za-z0-9_-] in the stem and caps stem length at 20 characters so
          * 0:/user/<name>.gx stays safely under the firmware's 36-byte path limit.
          *
          * {{{ #!genie
-         * uses GSlicer
+         * uses GSlicerFlashForge
          * assert(FlashForge.sanitize_filename("/tmp/My Cool Part (v2).stl") == "My_Cool_Part__v2_.gx")
          * assert(FlashForge.sanitize_filename("very_long_model_filename_exceeding_limit.gx").length <= 23)
          * assert(FlashForge.sanitize_filename("...").has_suffix(".gx"))
@@ -301,10 +237,10 @@ namespace GSlicer
             return sb.str + ".gx"
 
         /**
-         * Computes standard IEEE 802.3 CRC32 over data[offset : offset + length].
+         * Computes standard IEEE 802.3 CRC32 over data[offset : offset + length] using a 256-entry table.
          *
          * {{{ #!genie
-         * uses GSlicer
+         * uses GSlicerFlashForge
          * var sample = "123456789".data
          * assert(FlashForge.crc32(sample) == 0xCBF43926U)
          * assert(FlashForge.crc32(new array of uint8[0]) == 0U)
@@ -319,17 +255,11 @@ namespace GSlicer
             if offset + actual_len > data.length
                 actual_len = data.length - offset
 
+            _ensure_crc32_table()
             crc : uint32 = 0xFFFFFFFFU
             var i = 0
             while i < actual_len
-                crc = crc ^ (uint32) data[offset + i]
-                var bit = 0
-                while bit < 8
-                    if (crc & 1U) != 0U
-                        crc = (crc >> 1) ^ 0xEDB88320U
-                    else
-                        crc = crc >> 1
-                    bit++
+                crc = _crc32_table[(crc ^ (uint32) data[offset + i]) & 0xFFU] ^ (crc >> 8)
                 i++
             return crc ^ 0xFFFFFFFFU
 
@@ -337,7 +267,7 @@ namespace GSlicer
          * Renders an uncompressed 80x60 24-bit Windows BMP thumbnail (14,454 bytes).
          *
          * {{{ #!genie
-         * uses GSlicer
+         * uses GSlicer, GSlicerFlashForge
          * var cube = StlParser.build_unit_cube(20.0)
          * cube.center_on_bed_with_origin(150.0, 150.0, true)
          * var bmp = FlashForge.render_thumbnail_bmp(cube, 150.0, 150.0, true)
@@ -417,7 +347,7 @@ namespace GSlicer
          * Builds GxMetadata from sliced layers, G-code text, printer profile, and slice settings.
          *
          * {{{ #!genie
-         * uses Gee, GSlicer
+         * uses Gee, GSlicer, GSlicerFlashForge
          * var p = FlashForge.adventurer_3_lite_profile()
          * var s = new SliceSettings()
          * var layer = new SliceLayer(0, 0.2, 0.2)
@@ -451,7 +381,7 @@ namespace GSlicer
          * Packages ASCII G-code, metadata, and an 80x60 BMP thumbnail into a FlashForge .gx binary.
          *
          * {{{ #!genie,throws
-         * uses GSlicer
+         * uses GSlicerFlashForge
          * var meta = GxMetadata()
          * meta.print_time_sec = 123
          * meta.filament_mm_right = 456
@@ -557,7 +487,7 @@ namespace GSlicer
          * Writes binary .gx data to disk.
          *
          * {{{ #!genie,throws
-         * uses GLib, GSlicer
+         * uses GLib, GSlicerFlashForge
          * # var tmp = DirUtils.make_tmp("gslicer-gx-XXXXXX")
          * # var path = Path.build_filename(tmp, "part.gx")
          * var gx = FlashForge.encode_gx("G28\n", GxMetadata())
@@ -573,10 +503,48 @@ namespace GSlicer
             FileUtils.set_data(path, gx_bytes)
 
         /**
+         * Populates a pre-allocated 4,112-byte FlashForge TCP 8899 packet in-place.
+         *
+         * Zeroes any trailing padding bytes when length < PACKET_PAYLOAD_SIZE so a
+         * single buffer can be reused across all packets in an upload.
+         *
+         * {{{ #!genie,throws
+         * uses GSlicerFlashForge
+         * var pkt = new array of uint8[FlashForge.PACKET_SIZE]
+         * var payload = "HELLO".data
+         * FlashForge.fill_data_packet(pkt, 3U, payload, 0, payload.length)
+         * counter : uint32 = 0
+         * plen : uint32 = 0
+         * crc : uint32 = 0
+         * assert(FlashForge.parse_data_packet_header(pkt, out counter, out plen, out crc))
+         * assert(counter == 3U and plen == 5U and pkt[16 + 5] == 0)
+         * }}}
+         */
+        def static fill_data_packet(pkt : array of uint8, counter : uint32, payload : array of uint8, offset : int, length : int) raises FlashForgeError
+            if pkt.length != PACKET_SIZE
+                raise new FlashForgeError.INVALID_DATA("Destination packet buffer must be 4112 bytes")
+            if length <= 0 or length > PACKET_PAYLOAD_SIZE
+                raise new FlashForgeError.INVALID_DATA("Packet length must be in 1..4096")
+            if offset < 0 or offset + length > payload.length
+                raise new FlashForgeError.INVALID_DATA("Packet slice out of bounds")
+
+            pkt[0] = 0x5A
+            pkt[1] = 0x5A
+            pkt[2] = 0xA5
+            pkt[3] = 0xA5
+            _write_uint32_be(pkt, 4, counter)
+            _write_uint32_be(pkt, 8, (uint32) length)
+            var sum = crc32(payload, offset, length)
+            _write_uint32_be(pkt, 12, sum)
+            GLib.Memory.copy(&pkt[16], &payload[offset], length)
+            if length < PACKET_PAYLOAD_SIZE
+                GLib.Memory.set(&pkt[16 + length], 0, (size_t) (PACKET_PAYLOAD_SIZE - length))
+
+        /**
          * Builds a 4,112-byte FlashForge TCP 8899 upload packet with CRC32 over unpadded payload.
          *
          * {{{ #!genie,throws
-         * uses GSlicer
+         * uses GSlicerFlashForge
          * var payload = "HELLO_FLASHFORGE".data
          * var pkt = FlashForge.build_data_packet(7U, payload, 0, payload.length)
          * assert(pkt.length == FlashForge.PACKET_SIZE)
@@ -590,21 +558,8 @@ namespace GSlicer
          * }}}
          */
         def static build_data_packet(counter : uint32, payload : array of uint8, offset : int, length : int) : array of uint8 raises FlashForgeError
-            if length <= 0 or length > PACKET_PAYLOAD_SIZE
-                raise new FlashForgeError.INVALID_DATA("Packet length must be in 1..4096")
-            if offset < 0 or offset + length > payload.length
-                raise new FlashForgeError.INVALID_DATA("Packet slice out of bounds")
-
             var pkt = new array of uint8[PACKET_SIZE]
-            pkt[0] = 0x5A
-            pkt[1] = 0x5A
-            pkt[2] = 0xA5
-            pkt[3] = 0xA5
-            _write_uint32_be(pkt, 4, counter)
-            _write_uint32_be(pkt, 8, (uint32) length)
-            var sum = crc32(payload, offset, length)
-            _write_uint32_be(pkt, 12, sum)
-            GLib.Memory.copy(&pkt[16], &payload[offset], length)
+            fill_data_packet(pkt, counter, payload, offset, length)
             return pkt
 
         /**
@@ -630,7 +585,7 @@ namespace GSlicer
          * Returns true when a response line marks command completion ("ok", "ok.", "N0000 ok").
          *
          * {{{ #!genie
-         * uses GSlicer
+         * uses GSlicerFlashForge
          * assert(FlashForge.is_ok_line("ok\r\n"))
          * assert(FlashForge.is_ok_line("ok."))
          * assert(FlashForge.is_ok_line("N0001 ok"))
@@ -646,10 +601,10 @@ namespace GSlicer
             return false
 
         /**
-         * Parses a ~M115 machine info response into FlashForgePrinterInfo.
+         * Parses a ~M115 machine info response into PrinterInfo.
          *
          * {{{ #!genie
-         * uses GSlicer
+         * uses GSlicer, GSlicerFlashForge
          * var resp = "CMD M115 Received.\nMachine Type: FlashForge Adventurer 3 Lite\nMachine Name: MyAdv3\nFirmware: V1.3.7\nSN: SNFF123456\nX: 150 Y: 150 Z: 150\nTool Count: 1\nMac Address: 88:A9:A7:00:11:22\nok\n"
          * var info = FlashForge.parse_m115_response(resp)
          * assert(info.machine_type == "FlashForge Adventurer 3 Lite")
@@ -661,8 +616,8 @@ namespace GSlicer
          * assert(info.mac_address == "88:A9:A7:00:11:22")
          * }}}
          */
-        def static parse_m115_response(text : string) : FlashForgePrinterInfo
-            var info = new FlashForgePrinterInfo()
+        def static parse_m115_response(text : string) : PrinterInfo
+            var info = new PrinterInfo()
             info.raw_response = text
             var lines = text.split("\n")
             for var raw in lines
@@ -688,18 +643,18 @@ namespace GSlicer
             return info
 
         /**
-         * Parses a ~M119 status response into an existing FlashForgeStatus.
+         * Parses a ~M119 status response into an existing PrinterStatus.
          *
          * {{{ #!genie
-         * uses GSlicer
-         * var st = new FlashForgeStatus()
+         * uses GSlicer, GSlicerFlashForge
+         * var st = new PrinterStatus()
          * FlashForge.parse_m119_response("Endstop: X-max:0 Y-max:0 Z-min:0\nMachineStatus: BUILDING_FROM_SD\nMoveMode: MOVING\nCurrentFile: benchy.gx\nok\n", st)
          * assert(st.machine_status == "BUILDING_FROM_SD")
          * assert(st.move_mode == "MOVING")
          * assert(st.current_file == "benchy.gx")
          * }}}
          */
-        def static parse_m119_response(text : string, status : FlashForgeStatus)
+        def static parse_m119_response(text : string, status : PrinterStatus)
             var lines = text.split("\n")
             for var raw in lines
                 var line = raw.replace("\r", "").strip()
@@ -711,17 +666,17 @@ namespace GSlicer
                     status.current_file = line.substring(12).strip()
 
         /**
-         * Parses a ~M105 temperature response into an existing FlashForgeStatus.
+         * Parses a ~M105 temperature response into an existing PrinterStatus.
          *
          * {{{ #!genie
-         * uses GSlicer
-         * var st = new FlashForgeStatus()
+         * uses GSlicer, GSlicerFlashForge
+         * var st = new PrinterStatus()
          * FlashForge.parse_m105_response("CMD M105 Received.\nT0:204 /205 B:59/60\nok\n", st)
          * assert(st.nozzle_temp == 204 and st.nozzle_target == 205)
          * assert(st.bed_temp == 59 and st.bed_target == 60)
          * }}}
          */
-        def static parse_m105_response(text : string, status : FlashForgeStatus)
+        def static parse_m105_response(text : string, status : PrinterStatus)
             cur_n : int = 0
             tgt_n : int = 0
             if _parse_temp_pair(text, "T0:", out cur_n, out tgt_n)
@@ -734,16 +689,16 @@ namespace GSlicer
                 status.bed_target = tgt_b
 
         /**
-         * Parses a ~M27 SD print progress response into an existing FlashForgeStatus.
+         * Parses a ~M27 SD print progress response into an existing PrinterStatus.
          *
          * {{{ #!genie
-         * uses GSlicer
-         * var st = new FlashForgeStatus()
+         * uses GSlicer, GSlicerFlashForge
+         * var st = new PrinterStatus()
          * FlashForge.parse_m27_response("CMD M27 Received.\nSD printing byte 1234/5678\nok\n", st)
          * assert(st.progress_bytes == 1234 and st.total_bytes == 5678)
          * }}}
          */
-        def static parse_m27_response(text : string, status : FlashForgeStatus)
+        def static parse_m27_response(text : string, status : PrinterStatus)
             var idx = text.index_of("SD printing byte ")
             if idx < 0
                 return
@@ -769,7 +724,7 @@ namespace GSlicer
          * Parses file entries returned by ~M661 on 0:/user/.
          *
          * {{{ #!genie
-         * uses GSlicer
+         * uses GSlicerFlashForge
          * var files = FlashForge.parse_m661_response("CMD M661 Received.\n0:/user/cube.gx\n0:/user/benchy.gx\nok\n")
          * assert(files.size == 2)
          * assert(files.get(0) == "0:/user/cube.gx")
@@ -793,7 +748,7 @@ namespace GSlicer
          * Builds the 16-byte UDP multicast discovery probe for 225.0.0.9:19000.
          *
          * {{{ #!genie
-         * uses GSlicer
+         * uses GSlicerFlashForge
          * ip : array of uint8 = { 192, 168, 1, 100 }
          * var probe = FlashForge.build_multicast_probe(ip)
          * assert(probe.length == 16)
@@ -816,15 +771,16 @@ namespace GSlicer
          * Parses a FlashForge UDP multicast or HF-A11ASSISTHREAD discovery reply.
          *
          * {{{ #!genie
-         * uses GSlicer
+         * uses GSlicer, GSlicerFlashForge
          * var hf = FlashForge.parse_discovery_reply("192.168.1.50,88A9A7001122,Adventurer3Lite".data, "192.168.1.50")
          * assert(hf != null)
          * assert(hf.ip == "192.168.1.50")
          * assert(hf.name == "Adventurer3Lite")
          * assert(hf.serial_or_mac == "88A9A7001122")
+         * assert(hf.driver_id == FlashForge.DRIVER_ID)
          * }}}
          */
-        def static parse_discovery_reply(data : array of uint8, sender_ip : string) : FlashForgeDiscoveredPrinter?
+        def static parse_discovery_reply(data : array of uint8, sender_ip : string) : DiscoveredPrinter?
             if data.length == 0
                 return null
 
@@ -836,7 +792,9 @@ namespace GSlicer
             if text.contains(",") and text.length >= 7
                 var parts = text.split(",")
                 if parts.length >= 2 and parts[0].strip().contains(".")
-                    var p = new FlashForgeDiscoveredPrinter()
+                    var p = new DiscoveredPrinter()
+                    p.driver_id = DRIVER_ID
+                    p.model_id = ADVENTURER_3_LITE_MODEL_ID
                     p.ip = parts[0].strip()
                     p.port = DEFAULT_PORT
                     p.serial_or_mac = parts[1].strip()
@@ -854,7 +812,9 @@ namespace GSlicer
                 if b >= 32 and b <= 126
                     name_sb.append_c((char) b)
                 i++
-            var found = new FlashForgeDiscoveredPrinter()
+            var found = new DiscoveredPrinter()
+            found.driver_id = DRIVER_ID
+            found.model_id = ADVENTURER_3_LITE_MODEL_ID
             found.ip = sender_ip
             found.port = DEFAULT_PORT
             found.name = name_sb.len > 0 ? name_sb.str.strip() : "FlashForge Printer"
@@ -864,8 +824,8 @@ namespace GSlicer
         /**
          * Performs best-effort UDP LAN discovery on 225.0.0.9:19000 and broadcast 48899.
          */
-        def static discover_printers(timeout_ms : int = 1200) : list of FlashForgeDiscoveredPrinter
-            var found = new list of FlashForgeDiscoveredPrinter
+        def static discover_printers(timeout_ms : int = 1200) : list of DiscoveredPrinter
+            var found = new list of DiscoveredPrinter
             var seen_ips = new Gee.HashSet of string()
             sock : GLib.Socket? = null
             try
@@ -919,6 +879,24 @@ namespace GSlicer
                     except
                         pass
             return found
+
+        def static _ensure_crc32_table()
+            if _crc32_table.length == 256
+                return
+            var tbl = new array of uint32[256]
+            i : uint32 = 0U
+            while i < 256U
+                var c = i
+                var b = 0
+                while b < 8
+                    if (c & 1U) != 0U
+                        c = (c >> 1) ^ 0xEDB88320U
+                    else
+                        c = c >> 1
+                    b++
+                tbl[i] = c
+                i++
+            _crc32_table = tbl
 
         def static _set_bmp_pixel(bmp : array of uint8, x : int, y : int, r : uint8, g : uint8, b : uint8)
             if x < 0 or x >= GX_BMP_WIDTH or y < 0 or y >= GX_BMP_HEIGHT
@@ -1036,11 +1014,17 @@ namespace GSlicer
     /**
      * Async TCP port 8899 client for FlashForge Adventurer 3 Lite and compatible printers.
      *
+     * Uses TCP_NODELAY, bounded SO_SNDBUF for natural kernel TCP backpressure,
+     * 16 KB raw V2.1 streaming chunks without artificial sleep delays, and
+     * pre-allocated packet buffers for legacy 4,112-byte framed transfers.
+     *
      * {{{ #!genie
-     * uses GSlicer
+     * uses GSlicerFlashForge
      * var client = new FlashForgeClient("192.168.1.50", 8899)
      * assert(client.host == "192.168.1.50")
      * assert(client.port == 8899)
+     * assert(client.raw_chunk_size == FlashForge.RAW_CHUNK_SIZE)
+     * assert(client.raw_chunk_delay_ms == 0)
      * assert(not client.connected)
      * }}}
      */
@@ -1050,6 +1034,9 @@ namespace GSlicer
         prop timeout_sec : uint = 30
         prop connected : bool = false
         prop use_raw_upload : bool = false
+        prop send_buffer_bytes : int = FlashForge.DEFAULT_SEND_BUFFER_BYTES
+        prop raw_chunk_size : int = FlashForge.RAW_CHUNK_SIZE
+        prop raw_chunk_delay_ms : uint = 0
 
         _conn : SocketConnection? = null
         _din : DataInputStream? = null
@@ -1061,9 +1048,14 @@ namespace GSlicer
         construct(host : string = "", port : int = 8899)
             self.host = host.strip()
             self.port = port > 0 ? port : FlashForge.DEFAULT_PORT
+            delay_env : unowned string? = Environment.get_variable("GSLICER_FLASHFORGE_RAW_DELAY_MS")
+            if delay_env != null and ((!) delay_env).strip().length > 0
+                parsed_delay : int = 0
+                if int.try_parse(((!) delay_env).strip(), out parsed_delay) and parsed_delay >= 0
+                    self.raw_chunk_delay_ms = (uint) parsed_delay
 
         /**
-         * Connects over TCP and claims host control via ~M601 S1.
+         * Connects over TCP, tunes socket options for upload, and claims host control via ~M601 S1.
          */
         def async connect_async(cancellable : Cancellable? = null) raises FlashForgeError, GLib.Error
             if host.strip().length == 0
@@ -1080,6 +1072,7 @@ namespace GSlicer
                 raise new FlashForgeError.CONNECTION_FAILED("Failed to connect to %s:%d: %s".printf(host, port, e.message))
 
             var c = (!) _conn
+            GSlicer.socket_tune_for_upload(c.socket.fd, send_buffer_bytes)
             _din = new DataInputStream(c.input_stream)
             ((!) _din).set_newline_type(DataStreamNewlineType.ANY)
             _dout = c.output_stream
@@ -1131,15 +1124,15 @@ namespace GSlicer
         /**
          * Queries static printer identification (~M115).
          */
-        def async get_info_async(cancellable : Cancellable? = null) : FlashForgePrinterInfo raises FlashForgeError, GLib.Error
+        def async get_info_async(cancellable : Cancellable? = null) : PrinterInfo raises FlashForgeError, GLib.Error
             var raw = yield send_command_async("M115", cancellable)
             return FlashForge.parse_m115_response(raw)
 
         /**
          * Queries live machine state (~M119), temperatures (~M105), and print progress (~M27).
          */
-        def async get_status_async(cancellable : Cancellable? = null) : FlashForgeStatus raises FlashForgeError, GLib.Error
-            var status = new FlashForgeStatus()
+        def async get_status_async(cancellable : Cancellable? = null) : PrinterStatus raises FlashForgeError, GLib.Error
+            var status = new PrinterStatus()
             var m119 = yield send_command_async("M119", cancellable)
             FlashForge.parse_m119_response(m119, status)
             var m105 = yield send_command_async("M105", cancellable)
@@ -1156,9 +1149,13 @@ namespace GSlicer
             return FlashForge.parse_m661_response(raw)
 
         /**
-         * Uploads binary .gx bytes to 0:/user/<sanitized_filename> using 4112-byte CRC32 packets.
+         * Uploads binary .gx bytes to 0:/user/<sanitized_filename>.
+         *
+         * In Control Success V2.1 mode, streams raw 16 KB chunks relying on bounded SO_SNDBUF
+         * and TCP receive-window backpressure, then waits for kernel queue drain before ~M29.
+         * In legacy mode, streams 4,112-byte CRC32 packets using a reusable packet buffer.
          */
-        def async upload_file_async(filename : string, data : array of uint8, progress_cb : FlashForgeProgressCallback? = null, cancellable : Cancellable? = null) : string raises FlashForgeError, GLib.Error
+        def async upload_file_async(filename : string, data : array of uint8, progress_cb : TransferProgressCallback? = null, cancellable : Cancellable? = null) : string raises FlashForgeError, GLib.Error
             if not connected or _din == null or _dout == null
                 raise new FlashForgeError.CONNECTION_FAILED("Not connected to printer")
             if data.length == 0
@@ -1172,32 +1169,47 @@ namespace GSlicer
 
             counter : uint32 = 0U
             var offset = 0
-            var raw_chunk_size = FlashForge.PACKET_PAYLOAD_SIZE
-            while offset < data.length
-                var remaining = data.length - offset
-                var chunk_len = remaining > raw_chunk_size ? raw_chunk_size : remaining
-                if use_raw_upload
-                    var raw_chunk = data[offset : offset + chunk_len]
+            if use_raw_upload
+                var chunk_cap = raw_chunk_size > 0 ? raw_chunk_size : FlashForge.RAW_CHUNK_SIZE
+                var alloc_cap = data.length < chunk_cap ? data.length : chunk_cap
+                var chunk_buf = new array of uint8[alloc_cap]
+                while offset < data.length
+                    var remaining = data.length - offset
+                    var chunk_len = remaining > chunk_cap ? chunk_cap : remaining
                     written : size_t = 0
-                    yield ((!) _dout).write_all_async(raw_chunk, Priority.DEFAULT, cancellable, out written)
+                    if chunk_len == chunk_buf.length
+                        GLib.Memory.copy(chunk_buf, &data[offset], chunk_len)
+                        yield ((!) _dout).write_all_async(chunk_buf, Priority.DEFAULT, cancellable, out written)
+                    else
+                        var tail_buf = data[offset : offset + chunk_len]
+                        yield ((!) _dout).write_all_async(tail_buf, Priority.DEFAULT, cancellable, out written)
                     if written != chunk_len
                         raise new FlashForgeError.TRANSFER_FAILED("Short write on raw chunk %u".printf(counter))
-                    yield ((!) _dout).flush_async(Priority.DEFAULT, cancellable)
-                    // Pace ~79 KB/s non-blockingly so the Adventurer 3 Wi-Fi/UART buffer does not overflow.
-                    yield delay_ms_async(45, cancellable)
-                else
-                    var pkt = FlashForge.build_data_packet(counter, data, offset, chunk_len)
+                    if raw_chunk_delay_ms > 0
+                        yield GSlicer.delay_ms_async(raw_chunk_delay_ms, cancellable)
+                    offset += chunk_len
+                    counter++
+                    if progress_cb != null
+                        progress_cb((int64) offset, (int64) data.length)
+                if _conn != null
+                    yield GSlicer.wait_socket_drain_async(((!) _conn).socket, timeout_sec * 1000, cancellable)
+            else
+                var pkt_buf = new array of uint8[FlashForge.PACKET_SIZE]
+                while offset < data.length
+                    var remaining = data.length - offset
+                    var chunk_len = remaining > FlashForge.PACKET_PAYLOAD_SIZE ? FlashForge.PACKET_PAYLOAD_SIZE : remaining
+                    FlashForge.fill_data_packet(pkt_buf, counter, data, offset, chunk_len)
                     written : size_t = 0
-                    yield ((!) _dout).write_all_async(pkt, Priority.DEFAULT, cancellable, out written)
-                    if written != pkt.length
+                    yield ((!) _dout).write_all_async(pkt_buf, Priority.DEFAULT, cancellable, out written)
+                    if written != pkt_buf.length
                         raise new FlashForgeError.TRANSFER_FAILED("Short write on packet %u".printf(counter))
                     var ack = yield _read_until_ok_async(cancellable)
                     if ack.ascii_down().contains("error") or ack.ascii_down().contains("resend")
                         raise new FlashForgeError.TRANSFER_FAILED("Packet %u rejected: %s".printf(counter, ack))
-                offset += chunk_len
-                counter++
-                if progress_cb != null
-                    progress_cb((int64) offset, (int64) data.length)
+                    offset += chunk_len
+                    counter++
+                    if progress_cb != null
+                        progress_cb((int64) offset, (int64) data.length)
 
             yield send_command_async("M29", cancellable)
             return remote_name
@@ -1208,7 +1220,7 @@ namespace GSlicer
         def async start_print_async(filename : string, cancellable : Cancellable? = null) raises FlashForgeError, GLib.Error
             var remote_name = FlashForge.sanitize_filename(filename)
             yield send_command_async(@"M23 0:/user/$remote_name", cancellable)
-            var st = new FlashForgeStatus()
+            var st = new PrinterStatus()
             var m119 = yield send_command_async("M119", cancellable)
             FlashForge.parse_m119_response(m119, st)
             if st.machine_status != "BUILDING_FROM_SD"
@@ -1217,7 +1229,7 @@ namespace GSlicer
         /**
          * Uploads .gx data and optionally triggers printing on the printer.
          */
-        def async upload_and_print_async(filename : string, data : array of uint8, start_now : bool = true, progress_cb : FlashForgeProgressCallback? = null, cancellable : Cancellable? = null) : string raises FlashForgeError, GLib.Error
+        def async upload_and_print_async(filename : string, data : array of uint8, start_now : bool = true, progress_cb : TransferProgressCallback? = null, cancellable : Cancellable? = null) : string raises FlashForgeError, GLib.Error
             var remote_name = yield upload_file_async(filename, data, progress_cb, cancellable)
             if start_now
                 yield start_print_async(remote_name, cancellable)
@@ -1250,7 +1262,7 @@ namespace GSlicer
         /**
          * Connects, fetches ~M115 info, and disconnects cleanly.
          */
-        def async fetch_info_once_async(cancellable : Cancellable? = null) : FlashForgePrinterInfo raises FlashForgeError, GLib.Error
+        def async fetch_info_once_async(cancellable : Cancellable? = null) : PrinterInfo raises FlashForgeError, GLib.Error
             yield connect_async(cancellable)
             try
                 return yield get_info_async(cancellable)
@@ -1260,7 +1272,7 @@ namespace GSlicer
         /**
          * Connects, fetches live status (~M119/~M105/~M27), and disconnects cleanly.
          */
-        def async fetch_status_once_async(cancellable : Cancellable? = null) : FlashForgeStatus raises FlashForgeError, GLib.Error
+        def async fetch_status_once_async(cancellable : Cancellable? = null) : PrinterStatus raises FlashForgeError, GLib.Error
             yield connect_async(cancellable)
             try
                 return yield get_status_async(cancellable)
@@ -1270,7 +1282,7 @@ namespace GSlicer
         /**
          * Connects, uploads .gx data (and optionally starts print), and disconnects cleanly.
          */
-        def async send_gx_once_async(filename : string, data : array of uint8, start_now : bool = true, progress_cb : FlashForgeProgressCallback? = null, cancellable : Cancellable? = null) : string raises FlashForgeError, GLib.Error
+        def async send_gx_once_async(filename : string, data : array of uint8, start_now : bool = true, progress_cb : TransferProgressCallback? = null, cancellable : Cancellable? = null) : string raises FlashForgeError, GLib.Error
             yield connect_async(cancellable)
             try
                 return yield upload_and_print_async(filename, data, start_now, progress_cb, cancellable)
@@ -1292,4 +1304,3 @@ namespace GSlicer
                 if FlashForge.is_ok_line(l)
                     break
             return sb.str
-

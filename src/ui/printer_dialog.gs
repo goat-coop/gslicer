@@ -106,7 +106,7 @@ namespace GSlicer
             form.margin_top = 12
             form.margin_bottom = 12
 
-            _name_entry = _add_entry_row(form, "Printer Name", "FlashForge Adventurer 3 Lite")
+            _name_entry = _add_entry_row(form, "Printer Name", "Printer Name")
 
             var model_names = new array of string[_models.size]
             var mi = 0
@@ -118,11 +118,12 @@ namespace GSlicer
             _add_labeled_widget(form, "Printer Model", _model_dropdown)
 
             _host_entry = _add_entry_row(form, "Host / IP Address", "192.168.1.50")
-            _port_spin = _add_spin_row(form, "TCP Port", 1.0, 65535.0, 1.0, 0, 8899.0)
+            _port_spin = _add_spin_row(form, "Port", 0.0, 65535.0, 1.0, 0, 8899.0)
 
             var net_actions = new Gtk.Box(Gtk.Orientation.HORIZONTAL, 8)
             _discover_btn = new Gtk.Button.with_label("Discover LAN")
             _discover_btn.clicked.connect(_on_discover_clicked)
+            _discover_btn.sensitive = _any_driver_supports_discovery()
             _test_btn = new Gtk.Button.with_label("Test Connection")
             _test_btn.clicked.connect(_on_test_clicked)
             net_actions.append(_discover_btn)
@@ -134,10 +135,10 @@ namespace GSlicer
             _bed_x_spin = _add_spin_row(form, "Bed Width (mm)", 50.0, 500.0, 5.0, 0, 150.0)
             _bed_y_spin = _add_spin_row(form, "Bed Depth (mm)", 50.0, 500.0, 5.0, 0, 150.0)
             _bed_z_spin = _add_spin_row(form, "Build Height (mm)", 50.0, 600.0, 5.0, 0, 150.0)
-            _hotend_spin = _add_spin_row(form, "Nozzle Temp (°C)", 0.0, 240.0, 5.0, 0, 205.0)
-            _bed_temp_spin = _add_spin_row(form, "Bed Temp (°C)", 0.0, 100.0, 5.0, 0, 60.0)
+            _hotend_spin = _add_spin_row(form, "Nozzle Temp (°C)", 0.0, 300.0, 5.0, 0, 205.0)
+            _bed_temp_spin = _add_spin_row(form, "Bed Temp (°C)", 0.0, 120.0, 5.0, 0, 60.0)
 
-            _origin_label = new Gtk.Label("Origin: Center (0, 0) · Format: .gx · Transport: FlashForge TCP 8899")
+            _origin_label = new Gtk.Label("")
             _origin_label.xalign = 0.0f
             _origin_label.wrap = true
             form.append(_origin_label)
@@ -171,6 +172,21 @@ namespace GSlicer
 
             set_child(outer)
             _rebuild_printer_list()
+
+        def _any_driver_supports_discovery() : bool
+            for var d in DriverRegistry.get_default().list_drivers()
+                if d.supports_discovery()
+                    return true
+            return false
+
+        def _find_model_index(model_id : string) : uint
+            var clean = model_id.strip().ascii_down()
+            i : uint = 0
+            while i < (uint) _models.size
+                if _models.get((int) i).model_id.ascii_down() == clean
+                    return i
+                i++
+            return 0
 
         def _add_labeled_widget(parent : Gtk.Box, label_text : string, widget : Gtk.Widget)
             var row = new Gtk.Box(Gtk.Orientation.HORIZONTAL, 8)
@@ -249,9 +265,13 @@ namespace GSlicer
             _updating_form = true
             _selected_id = p.id
             _name_entry.text = p.name
-            _model_dropdown.set_selected(0)
+            _model_dropdown.set_selected(_find_model_index(p.model))
             _host_entry.text = p.host
-            _port_spin.set_value(p.port > 0 ? (double) p.port : (double) FlashForge.DEFAULT_PORT)
+
+            var drv = DriverRegistry.get_default().find_driver_for_profile(p)
+            var def_port = drv != null ? ((!) drv).default_port() : 0
+            _port_spin.set_value(p.port > 0 ? (double) p.port : (double) def_port)
+
             _bed_x_spin.set_value(p.bed_width)
             _bed_y_spin.set_value(p.bed_depth)
             _bed_z_spin.set_value(p.bed_height)
@@ -259,9 +279,12 @@ namespace GSlicer
             _hotend_spin.set_value((double) p.hotend_temp)
             _bed_temp_spin.set_range(0.0, (double) p.max_bed_temp)
             _bed_temp_spin.set_value((double) p.bed_temp)
+
             var orig = p.uses_center_origin() ? "Center (0, 0)" : "Corner (0, 0)"
             var ext = p.file_extension()
-            _origin_label.label = @"Origin: $orig · Format: $ext · Model: $(p.model)"
+            var drv_name = drv != null ? ((!) drv).get_display_name() : "Built-in"
+            _origin_label.label = @"Origin: $orig · Format: $ext · Driver: $drv_name"
+            _test_btn.sensitive = drv != null and ((!) drv).supports_network()
             _updating_form = false
 
         def _save_form_to_store() : bool
@@ -270,7 +293,7 @@ namespace GSlicer
                 return false
             var p = ((!) existing).clone()
             var new_name = _name_entry.text.strip()
-            p.name = new_name.length > 0 ? new_name : "FlashForge Adventurer 3 Lite"
+            p.name = new_name.length > 0 ? new_name : p.name
             p.host = _host_entry.text.strip()
             p.port = _port_spin.get_value_as_int()
             p.bed_width = _bed_x_spin.get_value()
@@ -295,16 +318,25 @@ namespace GSlicer
                 return false
 
         def _on_add_clicked()
+            if _models.size == 0
+                return
+            var sel_idx = (int) _model_dropdown.get_selected()
+            if sel_idx < 0 or sel_idx >= _models.size
+                sel_idx = 0
+            var m = _models.get(sel_idx)
             var count = _store.printers.size + 1
-            var new_id = _store.make_unique_id("adventurer-3-lite")
-            var p = FlashForge.adventurer_3_lite_profile(new_id, @"Adventurer 3 Lite #$count", "", FlashForge.DEFAULT_PORT)
-            _selected_id = _store.add_printer(p)
+            var new_id = _store.make_unique_id(m.model_id)
             try
-                _store.save()
+                var p = PrinterStore.create_from_model(m.model_id, new_id, @"$(m.display_name) #$count", "", m.default_port)
+                _selected_id = _store.add_printer(p)
+                try
+                    _store.save()
+                except e : GLib.Error
+                    _feedback_label.label = "Added in memory (save failed: " + e.message + ")"
+                _rebuild_printer_list()
+                printers_changed()
             except e : GLib.Error
-                _feedback_label.label = "Added in memory (save failed: " + e.message + ")"
-            _rebuild_printer_list()
-            printers_changed()
+                _feedback_label.label = "Failed to add printer: " + e.message
 
         def _on_remove_clicked()
             if _selected_id.length == 0
@@ -328,14 +360,16 @@ namespace GSlicer
             close()
 
         def _on_discover_clicked()
-            _feedback_label.label = "Scanning LAN for FlashForge printers…"
-            var found = FlashForge.discover_printers(900)
+            _feedback_label.label = "Scanning LAN for printers…"
+            var found = DriverRegistry.get_default().discover_all_printers(900)
             if found.size == 0
-                _feedback_label.label = "No FlashForge printers answered LAN discovery. Enter IP manually."
+                _feedback_label.label = "No network printers answered LAN discovery. Enter IP manually."
                 return
             var first = found.get(0)
             _host_entry.text = first.ip
             _port_spin.set_value((double) first.port)
+            if first.model_id.length > 0
+                _model_dropdown.set_selected(_find_model_index(first.model_id))
             if first.name.length > 0 and _name_entry.text.strip().length == 0
                 _name_entry.text = first.name
             _feedback_label.label = @"Discovered $(found.size) printer(s): $(first.name) at $(first.ip):$(first.port)"
@@ -346,14 +380,24 @@ namespace GSlicer
             if host.length == 0
                 _feedback_label.label = "Enter a printer IP / hostname first."
                 return
+            var existing = _store.get_printer(_selected_id)
+            if existing == null
+                return
+            var probe_profile = ((!) existing).clone()
+            probe_profile.host = host
+            probe_profile.port = port
+            var drv = DriverRegistry.get_default().find_driver_for_profile(probe_profile)
+            if drv == null or not ((!) drv).supports_network()
+                _feedback_label.label = "Selected printer driver does not support network testing."
+                return
+
             _test_btn.sensitive = false
             _feedback_label.label = @"Connecting to $host:$port…"
-            _run_test_connection.begin(host, port)
+            _run_test_connection.begin((!) drv, probe_profile)
 
-        def async _run_test_connection(host : string, port : int)
-            var client = new FlashForgeClient(host, port)
+        def async _run_test_connection(driver : PrinterDriver, profile : PrinterProfile)
             try
-                var info = yield client.fetch_info_once_async()
+                var info = yield driver.fetch_info_async(profile)
                 var msg = new GLib.StringBuilder()
                 msg.append(@"Connected: $(info.machine_type)")
                 if info.machine_name.length > 0
