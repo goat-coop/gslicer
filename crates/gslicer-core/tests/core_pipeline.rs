@@ -1,6 +1,7 @@
 use gslicer_core::{
-    GCodeEmitter, Mesh, MoveKind, OriginMode, Polyline2D, PrinterProfile, SliceJob, SliceLayer,
-    SliceSettings, Slicer, StlParser, SupportType, ToolpathSegment, Triangle, Vec2, Vec3,
+    GCodeEmitter, MaterialPreset, Mesh, MoveKind, OriginMode, Polyline2D, PrinterProfile,
+    SliceJob, SliceLayer, SliceSettings, Slicer, StlParser, SupportType, ToolpathSegment,
+    Triangle, Vec2, Vec3,
 };
 
 fn add_box(mesh: &mut Mesh, min: Vec3, max: Vec3) {
@@ -284,4 +285,60 @@ fn interior_hole_contour_offsets_outward_into_solid() {
             );
         }
     }
+}
+
+#[test]
+fn first_layer_speed_fan_delay_and_material_presets() {
+    let cube = StlParser::build_unit_cube(10.0);
+    let mut profile = PrinterProfile::default();
+    let mut settings = SliceSettings::default();
+    settings.layer_height = 1.0;
+    settings.first_layer_height = 1.0;
+
+    // Apply PET-G preset: 240C / 80C / 50% fan / 45 mm/s / 15 mm/s first layer.
+    MaterialPreset::find("petg")
+        .unwrap()
+        .apply_to(&mut settings, &mut profile);
+    assert_eq!(profile.hotend_temp, 240);
+    assert_eq!(profile.bed_temp, 80);
+    assert_eq!(settings.fan_speed_percent, 50);
+    assert_eq!(settings.print_speed, 45.0);
+    assert_eq!(settings.first_layer_speed, 15.0);
+
+    let layers = Slicer::slice_mesh(&cube, &settings);
+    assert_eq!(layers.len(), 10);
+    let gcode = GCodeEmitter::emit(&layers, &profile, &settings);
+
+    // Layer 0 uses M107 and F900 (15 mm/s).
+    let l0 = gcode.split(";LAYER:0").nth(1).unwrap().split(";LAYER:1").next().unwrap();
+    assert!(l0.contains("\nM107\n"));
+    assert!(l0.contains("F900"));
+    assert!(!l0.contains("M106"));
+
+    // Layers 1..=3 keep fan off and run at normal print speed F2700 (45 mm/s).
+    for idx in 1..=3 {
+        let marker = format!(";LAYER:{idx}");
+        let next_marker = format!(";LAYER:{}", idx + 1);
+        let section = gcode
+            .split(&marker)
+            .nth(1)
+            .unwrap()
+            .split(&next_marker)
+            .next()
+            .unwrap();
+        assert!(!section.contains("M106"), "Layer {idx} should not enable fan");
+        assert!(section.contains("F2700"));
+    }
+
+    // Layer 4 (5th layer) turns fan on at 50% PWM (S128).
+    let l4 = gcode.split(";LAYER:4").nth(1).unwrap().split(";LAYER:5").next().unwrap();
+    assert!(l4.contains("\nM106 S128\n"));
+
+    // ABS preset (0% fan) never emits M106.
+    MaterialPreset::find("abs")
+        .unwrap()
+        .apply_to(&mut settings, &mut profile);
+    let gcode_abs = GCodeEmitter::emit(&layers, &profile, &settings);
+    assert!(gcode_abs.contains("\nM107\n"));
+    assert!(!gcode_abs.contains("M106"));
 }

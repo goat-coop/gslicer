@@ -6,7 +6,7 @@ use std::path::Path;
 use std::process;
 
 use gslicer_core::{
-    GCodeEmitter, PrinterProfile, SliceSettings, Slicer, StlParser, SupportType,
+    GCodeEmitter, MaterialPreset, PrinterProfile, SliceSettings, Slicer, StlParser, SupportType,
 };
 use gslicer_drivers::DriverRegistry;
 
@@ -27,6 +27,9 @@ fn print_usage() {
     println!("  --infill <pct>             Infill percent 0-100 (default: 20)");
     println!("  --perimeters <n>           Perimeter count >= 1 (default: 2)");
     println!("  --support <mode>           Support mode: none, normal, tree (default: none)");
+    println!("  --material <preset>        Material preset: petg, pla, tpu, abs, asa");
+    println!("  --fan <pct>                Fan speed percent 0-100 after layer 4 (default: 50)");
+    println!("  --first-layer-speed <mm/s> First layer print speed in mm/s (default: 15)");
 }
 
 fn run(args: &[String]) -> Result<(), String> {
@@ -40,6 +43,9 @@ fn run(args: &[String]) -> Result<(), String> {
     let mut output_path: Option<String> = None;
     let mut printer_model = "reprap-generic".to_string();
     let mut settings = SliceSettings::default();
+    let mut material_name: Option<String> = None;
+    let mut fan_override: Option<u32> = None;
+    let mut first_layer_speed_override: Option<f64> = None;
     let mut list_drivers = false;
 
     let mut i = 1;
@@ -100,6 +106,25 @@ fn run(args: &[String]) -> Result<(), String> {
                     }
                 };
             }
+            "--material" => {
+                i += 1;
+                material_name = Some(args.get(i).ok_or("Missing value for --material")?.clone());
+            }
+            "--fan" => {
+                i += 1;
+                let raw = args.get(i).ok_or("Missing value for --fan")?;
+                fan_override = Some(raw.parse().map_err(|_| format!("Invalid fan speed: {raw}"))?);
+            }
+            "--first-layer-speed" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or("Missing value for --first-layer-speed")?;
+                first_layer_speed_override = Some(
+                    raw.parse()
+                        .map_err(|_| format!("Invalid first layer speed: {raw}"))?,
+                );
+            }
             unknown => return Err(format!("Unknown argument: {unknown}")),
         }
         i += 1;
@@ -120,13 +145,25 @@ fn run(args: &[String]) -> Result<(), String> {
         return Ok(());
     };
 
+    let mut profile: PrinterProfile = registry
+        .create_profile(&printer_model, &printer_model, &printer_model, "", 0)
+        .map_err(|e| e.to_string())?;
+
+    if let Some(mat) = material_name {
+        let preset = MaterialPreset::find(&mat)
+            .ok_or_else(|| format!("Unknown material preset '{mat}'"))?;
+        preset.apply_to(&mut settings, &mut profile);
+    }
+    if let Some(fan) = fan_override {
+        settings.fan_speed_percent = fan;
+    }
+    if let Some(fls) = first_layer_speed_override {
+        settings.first_layer_speed = fls;
+    }
+
     if !settings.validate() {
         return Err("Invalid slice settings".into());
     }
-
-    let profile: PrinterProfile = registry
-        .create_profile(&printer_model, &printer_model, &printer_model, "", 0)
-        .map_err(|e| e.to_string())?;
     let mut mesh = StlParser::load_file(&input).map_err(|e| e.to_string())?;
     mesh.center_on_bed_with_origin(
         profile.bed_width,

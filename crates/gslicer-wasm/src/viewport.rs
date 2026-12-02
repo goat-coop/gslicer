@@ -32,6 +32,11 @@ enum DragMode {
 /// vp.render_if_needed(&mut host);
 /// assert!(host.render_calls.last().unwrap().looking_from_below);
 ///
+/// // Ghost mesh mode renders translucently even before toolpath vertices arrive.
+/// vp.set_ghost_mesh(&mut host, true);
+/// vp.render_if_needed(&mut host);
+/// assert!(host.render_calls.last().unwrap().ghost_mesh);
+///
 /// // Incremental toolpath upload allocates once, then appends in-place via bufferSubData.
 /// let seg = [0.0f32; 12];
 /// vp.append_toolpath_floats(&mut host, &seg);
@@ -47,6 +52,7 @@ pub struct ViewportState {
     pub center_origin: bool,
     pub camera: CameraState,
     pub show_mesh: bool,
+    pub ghost_mesh: bool,
     pub needs_render: bool,
     drag_mode: Option<DragMode>,
     last_x: f64,
@@ -78,6 +84,7 @@ impl ViewportState {
             center_origin: false,
             camera,
             show_mesh: true,
+            ghost_mesh: false,
             needs_render: false,
             drag_mode: None,
             last_x: 0.0,
@@ -194,6 +201,12 @@ impl ViewportState {
         self.mark_dirty(host);
     }
 
+    /// Forces the STL mesh into translucent ghost mode (e.g. while live slicing fills the volume).
+    pub fn set_ghost_mesh(&mut self, host: &mut impl FrontendHost, ghost: bool) {
+        self.ghost_mesh = ghost;
+        self.mark_dirty(host);
+    }
+
     /// Handles pointer (`0=down`, `1=move`, `2=up`) and wheel (`3`) events.
     pub fn on_pointer(
         &mut self,
@@ -266,10 +279,12 @@ impl ViewportState {
         let view = self.camera.view_matrix();
         let mvp = mul_mat4(&proj, &view);
         let looking_from_below = self.camera.eye_position().z < -0.05;
+        let ghost = self.ghost_mesh || self.tp_verts > 0;
         host.gl_render(
             &mvp,
             looking_from_below,
             self.show_mesh,
+            ghost,
             self.bed_verts,
             self.plate_verts,
             self.mesh_verts,

@@ -33,6 +33,12 @@ fn cli_list_drivers_and_slice_gx() {
             "0.5",
             "--support",
             "tree",
+            "--material",
+            "petg",
+            "--fan",
+            "50",
+            "--first-layer-speed",
+            "15",
         ])
         .output()
         .unwrap();

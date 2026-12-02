@@ -38,8 +38,10 @@ impl GCodeEmitter {
     /// assert!(gcode.contains("; Layers: 1"));
     /// assert!(gcode.contains(";LAYER:0"));
     /// assert!(gcode.contains(";Z:0.200"));
+    /// assert!(gcode.contains("M107"));
     /// assert!(gcode.contains("G0 Z0.200 F1200"));
     /// assert!(gcode.contains("G0 X10.000 Y10.000 F7200"));
+    /// assert!(gcode.contains("F900"));
     /// assert!(gcode.contains("G1 E-0.80000 F2100"));
     /// assert!(gcode.contains("G1 E0.80000 F2100"));
     /// let expected_e = 30.0 * settings.extrusion_per_mm(0.2, profile.filament_diameter);
@@ -61,6 +63,17 @@ impl GCodeEmitter {
         let _ = writeln!(out, "; Layers: {}", layers.len());
         let _ = writeln!(out, "; Layer height: {:.3} mm", settings.layer_height);
         let _ = writeln!(out, "; Infill: {}%", settings.infill_percent);
+        let _ = writeln!(
+            out,
+            "; First layer speed: {:.1} mm/s",
+            settings.first_layer_speed
+        );
+        let _ = writeln!(
+            out,
+            "; Fan: {}% (off first {} layers)",
+            settings.fan_speed_percent.min(100),
+            settings.fan_disable_layers
+        );
         let _ = writeln!(out, "; Support: {}", settings.support_type.as_str());
 
         let mut max_abs_x = 0.0_f64;
@@ -88,8 +101,15 @@ impl GCodeEmitter {
         let mut cur_y = 0.0_f64;
         let mut retracted = false;
         let print_f = (settings.print_speed * 60.0).round() as i32;
+        let first_layer_speed = if settings.first_layer_speed > 0.0 {
+            settings.first_layer_speed
+        } else {
+            settings.print_speed
+        };
+        let first_layer_f = (first_layer_speed * 60.0).round() as i32;
         let travel_f = (settings.travel_speed * 60.0).round() as i32;
         let retract_f = (settings.retract_speed * 60.0).round() as i32;
+        let fan_pwm = settings.fan_pwm();
 
         for layer in layers {
             let _ = writeln!(
@@ -97,6 +117,20 @@ impl GCodeEmitter {
                 ";LAYER:{}\n;Z:{:.3}\n{} Z{:.3} F1200",
                 layer.index, layer.z, travel_cmd, layer.z
             );
+            // Note: FlashForge Adventurer 3 Lite treats M106 as binary ON/OFF; M107 keeps the fan
+            // off during the first `fan_disable_layers` layers for bed adhesion on all hardware.
+            if layer.index == 0 && (settings.fan_disable_layers > 0 || settings.fan_speed_percent == 0)
+            {
+                let _ = writeln!(out, "M107");
+            } else if layer.index == settings.fan_disable_layers && settings.fan_speed_percent > 0 {
+                let _ = writeln!(out, "M106 S{fan_pwm}");
+            }
+
+            let layer_print_f = if layer.index == 0 {
+                first_layer_f
+            } else {
+                print_f
+            };
             let mut last_f: Option<i32> = None;
             let e_per_mm = settings.extrusion_per_mm(layer.height, profile.filament_diameter);
 
@@ -122,7 +156,7 @@ impl GCodeEmitter {
                     }
                     let seg_len = s.start.distance_to(s.end);
                     if seg_len > 1.0e-6 {
-                        emit_extrude(&mut out, s.end, seg_len * e_per_mm, print_f, &mut last_f);
+                        emit_extrude(&mut out, s.end, seg_len * e_per_mm, layer_print_f, &mut last_f);
                         cur_x = s.end.x;
                         cur_y = s.end.y;
                     }
@@ -154,6 +188,11 @@ impl GCodeEmitter {
         } else {
             50.0
         };
+        let first_v = if settings.first_layer_speed > 0.0 {
+            settings.first_layer_speed
+        } else {
+            print_v
+        };
         let travel_v = if settings.travel_speed > 0.0 {
             settings.travel_speed
         } else {
@@ -161,12 +200,13 @@ impl GCodeEmitter {
         };
         for layer in layers {
             total_sec += 0.5;
+            let layer_v = if layer.index == 0 { first_v } else { print_v };
             for seg in &layer.toolpaths {
                 let dist = seg.start.distance_to(seg.end);
                 if seg.kind == MoveKind::Travel {
                     total_sec += dist / travel_v;
                 } else {
-                    total_sec += dist / print_v;
+                    total_sec += dist / layer_v;
                 }
             }
         }

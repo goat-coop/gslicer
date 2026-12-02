@@ -106,7 +106,7 @@ const env = {
         }
     },
     host_gl_canvas_aspect: () => { syncSize(); return canvas.width / Math.max(1, canvas.height); },
-    host_gl_render: (mvpPtr, below, showMesh, bedV, plateV, meshV, tpV) => {
+    host_gl_render: (mvpPtr, below, showMesh, ghostMesh, bedV, plateV, meshV, tpV) => {
         syncSize(); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
         const mvp = new Float32Array(exp.memory.buffer, mvpPtr, 16).slice();
         const drawMesh = (buf, cnt, col, a, ghost) => {
@@ -131,7 +131,7 @@ const env = {
         if (!below && plateV > 0) drawMesh(bufs[1], plateV, [0.10, 0.125, 0.175], 1.0, false);
         if (bedV > 0) drawLines(bufs[0], bedV, below ? 0.28 : 1.0, Boolean(below));
         if (tpV > 0) drawLines(bufs[3], tpV, 1.0, false);
-        if (showMesh && meshV > 0) drawMesh(bufs[2], meshV, [0.30, 0.65, 0.90], tpV > 0 ? 0.28 : 1.0, tpV > 0);
+        if (showMesh && meshV > 0) drawMesh(bufs[2], meshV, [0.30, 0.65, 0.90], ghostMesh ? 0.28 : 1.0, Boolean(ghostMesh));
     },
 };
 

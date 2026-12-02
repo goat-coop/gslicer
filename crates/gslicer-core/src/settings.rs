@@ -306,7 +306,7 @@ impl PrinterProfile {
     }
 }
 
-/// Slicing parameters controlling layer height, perimeters, infill, speed, retraction, and supports.
+/// Slicing parameters controlling layer height, perimeters, infill, speed, fan, retraction, and supports.
 ///
 /// ```
 /// use gslicer_core::{SliceSettings, SupportType};
@@ -314,6 +314,9 @@ impl PrinterProfile {
 /// assert_eq!(s.layer_height, 0.2);
 /// assert_eq!(s.perimeters, 2);
 /// assert_eq!(s.infill_percent, 20);
+/// assert_eq!(s.first_layer_speed, 15.0);
+/// assert_eq!(s.fan_speed_percent, 50);
+/// assert_eq!(s.fan_disable_layers, 4);
 /// assert_eq!(s.support_type, SupportType::None);
 /// assert!(s.validate());
 /// ```
@@ -325,7 +328,10 @@ pub struct SliceSettings {
     pub perimeters: u32,
     pub infill_percent: u32,
     pub print_speed: f64,
+    pub first_layer_speed: f64,
     pub travel_speed: f64,
+    pub fan_speed_percent: u32,
+    pub fan_disable_layers: usize,
     pub extrusion_width: f64,
     pub retract_length: f64,
     pub retract_speed: f64,
@@ -343,7 +349,10 @@ impl Default for SliceSettings {
             perimeters: 2,
             infill_percent: 20,
             print_speed: 50.0,
+            first_layer_speed: 15.0,
             travel_speed: 120.0,
+            fan_speed_percent: 50,
+            fan_disable_layers: 4,
             extrusion_width: 0.42,
             retract_length: 0.8,
             retract_speed: 35.0,
@@ -368,6 +377,12 @@ impl SliceSettings {
     /// s.perimeters = 0;
     /// assert!(!s.validate());
     /// s.perimeters = 2;
+    /// s.first_layer_speed = 0.0;
+    /// assert!(!s.validate());
+    /// s.first_layer_speed = 15.0;
+    /// s.fan_speed_percent = 101;
+    /// assert!(!s.validate());
+    /// s.fan_speed_percent = 50;
     /// s.support_overhang_angle = 95.0;
     /// assert!(!s.validate());
     /// s.support_overhang_angle = 45.0;
@@ -381,7 +396,14 @@ impl SliceSettings {
         if self.perimeters < 1 || self.infill_percent > 100 {
             return false;
         }
-        if self.print_speed <= 0.0 || self.travel_speed <= 0.0 {
+        if self.print_speed <= 0.0
+            || !self.first_layer_speed.is_finite()
+            || self.first_layer_speed <= 0.0
+            || self.travel_speed <= 0.0
+        {
+            return false;
+        }
+        if self.fan_speed_percent > 100 {
             return false;
         }
         if self.extrusion_width <= 0.0 || self.retract_length < 0.0 || self.retract_speed <= 0.0 {
@@ -400,6 +422,22 @@ impl SliceSettings {
             return false;
         }
         true
+    }
+
+    /// Converts `fan_speed_percent` (`0..=100`) to an 8-bit `M106 S<pwm>` value (`0..=255`).
+    ///
+    /// ```
+    /// use gslicer_core::SliceSettings;
+    /// let mut s = SliceSettings::default();
+    /// assert_eq!(s.fan_pwm(), 128);
+    /// s.fan_speed_percent = 0;
+    /// assert_eq!(s.fan_pwm(), 0);
+    /// s.fan_speed_percent = 100;
+    /// assert_eq!(s.fan_pwm(), 255);
+    /// ```
+    pub fn fan_pwm(&self) -> u8 {
+        let pct = self.fan_speed_percent.min(100) as f64;
+        ((pct * 255.0) / 100.0).round() as u8
     }
 
     /// Computes center-to-center support line spacing in millimeters, clamped for clean breakaway.
@@ -454,5 +492,117 @@ impl SliceSettings {
             return 0.0;
         }
         self.extrusion_width * 100.0 / (self.infill_percent as f64)
+    }
+}
+
+/// Unbranded filament material preset supplying novice-friendly temperatures, speeds, and cooling defaults.
+///
+/// ```
+/// use gslicer_core::{MaterialPreset, PrinterProfile, SliceSettings};
+///
+/// assert_eq!(MaterialPreset::builtins()[0].id, "petg");
+/// let petg = MaterialPreset::find("PET-G").unwrap();
+/// assert_eq!(petg.hotend_temp, 240);
+/// assert_eq!(petg.bed_temp, 80);
+/// assert_eq!(petg.fan_speed_percent, 50);
+/// assert_eq!(petg.first_layer_speed, 15.0);
+///
+/// let mut settings = SliceSettings::default();
+/// let mut profile = PrinterProfile::default();
+/// MaterialPreset::find("tpu").unwrap().apply_to(&mut settings, &mut profile);
+/// assert_eq!(profile.hotend_temp, 225);
+/// assert_eq!(profile.bed_temp, 50);
+/// assert_eq!(settings.print_speed, 25.0);
+/// assert_eq!(settings.retract_length, 0.4);
+/// assert_eq!(settings.fan_disable_layers, 4);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct MaterialPreset {
+    pub id: &'static str,
+    pub display_name: &'static str,
+    pub hotend_temp: i32,
+    pub bed_temp: i32,
+    pub fan_speed_percent: u32,
+    pub print_speed: f64,
+    pub first_layer_speed: f64,
+    pub retract_length: f64,
+}
+
+const BUILTIN_MATERIALS: &[MaterialPreset] = &[
+    MaterialPreset {
+        id: "petg",
+        display_name: "PET-G",
+        hotend_temp: 240,
+        bed_temp: 80,
+        fan_speed_percent: 50,
+        print_speed: 45.0,
+        first_layer_speed: 15.0,
+        retract_length: 0.8,
+    },
+    MaterialPreset {
+        id: "pla",
+        display_name: "PLA",
+        hotend_temp: 205,
+        bed_temp: 60,
+        fan_speed_percent: 50,
+        print_speed: 50.0,
+        first_layer_speed: 15.0,
+        retract_length: 0.8,
+    },
+    MaterialPreset {
+        id: "tpu",
+        display_name: "TPU",
+        hotend_temp: 225,
+        bed_temp: 50,
+        fan_speed_percent: 50,
+        print_speed: 25.0,
+        first_layer_speed: 15.0,
+        retract_length: 0.4,
+    },
+    MaterialPreset {
+        id: "abs",
+        display_name: "ABS",
+        hotend_temp: 240,
+        bed_temp: 100,
+        fan_speed_percent: 0,
+        print_speed: 45.0,
+        first_layer_speed: 15.0,
+        retract_length: 0.8,
+    },
+    MaterialPreset {
+        id: "asa",
+        display_name: "ASA",
+        hotend_temp: 240,
+        bed_temp: 100,
+        fan_speed_percent: 10,
+        print_speed: 45.0,
+        first_layer_speed: 15.0,
+        retract_length: 0.8,
+    },
+];
+
+impl MaterialPreset {
+    /// Returns all built-in unbranded material presets.
+    pub fn builtins() -> &'static [MaterialPreset] {
+        BUILTIN_MATERIALS
+    }
+
+    /// Finds a built-in material preset by ID or display label (case-insensitive).
+    pub fn find(id: &str) -> Option<&'static MaterialPreset> {
+        let clean = id.trim();
+        BUILTIN_MATERIALS.iter().find(|p| {
+            p.id.eq_ignore_ascii_case(clean) || p.display_name.eq_ignore_ascii_case(clean)
+        })
+    }
+
+    /// Applies this preset's temperatures, speeds, retraction, and cooling settings.
+    pub fn apply_to(&self, settings: &mut SliceSettings, profile: &mut PrinterProfile) {
+        profile.hotend_temp = self.hotend_temp.clamp(0, profile.max_hotend_temp.max(0));
+        profile.bed_temp = self.bed_temp.clamp(0, profile.max_bed_temp.max(0));
+        settings.fan_speed_percent = self.fan_speed_percent.min(100);
+        settings.fan_disable_layers = 4;
+        settings.print_speed = self.print_speed;
+        settings.first_layer_speed = self.first_layer_speed;
+        settings.retract_length = self.retract_length;
     }
 }

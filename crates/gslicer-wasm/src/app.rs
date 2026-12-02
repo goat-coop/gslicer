@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use gslicer_core::{
-    DriverAction, PrinterModelInfo, PrinterProfile, PrinterStatus, SliceLayer, SliceSettings,
-    SupportType,
+    DriverAction, MaterialPreset, PrinterModelInfo, PrinterProfile, PrinterStatus, SliceLayer,
+    SliceSettings, SupportType,
 };
 use gslicer_drivers::{FlashForgeOp, FlashForgeSession};
 use serde::{Deserialize, Serialize};
@@ -211,6 +211,7 @@ pub struct FrontendApp {
     add_form_open: bool,
     show_mesh_pref: bool,
     show_travel_pref: bool,
+    selected_retract_length: f64,
 }
 
 impl Default for FrontendApp {
@@ -247,10 +248,11 @@ impl FrontendApp {
             add_form_open: false,
             show_mesh_pref: true,
             show_travel_pref: false,
+            selected_retract_length: 0.8,
         }
     }
 
-    /// Initializes the UI, populates printer models, starts WebSocket connection, and schedules background polling.
+    /// Initializes the UI, populates printer models and materials, starts WebSocket connection, and schedules background polling.
     pub fn init(&mut self, host: &mut impl FrontendHost) {
         self.models = self.runtime.registry.supported_models();
         self.show_mesh_pref = true;
@@ -262,6 +264,7 @@ impl FrontendApp {
         host.dom_set_class_name("ws-status", "pill pill-warn");
 
         self.populate_models_dropdown(host);
+        self.populate_materials_dropdown(host);
         self.viewport.init_bed(host);
         self.sync_active_profile_from_printer(host, None);
         self.render_printers(host);
@@ -311,9 +314,7 @@ impl FrontendApp {
         match id {
             "chk-show-mesh" => {
                 self.show_mesh_pref = host.dom_get_checked("chk-show-mesh");
-                if !self.slicing {
-                    self.viewport.set_show_mesh(host, self.show_mesh_pref);
-                }
+                self.viewport.set_show_mesh(host, self.show_mesh_pref);
             }
             "chk-show-travel" => {
                 self.show_travel_pref = host.dom_get_checked("chk-show-travel");
@@ -331,6 +332,14 @@ impl FrontendApp {
                 if let Some(m) = self.models.iter().find(|m| m.model_id == model_id) {
                     host.dom_set_value("add-port", &m.default_port.to_string());
                 }
+            }
+            "set-material" => {
+                let mat_id = host.dom_get_value("set-material");
+                self.apply_material_preset(host, &mat_id);
+            }
+            "set-hotend-temp" | "set-bed-temp" | "set-print-speed"
+            | "set-first-layer-speed" | "set-fan-speed" => {
+                self.sync_material_dropdown(host);
             }
             _ => {}
         }
@@ -722,7 +731,8 @@ impl FrontendApp {
 
         self.sync_controls(host);
         self.viewport.set_toolpath_floats(host, &[]);
-        self.viewport.set_show_mesh(host, false);
+        self.viewport.set_show_mesh(host, self.show_mesh_pref);
+        self.viewport.set_ghost_mesh(host, true);
 
         host.dom_toggle_class("btn-slice", "btn-slicing", true);
         host.dom_set_style("btn-slice", "--slice-progress", "0%");
@@ -827,6 +837,7 @@ impl FrontendApp {
 
     fn finish_slicing_cleanup(&mut self, host: &mut impl FrontendHost) {
         self.slicing = false;
+        self.viewport.set_ghost_mesh(host, false);
         self.viewport.set_show_mesh(host, self.show_mesh_pref);
         host.dom_toggle_class("btn-slice", "btn-slicing", false);
         host.dom_set_style("btn-slice", "--slice-progress", "");
@@ -1232,6 +1243,58 @@ impl FrontendApp {
         host.ws_send_text(&json)
     }
 
+    fn populate_materials_dropdown(&mut self, host: &mut impl FrontendHost) {
+        let mut html = String::new();
+        for p in MaterialPreset::builtins() {
+            let _ = write!(
+                html,
+                "<option value=\"{}\">{}</option>",
+                escape_html(p.id),
+                escape_html(p.display_name)
+            );
+        }
+        html.push_str("<option value=\"custom\">Custom</option>");
+        host.dom_set_html("set-material", &html);
+        host.dom_set_value("set-material", "petg");
+        self.apply_material_preset(host, "petg");
+    }
+
+    fn apply_material_preset(&mut self, host: &mut impl FrontendHost, id: &str) {
+        let Some(preset) = MaterialPreset::find(id) else {
+            return;
+        };
+        host.dom_set_value("set-hotend-temp", &preset.hotend_temp.to_string());
+        host.dom_set_value("set-bed-temp", &preset.bed_temp.to_string());
+        host.dom_set_value("set-print-speed", &preset.print_speed.to_string());
+        host.dom_set_value(
+            "set-first-layer-speed",
+            &preset.first_layer_speed.to_string(),
+        );
+        host.dom_set_value("set-fan-speed", &preset.fan_speed_percent.to_string());
+        self.selected_retract_length = preset.retract_length;
+    }
+
+    fn sync_material_dropdown(&self, host: &mut impl FrontendHost) {
+        let cur_id = host.dom_get_value("set-material");
+        let Some(preset) = MaterialPreset::find(&cur_id) else {
+            return;
+        };
+        let hotend = parse_f64(&host.dom_get_value("set-hotend-temp"), -1.0).round() as i32;
+        let bed = parse_f64(&host.dom_get_value("set-bed-temp"), -1.0).round() as i32;
+        let print_speed = parse_f64(&host.dom_get_value("set-print-speed"), -1.0);
+        let first_speed = parse_f64(&host.dom_get_value("set-first-layer-speed"), -1.0);
+        let fan = parse_f64(&host.dom_get_value("set-fan-speed"), -1.0).round() as i32;
+
+        let matches = hotend == preset.hotend_temp
+            && bed == preset.bed_temp
+            && (print_speed - preset.print_speed).abs() < 1.0e-3
+            && (first_speed - preset.first_layer_speed).abs() < 1.0e-3
+            && fan == preset.fan_speed_percent as i32;
+        if !matches {
+            host.dom_set_value("set-material", "custom");
+        }
+    }
+
     fn populate_models_dropdown(&self, host: &mut impl FrontendHost) {
         let mut html = String::new();
         for m in &self.models {
@@ -1544,8 +1607,13 @@ impl FrontendApp {
             .max(1) as u32;
         let infill_percent = (parse_f64(&host.dom_get_value("set-infill"), 20.0).round() as i64)
             .clamp(0, 100) as u32;
-        let print_speed = parse_f64(&host.dom_get_value("set-print-speed"), 50.0).max(5.0);
+        let print_speed = parse_f64(&host.dom_get_value("set-print-speed"), 45.0).max(5.0);
+        let first_layer_speed =
+            parse_f64(&host.dom_get_value("set-first-layer-speed"), 15.0).max(5.0);
         let travel_speed = parse_f64(&host.dom_get_value("set-travel-speed"), 120.0).max(10.0);
+        let fan_speed_percent = (parse_f64(&host.dom_get_value("set-fan-speed"), 50.0).round()
+            as i64)
+            .clamp(0, 100) as u32;
         let support_type = SupportType::from_str_lossy(&host.dom_get_value("set-support-type"));
         let support_overhang_angle =
             parse_f64(&host.dom_get_value("set-support-angle"), 45.0).clamp(15.0, 80.0);
@@ -1556,9 +1624,12 @@ impl FrontendApp {
             perimeters,
             infill_percent,
             print_speed,
+            first_layer_speed,
             travel_speed,
+            fan_speed_percent,
+            fan_disable_layers: 4,
             extrusion_width: 0.42,
-            retract_length: 0.8,
+            retract_length: self.selected_retract_length.max(0.0),
             retract_speed: 35.0,
             support_type,
             support_overhang_angle,
@@ -1576,12 +1647,12 @@ impl FrontendApp {
         });
         if let Ok(hotend) = host.dom_get_value("set-hotend-temp").trim().parse::<f64>() {
             if hotend.is_finite() {
-                base.hotend_temp = hotend.round() as i32;
+                base.hotend_temp = (hotend.round() as i32).clamp(0, base.max_hotend_temp.max(0));
             }
         }
         if let Ok(bed) = host.dom_get_value("set-bed-temp").trim().parse::<f64>() {
             if bed.is_finite() {
-                base.bed_temp = bed.round() as i32;
+                base.bed_temp = (bed.round() as i32).clamp(0, base.max_bed_temp.max(0));
             }
         }
         base
@@ -1701,6 +1772,11 @@ mod tests {
         app.init(&mut host);
         assert_eq!(host.texts.get("wasm-status").map(String::as_str), Some("WASM: Ready"));
         assert!(host.htmls.get("add-model").unwrap().contains("flashforge-adventurer-3-lite"));
+        assert_eq!(host.values.get("set-material").map(String::as_str), Some("petg"));
+        assert_eq!(host.values.get("set-hotend-temp").map(String::as_str), Some("240"));
+        assert_eq!(host.values.get("set-bed-temp").map(String::as_str), Some("80"));
+        assert_eq!(host.values.get("set-fan-speed").map(String::as_str), Some("50"));
+        assert_eq!(host.values.get("set-first-layer-speed").map(String::as_str), Some("15"));
 
         app.on_click(&mut host, "btn-demo-cube");
         assert!(app.mesh_loaded);
@@ -1708,6 +1784,8 @@ mod tests {
 
         app.on_click(&mut host, "btn-slice");
         assert!(app.slicing);
+        assert!(app.viewport.show_mesh);
+        assert!(app.viewport.ghost_mesh);
         assert!(host
             .classes
             .get("btn-slice")
@@ -1719,14 +1797,27 @@ mod tests {
         while app.slicing {
             host.now += 15.0;
             app.on_frame(&mut host);
+            let last_render = host.render_calls.last().unwrap();
+            assert!(last_render.show_mesh);
+            assert!(last_render.ghost_mesh);
             frames += 1;
             assert!(frames < 100);
         }
+        assert!(!app.viewport.ghost_mesh);
         assert!(frames >= 1);
         assert_eq!(app.sliced_layers, 40);
         assert_eq!(host.texts.get("hud-layers").map(String::as_str), Some("Layers: 40"));
         assert_eq!(host.disabled.get("btn-download"), Some(&false));
         assert_eq!(host.values.get("layer-slider").map(String::as_str), Some("40"));
+
+        // Verify packaged .gx G-code respects first-layer F900, M107 on layer 0, and M106 S128 on layer 4.
+        let (_, pkg_bytes) = app.runtime.last_package.as_ref().unwrap();
+        let gx_text = String::from_utf8_lossy(pkg_bytes);
+        let l0 = gx_text.split(";LAYER:0").nth(1).unwrap().split(";LAYER:1").next().unwrap();
+        assert!(l0.contains("\nM107\n"));
+        assert!(l0.contains("F900"));
+        let l4 = gx_text.split(";LAYER:4").nth(1).unwrap().split(";LAYER:5").next().unwrap();
+        assert!(l4.contains("\nM106 S128\n"));
 
         // Scrub to layer 10 and toggle travel preview.
         host.values.insert("layer-slider".into(), "10".into());
@@ -1741,6 +1832,31 @@ mod tests {
         assert_eq!(host.downloads.len(), 1);
         assert!(host.downloads[0].0.ends_with(".gx"));
         assert_eq!(&host.downloads[0].1[..12], b"xgcode 1.0\n\0");
+    }
+
+    #[test]
+    fn material_preset_switching_and_custom_fallback() {
+        let mut host = MockHost::default();
+        let mut app = FrontendApp::new();
+        app.init(&mut host);
+
+        host.values.insert("set-material".into(), "tpu".into());
+        app.on_input(&mut host, "set-material");
+        assert_eq!(host.values.get("set-hotend-temp").map(String::as_str), Some("225"));
+        assert_eq!(host.values.get("set-bed-temp").map(String::as_str), Some("50"));
+        assert_eq!(host.values.get("set-print-speed").map(String::as_str), Some("25"));
+        assert_eq!(host.values.get("set-fan-speed").map(String::as_str), Some("50"));
+
+        host.values.insert("set-material".into(), "abs".into());
+        app.on_input(&mut host, "set-material");
+        assert_eq!(host.values.get("set-hotend-temp").map(String::as_str), Some("240"));
+        assert_eq!(host.values.get("set-bed-temp").map(String::as_str), Some("100"));
+        assert_eq!(host.values.get("set-fan-speed").map(String::as_str), Some("0"));
+
+        // Manual edit switches material dropdown to Custom.
+        host.values.insert("set-fan-speed".into(), "20".into());
+        app.on_input(&mut host, "set-fan-speed");
+        assert_eq!(host.values.get("set-material").map(String::as_str), Some("custom"));
     }
 
     #[test]
