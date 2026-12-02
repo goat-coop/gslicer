@@ -1,10 +1,3 @@
-[package]
-name = "gslicer"
-version = "1.0.0"
-edition = "2021"
-license = "AGPL-3.0-or-later"
-description = "Web based slicer"
-
 [workspace]
 resolver = "2"
 members = [
@@ -14,3 +7,9 @@ members = [
     "crates/gslicer-cli",
 ]
 exclude = ["gslicer-proxy"]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+description = "Web based slicer"
