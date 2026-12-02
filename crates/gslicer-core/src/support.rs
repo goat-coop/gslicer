@@ -80,6 +80,8 @@ use crate::slicer::{Polyline2D, Segment2D, Slicer};
 /// let ramp_hs = vec![0.2; 70];
 /// let mut steep_cfg = SliceSettings::default();
 /// steep_cfg.support_type = SupportType::Normal;
+/// // Disable base stabilization here to isolate pure angle-threshold filtering.
+/// steep_cfg.min_bed_contact_area = 0.0;
 /// steep_cfg.support_overhang_angle = 30.0;
 /// assert!(!SupportPlan::build(&ramp, &ramp_zs, &ramp_pzs, &ramp_hs, &steep_cfg)
 ///     .layer_segments(10, &[], 0.55)
@@ -109,6 +111,7 @@ impl Default for LayerSupportData {
 #[derive(Debug, Clone)]
 struct TreeRing {
     branch_id: usize,
+    plate_only: bool,
     center: Vec2,
     segments: Vec<Segment2D>,
     is_brim: bool,
@@ -120,6 +123,7 @@ struct OverhangPoint {
     y: f64,
     z: f64,
     area_xy: f64,
+    is_stabilizer: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -131,6 +135,7 @@ struct NormalSpan {
 #[derive(Debug, Clone, Copy)]
 struct TreeBranch {
     id: usize,
+    plate_only: bool,
     x: f64,
     y: f64,
     radius: f64,
@@ -191,7 +196,38 @@ impl SupportPlan {
             SupportType::Tree => 3.0,
             SupportType::None => return Self::default(),
         };
-        let overhang_points = detect_overhang_points(mesh, bounds.min.z, settings, step);
+        let layer0_segs = match bins {
+            Some(b) if !b.is_empty() => slice_triangles_raw(&b[0], slice_zs[0]),
+            _ => Slicer::slice_mesh_at_z(mesh, slice_zs[0]),
+        };
+        let base_stabilize = if settings.min_bed_contact_area > 0.0 {
+            let contours0: Vec<Polyline2D> = Slicer::stitch_contours(&layer0_segs, 1.0e-4)
+                .into_iter()
+                .map(|c| Slicer::simplify_contour(&c, 0.025))
+                .collect();
+            let contact_area = Slicer::contours_net_area(&contours0);
+            let shadow_area = crate::slicer::mesh_shadow_hull(mesh, &[])
+                .map(|h| h.signed_area().abs())
+                .unwrap_or(0.0);
+            let target_contact = if shadow_area > 1.0e-6 {
+                settings.min_bed_contact_area.min(shadow_area * 0.5)
+            } else {
+                settings.min_bed_contact_area
+            };
+            target_contact > 1.0e-6 && contact_area < target_contact
+        } else {
+            false
+        };
+        let stabilize_max_z =
+            bounds.min.z + ((bounds.max.z - bounds.min.z) * 0.25).clamp(8.0, 16.0);
+        let overhang_points = detect_overhang_points(
+            mesh,
+            bounds.min.z,
+            settings,
+            step,
+            base_stabilize,
+            stabilize_max_z,
+        );
         if overhang_points.is_empty() {
             return Self {
                 per_layer: vec![LayerSupportData::default(); layer_count],
@@ -204,14 +240,14 @@ impl SupportPlan {
                 mesh,
                 bounds.min.z,
                 &overhang_points,
-                &slice_zs[..layer_count],
+                &layer0_segs,
                 &print_zs[..layer_count],
-                bins,
                 settings,
             ),
             SupportType::Tree => build_tree_supports(
                 mesh,
                 &overhang_points,
+                &layer0_segs,
                 &slice_zs[..layer_count],
                 &print_zs[..layer_count],
                 &layer_heights[..layer_count],
@@ -420,8 +456,12 @@ fn detect_overhang_points(
     z_min: f64,
     settings: &SliceSettings,
     sample_step: f64,
+    base_stabilize: bool,
+    stabilize_max_z: f64,
 ) -> Vec<OverhangPoint> {
     let nz_thresh = -(settings.support_overhang_angle.to_radians().sin());
+    let stab_nz_thresh = -(20.0_f64.to_radians().sin());
+    let stab_min_z = z_min + settings.first_layer_height + settings.support_z_gap + 0.05;
     let min_overhang_z = match settings.support_type {
         SupportType::Tree => {
             z_min
@@ -440,7 +480,15 @@ fn detect_overhang_points(
         if n.length() <= 1.0e-9 {
             n = tri.normal.normalized();
         }
-        if n.length() <= 1.0e-9 || n.z >= nz_thresh {
+        if n.length() <= 1.0e-9 {
+            continue;
+        }
+        let normal_overhang = n.z < nz_thresh;
+        let stab_overhang = !normal_overhang && base_stabilize && n.z < stab_nz_thresh;
+        if !normal_overhang && !stab_overhang {
+            continue;
+        }
+        if stab_overhang && tri.v0.z.min(tri.v1.z).min(tri.v2.z) > stabilize_max_z {
             continue;
         }
         let tri_area_xy = 0.5
@@ -452,6 +500,14 @@ fn detect_overhang_points(
         }
 
         let cz = (tri.v0.z + tri.v1.z + tri.v2.z) / 3.0;
+        let z_ok = |z: f64| -> bool {
+            if normal_overhang {
+                z > min_overhang_z
+            } else {
+                z > stab_min_z && z <= stabilize_max_z
+            }
+        };
+
         let min_x = tri.v0.x.min(tri.v1.x).min(tri.v2.x);
         let max_x = tri.v0.x.max(tri.v1.x).max(tri.v2.x);
         let min_y = tri.v0.y.min(tri.v1.y).min(tri.v2.y);
@@ -463,12 +519,13 @@ fn detect_overhang_points(
 
         // Cap per-triangle samples in case a single huge degenerate triangle spans the bed.
         if (gx1 - gx0).saturating_mul(gy1 - gy0) > 10_000 {
-            if cz > min_overhang_z {
+            if z_ok(cz) {
                 points.push(OverhangPoint {
                     x: (tri.v0.x + tri.v1.x + tri.v2.x) / 3.0,
                     y: (tri.v0.y + tri.v1.y + tri.v2.y) / 3.0,
                     z: cz,
                     area_xy: tri_area_xy,
+                    is_stabilizer: !normal_overhang,
                 });
             }
             continue;
@@ -482,7 +539,7 @@ fn detect_overhang_points(
                 let py = (gy as f64 + 0.5) * sample_step;
                 if let Some(pz) = barycentric_z_in_tri_xy(tri, px, py) {
                     hit_count += 1;
-                    if pz > min_overhang_z {
+                    if z_ok(pz) {
                         samples.push((px, py, pz));
                     }
                 }
@@ -497,14 +554,16 @@ fn detect_overhang_points(
                     y: py,
                     z: pz,
                     area_xy: per_sample_area,
+                    is_stabilizer: !normal_overhang,
                 });
             }
-        } else if cz > min_overhang_z {
+        } else if z_ok(cz) {
             points.push(OverhangPoint {
                 x: (tri.v0.x + tri.v1.x + tri.v2.x) / 3.0,
                 y: (tri.v0.y + tri.v1.y + tri.v2.y) / 3.0,
                 z: cz,
                 area_xy: tri_area_xy,
+                is_stabilizer: !normal_overhang,
             });
         }
     }
@@ -554,40 +613,39 @@ fn build_normal_supports(
     mesh: &Mesh,
     z_min: f64,
     overhang_points: &[OverhangPoint],
-    slice_zs: &[f64],
+    layer0_segs: &[Segment2D],
     print_zs: &[f64],
-    bins: Option<&[Vec<Triangle>]>,
     settings: &SliceSettings,
 ) -> Vec<LayerSupportData> {
     let spacing = settings.support_spacing();
     let plate_only = settings.support_placement == SupportPlacement::BuildPlateOnly;
-    let layer0_segs = if plate_only && !slice_zs.is_empty() {
-        match bins {
-            Some(b) if !b.is_empty() => slice_triangles_raw(&b[0], slice_zs[0]),
-            _ => Slicer::slice_mesh_at_z(mesh, slice_zs[0]),
-        }
-    } else {
-        Vec::new()
-    };
-    let mut cells: BTreeMap<(i64, i64), (f64, f64)> = BTreeMap::new();
+    let mut cells: BTreeMap<(i64, i64), (f64, f64, f64)> = BTreeMap::new();
 
     for pt in overhang_points {
         let cx = (pt.x / spacing).floor() as i64;
         let cy = (pt.y / spacing).floor() as i64;
+        let (dn, ds) = if pt.is_stabilizer {
+            (0.0, pt.area_xy)
+        } else {
+            (pt.area_xy, 0.0)
+        };
         cells
             .entry((cx, cy))
-            .and_modify(|(z, area)| {
+            .and_modify(|(z, norm_a, stab_a)| {
                 *z = z.max(pt.z);
-                *area += pt.area_xy;
+                *norm_a += dn;
+                *stab_a += ds;
             })
-            .or_insert((pt.z, pt.area_xy));
+            .or_insert((pt.z, dn, ds));
     }
 
     let min_cell_area = (settings.extrusion_width * 3.0).max(1.2);
     let mut cell_spans: Vec<((i64, i64), NormalSpan)> = Vec::with_capacity(cells.len());
     let first_z = print_zs[0];
-    for ((cx, cy), (z_overhang, area_xy)) in cells {
-        if area_xy < min_cell_area {
+    for ((cx, cy), (z_overhang, normal_area, stab_area)) in cells {
+        let qualifies_normal = normal_area >= min_cell_area;
+        let qualifies_stab = stab_area >= 0.8;
+        if !qualifies_normal && !qualifies_stab {
             continue;
         }
         let z_top = z_overhang - settings.support_z_gap;
@@ -597,9 +655,10 @@ fn build_normal_supports(
         let px = (cx as f64 + 0.5) * spacing;
         let py = (cy as f64 + 0.5) * spacing;
         let lower = find_lower_surface_z(mesh, px, py, z_overhang);
-        if plate_only
+        let must_reach_plate = plate_only || !qualifies_normal;
+        if must_reach_plate
             && (lower.is_some()
-                || (!layer0_segs.is_empty() && point_in_segments(Vec2::new(px, py), &layer0_segs)))
+                || (!layer0_segs.is_empty() && point_in_segments(Vec2::new(px, py), layer0_segs)))
         {
             continue;
         }
@@ -700,6 +759,7 @@ where
 fn build_tree_supports(
     mesh: &Mesh,
     overhang_points: &[OverhangPoint],
+    layer0_segs: &[Segment2D],
     slice_zs: &[f64],
     print_zs: &[f64],
     layer_heights: &[f64],
@@ -708,13 +768,29 @@ fn build_tree_supports(
 ) -> Vec<LayerSupportData> {
     let layer_count = slice_zs.len();
     let mut per_layer = vec![LayerSupportData::TreeRings(Vec::new()); layer_count];
+    let normal_pts: Vec<OverhangPoint> = overhang_points
+        .iter()
+        .copied()
+        .filter(|p| !p.is_stabilizer)
+        .collect();
+    let stab_pts: Vec<OverhangPoint> = overhang_points
+        .iter()
+        .copied()
+        .filter(|p| p.is_stabilizer)
+        .collect();
+
     let min_tip_area = (settings.extrusion_width * 4.5).max(1.8);
-    let tips = cluster_tree_tips(overhang_points, 4.0, 2.0, min_tip_area);
+    let mut tips = cluster_tree_tips(&normal_pts, 4.0, 2.0, min_tip_area, false);
+    let stab_tips: Vec<OverhangPoint> = cluster_tree_tips(&stab_pts, 4.5, 2.0, 0.8, true)
+        .into_iter()
+        .filter(|tip| find_lower_surface_z(mesh, tip.x, tip.y, tip.z).is_none())
+        .collect();
+    tips.extend(stab_tips);
     if tips.is_empty() {
         return per_layer;
     }
 
-    let plate_only = settings.support_placement == SupportPlacement::BuildPlateOnly;
+    let global_plate_only = settings.support_placement == SupportPlacement::BuildPlateOnly;
     let mut tips_by_layer: Vec<Vec<TreeBranch>> = vec![Vec::new(); layer_count];
     let mut tip_slices: BTreeMap<usize, Vec<Segment2D>> = BTreeMap::new();
     let mut max_top_layer = 0usize;
@@ -739,6 +815,7 @@ fn build_tree_supports(
         merged_into.push(None);
         tips_by_layer[top_idx].push(TreeBranch {
             id,
+            plate_only: global_plate_only || tip.is_stabilizer,
             x: tip.x,
             y: tip.y,
             radius: 0.65,
@@ -765,6 +842,7 @@ fn build_tree_supports(
             push_circle_ring(&mut trunk_segs, branch.x, branch.y, branch.radius, 12);
             rings.push(TreeRing {
                 branch_id: branch.id,
+                plate_only: branch.plate_only,
                 center: Vec2::new(branch.x, branch.y),
                 segments: trunk_segs,
                 is_brim: false,
@@ -781,6 +859,7 @@ fn build_tree_supports(
                 );
                 rings.push(TreeRing {
                     branch_id: branch.id,
+                    plate_only: branch.plate_only,
                     center: Vec2::new(branch.x, branch.y),
                     segments: brim_segs,
                     is_brim: true,
@@ -790,19 +869,16 @@ fn build_tree_supports(
         per_layer[layer_idx] = LayerSupportData::TreeRings(rings);
 
         if layer_idx == 0 {
-            if plate_only {
-                let layer0_segs = match bins {
-                    Some(b) => slice_triangles_raw(&b[0], slice_zs[0]),
-                    None => Slicer::slice_mesh_at_z(mesh, slice_zs[0]),
-                };
-                for b in &active {
-                    let pt = Vec2::new(b.x, b.y);
-                    let clear = layer0_segs.is_empty()
-                        || (!point_in_segments(pt, &layer0_segs)
-                            && min_dist_sq_to_segments(pt, &layer0_segs) >= 0.55 * 0.55);
-                    if clear {
-                        valid_roots.insert(b.id);
-                    }
+            for b in &active {
+                if !b.plate_only {
+                    continue;
+                }
+                let pt = Vec2::new(b.x, b.y);
+                let clear = layer0_segs.is_empty()
+                    || (!point_in_segments(pt, layer0_segs)
+                        && min_dist_sq_to_segments(pt, layer0_segs) >= 0.55 * 0.55);
+                if clear {
+                    valid_roots.insert(b.id);
                 }
             }
             break;
@@ -810,9 +886,13 @@ fn build_tree_supports(
 
         let max_shift = layer_heights[layer_idx] * lean_tan;
         let next_layer = layer_idx - 1;
-        let next_slice_segs = match bins {
-            Some(b) => slice_triangles_raw(&b[next_layer], slice_zs[next_layer]),
-            None => Slicer::slice_mesh_at_z(mesh, slice_zs[next_layer]),
+        let next_slice_segs = if next_layer == 0 {
+            layer0_segs.to_vec()
+        } else {
+            match bins {
+                Some(b) => slice_triangles_raw(&b[next_layer], slice_zs[next_layer]),
+                None => Slicer::slice_mesh_at_z(mesh, slice_zs[next_layer]),
+            }
         };
 
         // Gentle attraction toward nearest sibling within 16mm.
@@ -852,21 +932,22 @@ fn build_tree_supports(
             branch.radius = branch.radius.max(target_r).min(5.5);
         }
 
-        if plate_only && !next_slice_segs.is_empty() {
-            active.retain(|b| !point_in_segments(Vec2::new(b.x, b.y), &next_slice_segs));
+        if !next_slice_segs.is_empty() {
+            active.retain(|b| {
+                !b.plate_only || !point_in_segments(Vec2::new(b.x, b.y), &next_slice_segs)
+            });
         }
 
         // Merge branches whose trunks touch.
         merge_close_branches(&mut active, &mut merged_into);
     }
 
-    if plate_only {
-        for layer_data in &mut per_layer {
-            if let LayerSupportData::TreeRings(rings) = layer_data {
-                rings.retain(|r| {
-                    valid_roots.contains(&resolve_branch_root(r.branch_id, &merged_into))
-                });
-            }
+    for layer_data in &mut per_layer {
+        if let LayerSupportData::TreeRings(rings) = layer_data {
+            rings.retain(|r| {
+                !r.plate_only
+                    || valid_roots.contains(&resolve_branch_root(r.branch_id, &merged_into))
+            });
         }
     }
 
@@ -878,6 +959,7 @@ fn cluster_tree_tips(
     xy_radius: f64,
     z_tolerance: f64,
     min_area: f64,
+    is_stabilizer: bool,
 ) -> Vec<OverhangPoint> {
     let mut clusters: Vec<(f64, f64, f64, f64)> = Vec::new();
     let xy_sq = xy_radius * xy_radius;
@@ -912,7 +994,13 @@ fn cluster_tree_tips(
     clusters
         .into_iter()
         .filter(|c| c.3 >= min_area)
-        .map(|(x, y, z, area_xy)| OverhangPoint { x, y, z, area_xy })
+        .map(|(x, y, z, area_xy)| OverhangPoint {
+            x,
+            y,
+            z,
+            area_xy,
+            is_stabilizer,
+        })
         .collect()
 }
 
@@ -921,6 +1009,10 @@ fn merge_close_branches(branches: &mut Vec<TreeBranch>, merged_into: &mut [Optio
     while i < branches.len() {
         let mut j = i + 1;
         while j < branches.len() {
+            if branches[i].plate_only != branches[j].plate_only {
+                j += 1;
+                continue;
+            }
             let dx = branches[j].x - branches[i].x;
             let dy = branches[j].y - branches[i].y;
             let dist = (dx * dx + dy * dy).sqrt();

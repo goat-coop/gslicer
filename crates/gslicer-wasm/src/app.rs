@@ -1777,6 +1777,7 @@ impl FrontendApp {
             raft_layers: 3,
             raft_margin: 5.0,
             raft_air_gap: 0.20,
+            min_bed_contact_area: 64.0,
             support_type,
             support_placement,
             support_overhang_angle,

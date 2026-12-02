@@ -1002,9 +1002,11 @@ fn mesh_rotation_auto_floors_and_places_on_bed_and_raft() {
     settings.raft_layers = 3;
     settings.raft_margin = 5.0;
     settings.raft_air_gap = 0.20;
+    settings.min_bed_contact_area = 64.0;
     settings.support_type = SupportType::Tree;
     settings.support_placement = SupportPlacement::BuildPlateOnly;
-    settings.support_overhang_angle = 35.0;
+    // Higher than the 30-45 deg tilted cube faces so base stabilization is proven independently.
+    settings.support_overhang_angle = 60.0;
     settings.support_z_gap = 0.5;
 
     let layers = Slicer::slice_mesh(&cube, &settings);
@@ -1013,7 +1015,14 @@ fn mesh_rotation_auto_floors_and_places_on_bed_and_raft() {
     assert!((layers[2].z - 1.5).abs() < 1.0e-6);
     // First model layer rests at raft_top (1.5) + air_gap (0.20) + first_layer_height (0.5) = 2.20.
     assert!((layers[3].z - 2.20).abs() < 1.0e-6);
-    assert!(!layers[3].supports.is_empty(), "Tilted cube should emit tree supports onto the raft");
+    assert!(
+        !layers[3].supports.is_empty(),
+        "Tilted corner-balanced cube should receive automatic base cradle supports onto the raft even at 60 deg"
+    );
+    assert!(
+        !layers[3].skirt.is_empty(),
+        "Tiny corner contact on raft should emit a breakaway anchor collar on model layer 0"
+    );
 
     let raft_min_x = layers[0]
         .toolpaths
@@ -1027,10 +1036,52 @@ fn mesh_rotation_auto_floors_and_places_on_bed_and_raft() {
         .filter(|t| t.kind == MoveKind::Skirt)
         .map(|t| t.start.x.max(t.end.x))
         .fold(f64::NEG_INFINITY, f64::max);
+    let raft_min_y = layers[0]
+        .toolpaths
+        .iter()
+        .filter(|t| t.kind == MoveKind::Skirt)
+        .map(|t| t.start.y.min(t.end.y))
+        .fold(f64::INFINITY, f64::min);
+    let raft_max_y = layers[0]
+        .toolpaths
+        .iter()
+        .filter(|t| t.kind == MoveKind::Skirt)
+        .map(|t| t.start.y.max(t.end.y))
+        .fold(f64::NEG_INFINITY, f64::max);
+
+    // Raft must cover the ENTIRE 3D rotated cube shadow + margin, not just the tiny layer-0 tip.
+    assert!(raft_min_x < b.min.x - 3.5 && raft_max_x > b.max.x + 3.5);
+    assert!(raft_min_y < b.min.y - 3.5 && raft_max_y > b.max.y + 3.5);
+
     for seg in &layers[3].supports {
         assert!(seg.a.x >= raft_min_x && seg.a.x <= raft_max_x);
         assert!(seg.b.x >= raft_min_x && seg.b.x <= raft_max_x);
     }
+}
+
+#[test]
+fn raft_covers_full_3d_shadow_of_overhanging_l_bracket() {
+    let mesh = build_overhang_l_bracket();
+    let mut settings = SliceSettings::default();
+    settings.layer_height = 0.5;
+    settings.first_layer_height = 0.5;
+    settings.adhesion_type = AdhesionType::Raft;
+    settings.raft_layers = 3;
+    settings.raft_margin = 5.0;
+    settings.support_type = SupportType::None;
+
+    let layers = Slicer::slice_mesh(&mesh, &settings);
+    let raft_max_x = layers[0]
+        .toolpaths
+        .iter()
+        .filter(|t| t.kind == MoveKind::Skirt)
+        .map(|t| t.start.x.max(t.end.x))
+        .fold(f64::NEG_INFINITY, f64::max);
+    // L-bracket layer 0 ends at x=4, but upper overhanging arm reaches x=14 -> raft must cover x > 18.
+    assert!(
+        raft_max_x > 18.0,
+        "Expected full-shadow raft to cover upper overhang past x=18, got {raft_max_x}"
+    );
 }
 
 #[test]
@@ -1071,6 +1122,7 @@ fn overhang_angle_threshold_filters_sloped_walls_and_chamfer_slivers() {
         let mut settings = SliceSettings::default();
         settings.layer_height = 0.5;
         settings.first_layer_height = 0.5;
+        settings.min_bed_contact_area = 0.0;
         settings.support_type = support_type;
         settings.support_z_gap = 0.5;
 

@@ -705,6 +705,94 @@ impl Slicer {
         out
     }
 
+    /// Computes net solid XY area across closed outer contours minus enclosed holes.
+    ///
+    /// ```
+    /// use gslicer_core::{Polyline2D, Slicer, Vec2};
+    /// let mut outer = Polyline2D::new();
+    /// outer.closed = true;
+    /// outer.points = vec![
+    ///     Vec2::new(0.0, 0.0),
+    ///     Vec2::new(10.0, 0.0),
+    ///     Vec2::new(10.0, 10.0),
+    ///     Vec2::new(0.0, 10.0),
+    /// ];
+    /// let mut hole = Polyline2D::new();
+    /// hole.closed = true;
+    /// hole.points = vec![
+    ///     Vec2::new(3.0, 3.0),
+    ///     Vec2::new(7.0, 3.0),
+    ///     Vec2::new(7.0, 7.0),
+    ///     Vec2::new(3.0, 7.0),
+    /// ];
+    /// assert!((Slicer::contours_net_area(&[outer, hole]) - 84.0).abs() < 1.0e-6);
+    /// ```
+    pub fn contours_net_area(contours: &[Polyline2D]) -> f64 {
+        let mut total = 0.0;
+        for (i, c) in contours.iter().enumerate() {
+            if !c.closed || c.points.len() < 3 {
+                continue;
+            }
+            let area = c.signed_area().abs();
+            let Some(&pt) = c.points.first() else {
+                continue;
+            };
+            let mut nesting = 0usize;
+            for (j, other) in contours.iter().enumerate() {
+                if i != j && other.closed && point_in_contour(pt, other) {
+                    nesting += 1;
+                }
+            }
+            if nesting % 2 == 1 {
+                total -= area;
+            } else {
+                total += area;
+            }
+        }
+        total.max(0.0)
+    }
+
+    /// Computes a convex 2D raft outline projecting the entire 3D `mesh` shadow plus `supports`, expanded by `margin` mm.
+    ///
+    /// ```
+    /// use gslicer_core::{Mesh, Segment2D, Slicer, StlParser, Vec2, Vec3};
+    /// let mut mesh = Mesh::new("overhang_l");
+    /// // Narrow base at x=[0..2], upper arm reaching x=14
+    /// mesh.add_triangle(gslicer_core::Triangle::new(
+    ///     Vec3::new(0.0, 0.0, 0.0),
+    ///     Vec3::new(2.0, 0.0, 0.0),
+    ///     Vec3::new(0.0, 4.0, 0.0),
+    /// ));
+    /// mesh.add_triangle(gslicer_core::Triangle::new(
+    ///     Vec3::new(0.0, 0.0, 10.0),
+    ///     Vec3::new(14.0, 0.0, 10.0),
+    ///     Vec3::new(14.0, 4.0, 10.0),
+    /// ));
+    /// let sup = Segment2D::new(Vec2::new(16.0, 1.0), Vec2::new(16.0, 3.0));
+    /// let outline = Slicer::generate_mesh_raft_outline(&mesh, &[sup], 5.0).unwrap();
+    /// let max_x = outline.points.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max);
+    /// assert!(max_x > 20.0);
+    /// assert!(Slicer::generate_mesh_raft_outline(&Mesh::default(), &[], 5.0).is_none());
+    /// ```
+    pub fn generate_mesh_raft_outline(
+        mesh: &Mesh,
+        supports: &[Segment2D],
+        margin: f64,
+    ) -> Option<Polyline2D> {
+        let mut extra = Vec::with_capacity(supports.len() * 2);
+        for s in supports {
+            extra.push(s.a);
+            extra.push(s.b);
+        }
+        let hull = mesh_shadow_hull(mesh, &extra)?;
+        let expand = margin.max(0.0);
+        if expand > 1.0e-6 {
+            offset_convex_ccw_rounded(&hull, expand).or(Some(hull))
+        } else {
+            Some(hull)
+        }
+    }
+
     /// Computes a convex 2D raft outline enclosing `contours` and `supports`, expanded by `margin` mm.
     ///
     /// ```
@@ -1175,6 +1263,7 @@ impl Slicer {
             index,
             index,
             usize::MAX,
+            0.0,
             slice_z,
             print_z,
             layer_h,
@@ -1191,6 +1280,7 @@ impl Slicer {
         model_index: usize,
         output_index: usize,
         model_total_layers: usize,
+        shadow_area: f64,
         slice_z: f64,
         print_z: f64,
         layer_h: f64,
@@ -1296,25 +1386,74 @@ impl Slicer {
         }
 
         if model_index == 0 {
+            let outer_contours: Vec<Polyline2D> = layer
+                .contours
+                .iter()
+                .enumerate()
+                .filter_map(|(i, c)| (!is_hole[i] && c.closed).then_some(c.clone()))
+                .collect();
+            let contact_area = Self::contours_net_area(&layer.contours);
+            let target_contact = if shadow_area > 1.0e-6 {
+                settings.min_bed_contact_area.min(shadow_area * 0.5)
+            } else {
+                settings.min_bed_contact_area
+            };
+            let collar_width = if settings.min_bed_contact_area > 0.0
+                && settings.adhesion_type != AdhesionType::None
+                && !outer_contours.is_empty()
+                && contact_area < target_contact
+            {
+                let r_cur = (contact_area / PI).sqrt();
+                let r_tgt = (target_contact / PI).sqrt();
+                (r_tgt - r_cur).clamp(settings.extrusion_width * 2.0, 6.0)
+            } else {
+                0.0
+            };
+
             layer.skirt = match settings.adhesion_type {
-                AdhesionType::None | AdhesionType::Raft => Vec::new(),
-                AdhesionType::Skirt if settings.skirt_loops > 0 => Self::generate_skirt(
-                    &layer.contours,
-                    &layer.supports,
-                    settings.skirt_loops,
-                    settings.skirt_distance,
+                AdhesionType::None => Vec::new(),
+                AdhesionType::Raft => {
+                    if collar_width > 0.0 {
+                        Self::generate_brim(
+                            &outer_contours,
+                            collar_width,
+                            settings.extrusion_width,
+                        )
+                    } else {
+                        Vec::new()
+                    }
+                }
+                AdhesionType::Skirt => {
+                    let collar = if collar_width > 0.0 {
+                        Self::generate_brim(
+                            &outer_contours,
+                            collar_width,
+                            settings.extrusion_width,
+                        )
+                    } else {
+                        Vec::new()
+                    };
+                    let mut out = if settings.skirt_loops > 0 {
+                        let mut skirt_contours = layer.contours.clone();
+                        skirt_contours.extend(collar.iter().cloned());
+                        Self::generate_skirt(
+                            &skirt_contours,
+                            &layer.supports,
+                            settings.skirt_loops,
+                            settings.skirt_distance,
+                            settings.extrusion_width,
+                        )
+                    } else {
+                        Vec::new()
+                    };
+                    out.extend(collar);
+                    out
+                }
+                AdhesionType::Brim => Self::generate_brim(
+                    &outer_contours,
+                    settings.brim_width.max(collar_width),
                     settings.extrusion_width,
                 ),
-                AdhesionType::Skirt => Vec::new(),
-                AdhesionType::Brim => {
-                    let outer_contours: Vec<Polyline2D> = layer
-                        .contours
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i, c)| (!is_hole[i]).then_some(c.clone()))
-                        .collect();
-                    Self::generate_brim(&outer_contours, settings.brim_width, settings.extrusion_width)
-                }
             };
         }
 
@@ -1350,6 +1489,7 @@ pub struct SliceJob {
     support_plan: SupportPlan,
     raft_layers: Vec<SliceLayer>,
     raft_z_offset: f64,
+    shadow_area: f64,
     layers: Vec<SliceLayer>,
     current_index: usize,
 }
@@ -1367,6 +1507,7 @@ impl SliceJob {
             support_plan: SupportPlan::default(),
             raft_layers: Vec::new(),
             raft_z_offset: 0.0,
+            shadow_area: 0.0,
             layers: Vec::new(),
             current_index: 0,
         };
@@ -1429,9 +1570,13 @@ impl SliceJob {
             );
         }
 
+        job.shadow_area = mesh_shadow_hull(mesh, &[])
+            .map(|h| h.signed_area().abs())
+            .unwrap_or(0.0);
+
         if settings.adhesion_type == AdhesionType::Raft && settings.raft_layers > 0 {
             let segs0 = slice_bin_segments(&job.bins[0], job.slice_zs[0]);
-            let mut contours0: Vec<Polyline2D> = Slicer::stitch_contours(&segs0, 1.0e-4)
+            let contours0: Vec<Polyline2D> = Slicer::stitch_contours(&segs0, 1.0e-4)
                 .into_iter()
                 .map(|c| Slicer::simplify_contour(&c, 0.025))
                 .collect();
@@ -1443,17 +1588,11 @@ impl SliceJob {
                 Vec::new()
             };
 
-            if contours0.is_empty() && supports0.is_empty() && total > 1 {
-                let segs1 = slice_bin_segments(&job.bins[1], job.slice_zs[1]);
-                contours0 = Slicer::stitch_contours(&segs1, 1.0e-4)
-                    .into_iter()
-                    .map(|c| Slicer::simplify_contour(&c, 0.025))
-                    .collect();
-                job.raw_slices[1] = Some(segs1);
-            }
-
             if let Some(outline) =
-                Slicer::generate_raft_outline(&contours0, &supports0, settings.raft_margin)
+                Slicer::generate_mesh_raft_outline(mesh, &supports0, settings.raft_margin)
+                    .or_else(|| {
+                        Slicer::generate_raft_outline(&contours0, &supports0, settings.raft_margin)
+                    })
             {
                 job.raft_layers = Slicer::generate_raft_layers(&outline, b.min.z, settings);
                 if let Some(last_raft) = job.raft_layers.last() {
@@ -1537,6 +1676,7 @@ impl SliceJob {
             model_idx,
             output_idx,
             model_total,
+            self.shadow_area,
             self.slice_zs[model_idx],
             self.print_zs[model_idx] + self.raft_z_offset,
             self.layer_heights[model_idx],
@@ -1906,6 +2046,88 @@ fn point_line_distance(p: Vec2, a: Vec2, b: Vec2) -> f64 {
 
 fn cross_2d(o: Vec2, a: Vec2, b: Vec2) -> f64 {
     (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x)
+}
+
+fn point_strictly_inside_ccw_convex(p: Vec2, hull: &[Vec2]) -> bool {
+    let n = hull.len();
+    if n < 3 {
+        return false;
+    }
+    for i in 0..n {
+        let e0 = hull[i];
+        let e1 = hull[(i + 1) % n];
+        if cross_2d(e0, e1, p) <= 1.0e-7 {
+            return false;
+        }
+    }
+    true
+}
+
+pub(crate) fn mesh_shadow_hull(mesh: &Mesh, extra_points: &[Vec2]) -> Option<Polyline2D> {
+    let mut extremes: [Option<(f64, Vec2)>; 8] = [None; 8];
+    let mut update_extremes = |p: Vec2| {
+        if !p.x.is_finite() || !p.y.is_finite() {
+            return;
+        }
+        let keys = [p.x, -p.x, p.y, -p.y, p.x + p.y, -(p.x + p.y), p.x - p.y, -(p.x - p.y)];
+        for (slot, key) in extremes.iter_mut().zip(keys) {
+            match slot {
+                Some((best, _)) if key >= *best => {}
+                _ => *slot = Some((key, p)),
+            }
+        }
+    };
+
+    for tri in &mesh.triangles {
+        update_extremes(Vec2::new(tri.v0.x, tri.v0.y));
+        update_extremes(Vec2::new(tri.v1.x, tri.v1.y));
+        update_extremes(Vec2::new(tri.v2.x, tri.v2.y));
+    }
+    for &p in extra_points {
+        update_extremes(p);
+    }
+
+    let extreme_pts: Vec<Vec2> = extremes.iter().filter_map(|e| e.map(|(_, p)| p)).collect();
+    if extreme_pts.is_empty() {
+        return None;
+    }
+
+    let inner_hull = Slicer::convex_hull_2d(&extreme_pts);
+    let mut candidates = extreme_pts.clone();
+    let mut push_candidate = |p: Vec2| {
+        if !p.x.is_finite() || !p.y.is_finite() {
+            return;
+        }
+        let inside = inner_hull
+            .as_ref()
+            .is_some_and(|h| point_strictly_inside_ccw_convex(p, &h.points));
+        if !inside {
+            candidates.push(p);
+        }
+    };
+
+    for tri in &mesh.triangles {
+        push_candidate(Vec2::new(tri.v0.x, tri.v0.y));
+        push_candidate(Vec2::new(tri.v1.x, tri.v1.y));
+        push_candidate(Vec2::new(tri.v2.x, tri.v2.y));
+    }
+    candidates.extend(extra_points.iter().copied().filter(|p| p.x.is_finite() && p.y.is_finite()));
+
+    Slicer::convex_hull_2d(&candidates).or_else(|| {
+        let min_x = extremes[0]?.1.x;
+        let max_x = extremes[1]?.1.x;
+        let min_y = extremes[2]?.1.y;
+        let max_y = extremes[3]?.1.y;
+        Some(Polyline2D {
+            points: vec![
+                Vec2::new(min_x - 0.5, min_y - 0.5),
+                Vec2::new(max_x + 0.5, min_y - 0.5),
+                Vec2::new(max_x + 0.5, max_y + 0.5),
+                Vec2::new(min_x - 0.5, max_y + 0.5),
+            ],
+            closed: true,
+        })
+    })
 }
 
 fn offset_convex_ccw_rounded(hull: &Polyline2D, radius: f64) -> Option<Polyline2D> {

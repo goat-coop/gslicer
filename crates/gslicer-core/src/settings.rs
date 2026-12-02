@@ -462,6 +462,7 @@ impl PrinterProfile {
 /// assert_eq!(s.raft_layers, 3);
 /// assert_eq!(s.raft_margin, 5.0);
 /// assert!((s.raft_air_gap - 0.20).abs() < 1.0e-9);
+/// assert!((s.min_bed_contact_area - 64.0).abs() < 1.0e-9);
 /// assert_eq!(s.support_type, SupportType::None);
 /// assert_eq!(s.support_placement, SupportPlacement::Everywhere);
 /// assert!(s.validate());
@@ -495,6 +496,7 @@ pub struct SliceSettings {
     pub raft_layers: usize,
     pub raft_margin: f64,
     pub raft_air_gap: f64,
+    pub min_bed_contact_area: f64,
     pub support_type: SupportType,
     pub support_placement: SupportPlacement,
     pub support_overhang_angle: f64,
@@ -531,6 +533,7 @@ impl Default for SliceSettings {
             raft_layers: 3,
             raft_margin: 5.0,
             raft_air_gap: 0.20,
+            min_bed_contact_area: 64.0,
             support_type: SupportType::None,
             support_placement: SupportPlacement::Everywhere,
             support_overhang_angle: 45.0,
@@ -571,6 +574,9 @@ impl SliceSettings {
     /// s.raft_air_gap = -0.1;
     /// assert!(!s.validate());
     /// s.raft_air_gap = 0.20;
+    /// s.min_bed_contact_area = -1.0;
+    /// assert!(!s.validate());
+    /// s.min_bed_contact_area = 64.0;
     /// s.support_overhang_angle = 95.0;
     /// assert!(!s.validate());
     /// s.support_overhang_angle = 45.0;
@@ -616,6 +622,8 @@ impl SliceSettings {
             || self.raft_margin < 0.0
             || !self.raft_air_gap.is_finite()
             || self.raft_air_gap < 0.0
+            || !self.min_bed_contact_area.is_finite()
+            || self.min_bed_contact_area < 0.0
         {
             return false;
         }
