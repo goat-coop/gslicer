@@ -21,10 +21,60 @@ use crate::slicer::{MoveKind, SliceLayer};
 pub struct GCodeEmitter;
 
 impl GCodeEmitter {
-    /// Computes a collision-free two-pass bed-edge purge line for layer 0, if enabled and space allows.
+    /// Returns ramped `(print_speed_mm_s, travel_speed_mm_s)` for `layer_index`.
     ///
-    /// Returns `[p0, p1, p2, p3]` representing two parallel extrusion passes along the nearest clear
-    /// bed edge, respecting corner (`[0..bed]`) and center (`[-bed/2..bed/2]`) bed origins.
+    /// Layer 0 runs at `first_layer_speed` for both print and travel moves, layers 1–2 ramp
+    /// linearly toward full `print_speed` and `travel_speed`, and layers `>= 3` run at full speed.
+    ///
+    /// ```
+    /// use gslicer_core::{GCodeEmitter, SliceSettings};
+    /// let mut s = SliceSettings::default();
+    /// s.first_layer_speed = 5.0;
+    /// s.print_speed = 45.0;
+    /// s.travel_speed = 120.0;
+    /// assert_eq!(GCodeEmitter::layer_speeds(0, &s), (5.0, 5.0));
+    /// let (p1, t1) = GCodeEmitter::layer_speeds(1, &s);
+    /// assert!((p1 * 60.0 - 1100.0).abs() < 1.0e-6);
+    /// assert!((t1 * 60.0 - 2600.0).abs() < 1.0e-6);
+    /// let (p2, t2) = GCodeEmitter::layer_speeds(2, &s);
+    /// assert!((p2 * 60.0 - 1900.0).abs() < 1.0e-6);
+    /// assert!((t2 * 60.0 - 4900.0).abs() < 1.0e-6);
+    /// assert_eq!(GCodeEmitter::layer_speeds(3, &s), (45.0, 120.0));
+    /// ```
+    pub fn layer_speeds(layer_index: usize, settings: &SliceSettings) -> (f64, f64) {
+        let print_v = if settings.print_speed > 0.0 {
+            settings.print_speed
+        } else {
+            50.0
+        };
+        let first_v = if settings.first_layer_speed > 0.0 {
+            settings.first_layer_speed
+        } else {
+            print_v
+        };
+        let travel_v = if settings.travel_speed > 0.0 {
+            settings.travel_speed
+        } else {
+            120.0
+        };
+        match layer_index {
+            0 => (first_v, first_v),
+            1 => (
+                first_v + (print_v - first_v) / 3.0,
+                first_v + (travel_v - first_v) / 3.0,
+            ),
+            2 => (
+                first_v + (print_v - first_v) * (2.0 / 3.0),
+                first_v + (travel_v - first_v) * (2.0 / 3.0),
+            ),
+            _ => (print_v, travel_v),
+        }
+    }
+
+    /// Computes a collision-free three-row bed-edge purge line for layer 0, if enabled and space allows.
+    ///
+    /// Returns `[p0, p1, p2, p3, p4, p5]` representing three parallel extrusion passes along the
+    /// nearest clear bed edge, respecting corner (`[0..bed]`) and center (`[-bed/2..bed/2]`) origins.
     ///
     /// ```
     /// use gslicer_core::{GCodeEmitter, MoveKind, OriginMode, PrinterProfile, SliceLayer, SliceSettings, ToolpathSegment, Vec2};
@@ -35,7 +85,8 @@ impl GCodeEmitter {
     /// let settings = SliceSettings::default();
     /// let pts = GCodeEmitter::compute_purge_line(&layer, &profile, &settings).unwrap();
     /// assert!((pts[0].y - (-71.0)).abs() < 1.0e-6);
-    /// assert!(pts[1].x > pts[0].x);
+    /// assert!(pts[4].y > pts[2].y && pts[2].y > pts[0].y);
+    /// assert!(pts[5].x > pts[4].x);
     ///
     /// let mut off = settings;
     /// off.purge_line = false;
@@ -45,7 +96,7 @@ impl GCodeEmitter {
         layer0: &SliceLayer,
         profile: &PrinterProfile,
         settings: &SliceSettings,
-    ) -> Option<[Vec2; 4]> {
+    ) -> Option<[Vec2; 6]> {
         if !settings.purge_line || profile.bed_width < 20.0 || profile.bed_depth < 20.0 {
             return None;
         }
@@ -83,7 +134,8 @@ impl GCodeEmitter {
 
         let fy0 = min_y + edge;
         let fy1 = fy0 + step;
-        if !has_bounds || l_min_y > fy1 + gap {
+        let fy2 = fy0 + 2.0 * step;
+        if !has_bounds || l_min_y > fy2 + gap {
             let x0 = min_x + 15.0;
             let x1 = x0 + len_x;
             return Some([
@@ -91,12 +143,15 @@ impl GCodeEmitter {
                 Vec2::new(x1, fy0),
                 Vec2::new(x1, fy1),
                 Vec2::new(x0, fy1),
+                Vec2::new(x0, fy2),
+                Vec2::new(x1, fy2),
             ]);
         }
 
         let lx0 = min_x + edge;
         let lx1 = lx0 + step;
-        if !has_bounds || l_min_x > lx1 + gap {
+        let lx2 = lx0 + 2.0 * step;
+        if !has_bounds || l_min_x > lx2 + gap {
             let y0 = min_y + 15.0;
             let y1 = y0 + len_y;
             return Some([
@@ -104,12 +159,15 @@ impl GCodeEmitter {
                 Vec2::new(lx0, y1),
                 Vec2::new(lx1, y1),
                 Vec2::new(lx1, y0),
+                Vec2::new(lx2, y0),
+                Vec2::new(lx2, y1),
             ]);
         }
 
         let rx0 = max_x - edge;
         let rx1 = rx0 - step;
-        if !has_bounds || l_max_x < rx1 - gap {
+        let rx2 = rx0 - 2.0 * step;
+        if !has_bounds || l_max_x < rx2 - gap {
             let y0 = min_y + 15.0;
             let y1 = y0 + len_y;
             return Some([
@@ -117,12 +175,15 @@ impl GCodeEmitter {
                 Vec2::new(rx0, y1),
                 Vec2::new(rx1, y1),
                 Vec2::new(rx1, y0),
+                Vec2::new(rx2, y0),
+                Vec2::new(rx2, y1),
             ]);
         }
 
         let by0 = max_y - edge;
         let by1 = by0 - step;
-        if !has_bounds || l_max_y < by1 - gap {
+        let by2 = by0 - 2.0 * step;
+        if !has_bounds || l_max_y < by2 - gap {
             let x0 = min_x + 15.0;
             let x1 = x0 + len_x;
             return Some([
@@ -130,6 +191,8 @@ impl GCodeEmitter {
                 Vec2::new(x1, by0),
                 Vec2::new(x1, by1),
                 Vec2::new(x0, by1),
+                Vec2::new(x0, by2),
+                Vec2::new(x1, by2),
             ]);
         }
 
@@ -201,12 +264,25 @@ impl GCodeEmitter {
             "; First layer speed: {:.1} mm/s",
             settings.first_layer_speed
         );
-        let _ = writeln!(
-            out,
-            "; Fan: {}% (off first {} layers)",
-            settings.fan_speed_percent.min(100),
-            settings.fan_disable_layers
-        );
+        let fan_enabled = if profile.binary_fan {
+            settings.fan_speed_percent > 50
+        } else {
+            settings.fan_speed_percent > 0
+        };
+        if profile.binary_fan && !fan_enabled && settings.fan_speed_percent > 0 {
+            let _ = writeln!(
+                out,
+                "; Fan: 0% (binary fan; requested {}% <= 50% kept off)",
+                settings.fan_speed_percent.min(100)
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "; Fan: {}% (off first {} layers)",
+                settings.fan_speed_percent.min(100),
+                settings.fan_disable_layers
+            );
+        }
         let _ = writeln!(out, "; Support: {}", settings.support_type.as_str());
 
         let purge_pts = layers
@@ -253,33 +329,29 @@ impl GCodeEmitter {
         let mut e_pos = 0.0_f64;
         let mut e_residual = 0.0_f64;
         let mut retracted = false;
-        let print_f = (settings.print_speed * 60.0).round() as i32;
-        let first_layer_speed = if settings.first_layer_speed > 0.0 {
-            settings.first_layer_speed
-        } else {
-            settings.print_speed
-        };
+        let (first_layer_speed, _) = Self::layer_speeds(0, settings);
         let first_layer_f = (first_layer_speed * 60.0).round() as i32;
-        let travel_f = (settings.travel_speed * 60.0).round() as i32;
+        let (_, full_travel_speed) = Self::layer_speeds(3, settings);
+        let travel_f = (full_travel_speed * 60.0).round() as i32;
         let retract_f = (settings.retract_speed * 60.0).round() as i32;
         let fan_pwm = settings.fan_pwm();
 
-        if let (Some(layer0), Some([p0, p1, p2, p3])) = (layers.first(), purge_pts) {
+        if let (Some(layer0), Some(pts)) = (layers.first(), purge_pts) {
             let _ = writeln!(out, ";PURGE_LINE");
-            if settings.fan_disable_layers > 0 || settings.fan_speed_percent == 0 {
+            if settings.fan_disable_layers > 0 || !fan_enabled {
                 let _ = writeln!(out, "M107");
             }
             let mut purge_last_f: Option<i32> = None;
             // Travel to bed edge at safe Z before lowering to first-layer height.
-            emit_travel(&mut out, p0, travel_f, travel_cmd, &mut purge_last_f);
+            emit_travel(&mut out, pts[0], travel_f, travel_cmd, &mut purge_last_f);
             let _ = writeln!(out, "{travel_cmd} Z{:.3} F1200", layer0.z);
             let e_per_mm_purge =
                 settings.extrusion_per_mm(layer0.height, profile.filament_diameter) * 1.5;
-            for (a, b) in [(p0, p1), (p1, p2), (p2, p3)] {
+            for w in pts.windows(2) {
                 emit_extrude_move(
                     &mut out,
-                    a,
-                    b,
+                    w[0],
+                    w[1],
                     e_per_mm_purge,
                     first_layer_f,
                     profile.relative_extrusion,
@@ -301,8 +373,8 @@ impl GCodeEmitter {
                 }
                 retracted = true;
             }
-            cur_x = p3.x;
-            cur_y = p3.y;
+            cur_x = pts[5].x;
+            cur_y = pts[5].y;
         }
 
         for layer in layers {
@@ -321,24 +393,16 @@ impl GCodeEmitter {
                 }
             }
             // Note: FlashForge Adventurer 3 Lite treats M106 as binary ON/OFF; M107 keeps the fan
-            // off during the first `fan_disable_layers` layers for bed adhesion on all hardware.
-            if layer.index == 0 && (settings.fan_disable_layers > 0 || settings.fan_speed_percent == 0)
-            {
+            // off during the first `fan_disable_layers` layers for bed adhesion and when `fan_enabled` is false.
+            if layer.index == 0 && (settings.fan_disable_layers > 0 || !fan_enabled) {
                 let _ = writeln!(out, "M107");
-            } else if layer.index == settings.fan_disable_layers && settings.fan_speed_percent > 0 {
+            } else if layer.index == settings.fan_disable_layers && fan_enabled {
                 let _ = writeln!(out, "M106 S{fan_pwm}");
             }
 
-            let layer_print_f = if layer.index == 0 {
-                first_layer_f
-            } else {
-                print_f
-            };
-            let layer_travel_f = if layer.index == 0 {
-                first_layer_f
-            } else {
-                travel_f
-            };
+            let (layer_print_v, layer_travel_v) = Self::layer_speeds(layer.index, settings);
+            let layer_print_f = (layer_print_v * 60.0).round() as i32;
+            let layer_travel_f = (layer_travel_v * 60.0).round() as i32;
             let mut last_f: Option<i32> = None;
             let e_per_mm = settings.extrusion_per_mm(layer.height, profile.filament_diameter);
 
@@ -420,25 +484,9 @@ impl GCodeEmitter {
             return 0;
         }
         let mut total_sec = 0.0_f64;
-        let print_v = if settings.print_speed > 0.0 {
-            settings.print_speed
-        } else {
-            50.0
-        };
-        let first_v = if settings.first_layer_speed > 0.0 {
-            settings.first_layer_speed
-        } else {
-            print_v
-        };
-        let travel_v = if settings.travel_speed > 0.0 {
-            settings.travel_speed
-        } else {
-            120.0
-        };
         for layer in layers {
             total_sec += 0.5;
-            let layer_v = if layer.index == 0 { first_v } else { print_v };
-            let layer_travel_v = if layer.index == 0 { first_v } else { travel_v };
+            let (layer_v, layer_travel_v) = Self::layer_speeds(layer.index, settings);
             for seg in &layer.toolpaths {
                 let dist = seg.start.distance_to(seg.end);
                 if seg.kind == MoveKind::Travel {

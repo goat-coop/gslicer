@@ -74,6 +74,7 @@ impl FlashForge {
     /// assert_eq!(p.driver_id, FlashForge::DRIVER_ID);
     /// assert!(p.uses_center_origin());
     /// assert!(p.use_g1_for_travel);
+    /// assert!(p.binary_fan);
     /// assert_eq!(p.dialect, "flashforge-gx");
     /// assert_eq!(p.output_format, "gx");
     /// assert_eq!(p.transport, "flashforge-tcp");
@@ -106,6 +107,7 @@ impl FlashForge {
         p.origin_mode = OriginMode::Center;
         p.use_g1_for_travel = true;
         p.relative_extrusion = false;
+        p.binary_fan = true;
         p.dialect = "flashforge-gx".into();
         p.output_format = "gx".into();
         p.transport = "flashforge-tcp".into();

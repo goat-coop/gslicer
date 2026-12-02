@@ -102,6 +102,7 @@ impl SupportType {
 /// assert_eq!(p.transport, "none");
 /// assert!(!p.use_g1_for_travel);
 /// assert!(!p.relative_extrusion);
+/// assert!(!p.binary_fan);
 /// assert!(p.validate());
 /// ```
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -117,6 +118,7 @@ pub struct PrinterProfile {
     pub origin_mode: OriginMode,
     pub use_g1_for_travel: bool,
     pub relative_extrusion: bool,
+    pub binary_fan: bool,
     pub dialect: String,
     pub output_format: String,
     pub transport: String,
@@ -145,6 +147,7 @@ impl Default for PrinterProfile {
             origin_mode: OriginMode::Corner,
             use_g1_for_travel: false,
             relative_extrusion: false,
+            binary_fan: false,
             dialect: "reprap".into(),
             output_format: "gcode".into(),
             transport: "none".into(),
@@ -317,6 +320,8 @@ impl PrinterProfile {
 /// assert_eq!(s.layer_height, 0.2);
 /// assert_eq!(s.perimeters, 2);
 /// assert_eq!(s.infill_percent, 20);
+/// assert_eq!(s.bottom_solid_layers, 3);
+/// assert_eq!(s.top_solid_layers, 3);
 /// assert_eq!(s.first_layer_speed, 5.0);
 /// assert_eq!(s.fan_speed_percent, 50);
 /// assert_eq!(s.fan_disable_layers, 4);
@@ -333,6 +338,8 @@ pub struct SliceSettings {
     pub first_layer_height: f64,
     pub perimeters: u32,
     pub infill_percent: u32,
+    pub bottom_solid_layers: usize,
+    pub top_solid_layers: usize,
     pub print_speed: f64,
     pub first_layer_speed: f64,
     pub travel_speed: f64,
@@ -357,6 +364,8 @@ impl Default for SliceSettings {
             first_layer_height: 0.2,
             perimeters: 2,
             infill_percent: 20,
+            bottom_solid_layers: 3,
+            top_solid_layers: 3,
             print_speed: 50.0,
             first_layer_speed: 5.0,
             travel_speed: 120.0,
@@ -522,7 +531,7 @@ impl SliceSettings {
 /// let petg = MaterialPreset::find("PET-G").unwrap();
 /// assert_eq!(petg.hotend_temp, 240);
 /// assert_eq!(petg.bed_temp, 80);
-/// assert_eq!(petg.fan_speed_percent, 50);
+/// assert_eq!(petg.fan_speed_percent, 30);
 /// assert_eq!(petg.first_layer_speed, 5.0);
 ///
 /// let mut settings = SliceSettings::default();
@@ -530,9 +539,17 @@ impl SliceSettings {
 /// MaterialPreset::find("tpu").unwrap().apply_to(&mut settings, &mut profile);
 /// assert_eq!(profile.hotend_temp, 225);
 /// assert_eq!(profile.bed_temp, 50);
+/// assert_eq!(settings.fan_speed_percent, 30);
 /// assert_eq!(settings.print_speed, 25.0);
 /// assert_eq!(settings.retract_length, 0.4);
 /// assert_eq!(settings.fan_disable_layers, 4);
+///
+/// // Binary-fan printers suppress partial (<= 50%) fan requests so cooling stays off for PET-G.
+/// profile.binary_fan = true;
+/// petg.apply_to(&mut settings, &mut profile);
+/// assert_eq!(settings.fan_speed_percent, 0);
+/// MaterialPreset::find("pla").unwrap().apply_to(&mut settings, &mut profile);
+/// assert_eq!(settings.fan_speed_percent, 100);
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct MaterialPreset {
@@ -552,7 +569,7 @@ const BUILTIN_MATERIALS: &[MaterialPreset] = &[
         display_name: "PET-G",
         hotend_temp: 240,
         bed_temp: 80,
-        fan_speed_percent: 50,
+        fan_speed_percent: 30,
         print_speed: 45.0,
         first_layer_speed: 5.0,
         retract_length: 0.8,
@@ -562,7 +579,7 @@ const BUILTIN_MATERIALS: &[MaterialPreset] = &[
         display_name: "PLA",
         hotend_temp: 205,
         bed_temp: 60,
-        fan_speed_percent: 50,
+        fan_speed_percent: 100,
         print_speed: 50.0,
         first_layer_speed: 5.0,
         retract_length: 0.8,
@@ -572,7 +589,7 @@ const BUILTIN_MATERIALS: &[MaterialPreset] = &[
         display_name: "TPU",
         hotend_temp: 225,
         bed_temp: 50,
-        fan_speed_percent: 50,
+        fan_speed_percent: 30,
         print_speed: 25.0,
         first_layer_speed: 5.0,
         retract_length: 0.4,
@@ -613,11 +630,20 @@ impl MaterialPreset {
         })
     }
 
+    /// Returns the effective fan percentage for a PWM (`false`) or binary ON/OFF (`true`) fan.
+    pub fn effective_fan_percent(&self, binary_fan: bool) -> u32 {
+        if binary_fan && self.fan_speed_percent <= 50 {
+            0
+        } else {
+            self.fan_speed_percent.min(100)
+        }
+    }
+
     /// Applies this preset's temperatures, speeds, retraction, and cooling settings.
     pub fn apply_to(&self, settings: &mut SliceSettings, profile: &mut PrinterProfile) {
         profile.hotend_temp = self.hotend_temp.clamp(0, profile.max_hotend_temp.max(0));
         profile.bed_temp = self.bed_temp.clamp(0, profile.max_bed_temp.max(0));
-        settings.fan_speed_percent = self.fan_speed_percent.min(100);
+        settings.fan_speed_percent = self.effective_fan_percent(profile.binary_fan);
         settings.fan_disable_layers = 4;
         settings.print_speed = self.print_speed;
         settings.first_layer_speed = self.first_layer_speed;

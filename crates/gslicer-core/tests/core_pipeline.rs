@@ -295,13 +295,13 @@ fn first_layer_speed_fan_delay_and_material_presets() {
     settings.layer_height = 1.0;
     settings.first_layer_height = 1.0;
 
-    // Apply PET-G preset: 240C / 80C / 50% fan / 45 mm/s / 5 mm/s first layer.
+    // Apply PET-G preset on PWM RepRap profile: 240C / 80C / 30% fan / 45 mm/s / 5 mm/s first layer.
     MaterialPreset::find("petg")
         .unwrap()
         .apply_to(&mut settings, &mut profile);
     assert_eq!(profile.hotend_temp, 240);
     assert_eq!(profile.bed_temp, 80);
-    assert_eq!(settings.fan_speed_percent, 50);
+    assert_eq!(settings.fan_speed_percent, 30);
     assert_eq!(settings.print_speed, 45.0);
     assert_eq!(settings.first_layer_speed, 5.0);
 
@@ -335,8 +335,9 @@ fn first_layer_speed_fan_delay_and_material_presets() {
     assert!(!l0.contains("F7200"));
     assert!(!l0.contains("M106"));
 
-    // Layers 1..=3 keep fan off and run at normal print speed F2700 (45 mm/s).
-    for idx in 1..=3 {
+    // Layers 1..=3 keep fan off and smoothly ramp speed toward 45 mm/s print / 120 mm/s travel.
+    let expected_f = ["F1100", "F1900", "F2700"];
+    for (idx, exp_f) in (1..=3).zip(expected_f) {
         let marker = format!(";LAYER:{idx}");
         let next_marker = format!(";LAYER:{}", idx + 1);
         let section = gcode
@@ -347,12 +348,32 @@ fn first_layer_speed_fan_delay_and_material_presets() {
             .next()
             .unwrap();
         assert!(!section.contains("M106"), "Layer {idx} should not enable fan");
-        assert!(section.contains("F2700"));
+        assert!(
+            section.contains(exp_f),
+            "Layer {idx} expected {exp_f}, got:\n{section}"
+        );
     }
 
-    // Layer 4 (5th layer) turns fan on at 50% PWM (S128).
+    // Layer 4 (5th layer) turns fan on at 30% PWM (S77).
     let l4 = gcode.split(";LAYER:4").nth(1).unwrap().split(";LAYER:5").next().unwrap();
-    assert!(l4.contains("\nM106 S128\n"));
+    assert!(l4.contains("\nM106 S77\n"));
+
+    // Binary-fan profile suppresses PET-G cooling (0%, no M106) while allowing 100% PLA cooling.
+    profile.binary_fan = true;
+    MaterialPreset::find("petg")
+        .unwrap()
+        .apply_to(&mut settings, &mut profile);
+    assert_eq!(settings.fan_speed_percent, 0);
+    let gcode_bin_petg = GCodeEmitter::emit(&layers, &profile, &settings);
+    assert!(gcode_bin_petg.contains("\nM107\n"));
+    assert!(!gcode_bin_petg.contains("M106"));
+
+    MaterialPreset::find("pla")
+        .unwrap()
+        .apply_to(&mut settings, &mut profile);
+    assert_eq!(settings.fan_speed_percent, 100);
+    let gcode_bin_pla = GCodeEmitter::emit(&layers, &profile, &settings);
+    assert!(gcode_bin_pla.contains("\nM106 S255\n"));
 
     // ABS preset (0% fan) never emits M106.
     MaterialPreset::find("abs")
@@ -361,6 +382,57 @@ fn first_layer_speed_fan_delay_and_material_presets() {
     let gcode_abs = GCodeEmitter::emit(&layers, &profile, &settings);
     assert!(gcode_abs.contains("\nM107\n"));
     assert!(!gcode_abs.contains("M106"));
+}
+
+#[test]
+fn solid_bottom_top_layers_and_three_row_purge_line() {
+    let cube = StlParser::build_unit_cube(20.0);
+    let mut profile = PrinterProfile::default();
+    profile.origin_mode = OriginMode::Center;
+    let mut settings = SliceSettings::default();
+    settings.layer_height = 2.0;
+    settings.first_layer_height = 2.0;
+    settings.infill_percent = 20;
+    settings.bottom_solid_layers = 3;
+    settings.top_solid_layers = 3;
+
+    let layers = Slicer::slice_mesh(&cube, &settings);
+    assert_eq!(layers.len(), 10);
+    let mid_count = layers[4].infill.len();
+    for idx in [0, 1, 2, 7, 8, 9] {
+        assert!(
+            layers[idx].infill.len() > mid_count * 3,
+            "Solid layer {idx} ({}) should be much denser than sparse middle layer 4 ({mid_count})",
+            layers[idx].infill.len()
+        );
+    }
+
+    // Even with 0% sparse infill, bottom and top solid skins remain solid while middle stays empty.
+    let mut hollow = settings.clone();
+    hollow.infill_percent = 0;
+    let hollow_layers = Slicer::slice_mesh(&cube, &hollow);
+    assert!(!hollow_layers[0].infill.is_empty());
+    assert!(!hollow_layers[9].infill.is_empty());
+    assert!(hollow_layers[4].infill.is_empty());
+
+    // Center bed purge line has 6 points (3 parallel rows -> 5 extrusion moves before G92 E0).
+    let pts = GCodeEmitter::compute_purge_line(&layers[0], &profile, &settings).unwrap();
+    assert_eq!(pts.len(), 6);
+    assert!(pts[4].y > pts[2].y && pts[2].y > pts[0].y);
+
+    let gcode = GCodeEmitter::emit(&layers, &profile, &settings);
+    let purge_sec = gcode
+        .split(";PURGE_LINE")
+        .nth(1)
+        .unwrap()
+        .split("G92 E0")
+        .next()
+        .unwrap();
+    let purge_extrusions = purge_sec
+        .lines()
+        .filter(|l| l.starts_with("G1 ") && l.contains(" E"))
+        .count();
+    assert_eq!(purge_extrusions, 5);
 }
 
 #[test]

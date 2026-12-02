@@ -264,9 +264,9 @@ impl FrontendApp {
         host.dom_set_class_name("ws-status", "pill pill-warn");
 
         self.populate_models_dropdown(host);
-        self.populate_materials_dropdown(host);
         self.viewport.init_bed(host);
         self.sync_active_profile_from_printer(host, None);
+        self.populate_materials_dropdown(host);
         self.render_printers(host);
         self.sync_controls(host);
         host.ws_connect();
@@ -894,14 +894,25 @@ impl FrontendApp {
                 &fallback_profile
             }
         };
-        let Some([p0, p1, p2, p3]) = GCodeEmitter::compute_purge_line(layer0, profile, settings) else {
+        let Some(pts) = GCodeEmitter::compute_purge_line(layer0, profile, settings) else {
             return;
         };
         let zf = layer0.z as f32;
         let (r, g, b) = (0.98f32, 0.80f32, 0.15f32);
-        for (a, b_pt) in [(p0, p1), (p1, p2), (p2, p3)] {
+        for w in pts.windows(2) {
             out.extend_from_slice(&[
-                a.x as f32, a.y as f32, zf, r, g, b, b_pt.x as f32, b_pt.y as f32, zf, r, g, b,
+                w[0].x as f32,
+                w[0].y as f32,
+                zf,
+                r,
+                g,
+                b,
+                w[1].x as f32,
+                w[1].y as f32,
+                zf,
+                r,
+                g,
+                b,
             ]);
         }
     }
@@ -1300,6 +1311,11 @@ impl FrontendApp {
         self.apply_material_preset(host, "petg");
     }
 
+    fn effective_preset_fan(&self, preset: &MaterialPreset) -> u32 {
+        let binary_fan = self.active_profile.as_ref().is_some_and(|p| p.binary_fan);
+        preset.effective_fan_percent(binary_fan)
+    }
+
     fn apply_material_preset(&mut self, host: &mut impl FrontendHost, id: &str) {
         let Some(preset) = MaterialPreset::find(id) else {
             return;
@@ -1311,7 +1327,7 @@ impl FrontendApp {
             "set-first-layer-speed",
             &preset.first_layer_speed.to_string(),
         );
-        host.dom_set_value("set-fan-speed", &preset.fan_speed_percent.to_string());
+        host.dom_set_value("set-fan-speed", &self.effective_preset_fan(preset).to_string());
         self.selected_retract_length = preset.retract_length;
     }
 
@@ -1330,7 +1346,7 @@ impl FrontendApp {
             && bed == preset.bed_temp
             && (print_speed - preset.print_speed).abs() < 1.0e-3
             && (first_speed - preset.first_layer_speed).abs() < 1.0e-3
-            && fan == preset.fan_speed_percent as i32;
+            && fan == self.effective_preset_fan(preset) as i32;
         if !matches {
             host.dom_set_value("set-material", "custom");
         }
@@ -1424,6 +1440,11 @@ impl FrontendApp {
                     center,
                 );
                 self.active_profile = Some(profile);
+
+                let cur_mat = host.dom_get_value("set-material");
+                if !cur_mat.is_empty() && cur_mat != "custom" {
+                    self.apply_material_preset(host, &cur_mat);
+                }
 
                 if self.mesh_loaded {
                     let opts = self.mesh_load_opts(&self.mesh_name.clone(), 20.0);
@@ -1664,6 +1685,8 @@ impl FrontendApp {
             first_layer_height,
             perimeters,
             infill_percent,
+            bottom_solid_layers: 3,
+            top_solid_layers: 3,
             print_speed,
             first_layer_speed,
             travel_speed,
@@ -1819,7 +1842,7 @@ mod tests {
         assert_eq!(host.values.get("set-material").map(String::as_str), Some("petg"));
         assert_eq!(host.values.get("set-hotend-temp").map(String::as_str), Some("240"));
         assert_eq!(host.values.get("set-bed-temp").map(String::as_str), Some("80"));
-        assert_eq!(host.values.get("set-fan-speed").map(String::as_str), Some("50"));
+        assert_eq!(host.values.get("set-fan-speed").map(String::as_str), Some("0"));
         assert_eq!(host.values.get("set-first-layer-speed").map(String::as_str), Some("5"));
 
         app.on_click(&mut host, "btn-demo-cube");
@@ -1854,7 +1877,8 @@ mod tests {
         assert_eq!(host.disabled.get("btn-download"), Some(&false));
         assert_eq!(host.values.get("layer-slider").map(String::as_str), Some("40"));
 
-        // Verify packaged .gx G-code includes purge line, first-layer F300 (no F7200), skirt on layer 0, M107, and M106 S128 on layer 4.
+        // Verify packaged .gx G-code includes 3-row purge line, first-layer F300 (no F7200),
+        // layer 1 speed ramp (F1100/F2600), skirt on layer 0, M107, and no M106 for PET-G on binary fan.
         assert!(app.runtime.layers[0]
             .toolpaths
             .iter()
@@ -1866,8 +1890,10 @@ mod tests {
         assert!(l0.contains("\nM107\n"));
         assert!(l0.contains("F300"));
         assert!(!l0.contains("F7200"));
-        let l4 = gx_text.split(";LAYER:4").nth(1).unwrap().split(";LAYER:5").next().unwrap();
-        assert!(l4.contains("\nM106 S128\n"));
+        let l1 = gx_text.split(";LAYER:1").nth(1).unwrap().split(";LAYER:2").next().unwrap();
+        assert!(l1.contains("F1100"));
+        assert!(!l1.contains("F7200"));
+        assert!(!gx_text.contains("\nM106 "));
 
         // Scrub to layer 10 and toggle travel preview.
         host.values.insert("layer-slider".into(), "10".into());
@@ -1895,7 +1921,13 @@ mod tests {
         assert_eq!(host.values.get("set-hotend-temp").map(String::as_str), Some("225"));
         assert_eq!(host.values.get("set-bed-temp").map(String::as_str), Some("50"));
         assert_eq!(host.values.get("set-print-speed").map(String::as_str), Some("25"));
-        assert_eq!(host.values.get("set-fan-speed").map(String::as_str), Some("50"));
+        assert_eq!(host.values.get("set-fan-speed").map(String::as_str), Some("0"));
+
+        host.values.insert("set-material".into(), "pla".into());
+        app.on_input(&mut host, "set-material");
+        assert_eq!(host.values.get("set-hotend-temp").map(String::as_str), Some("205"));
+        assert_eq!(host.values.get("set-bed-temp").map(String::as_str), Some("60"));
+        assert_eq!(host.values.get("set-fan-speed").map(String::as_str), Some("100"));
 
         host.values.insert("set-material".into(), "abs".into());
         app.on_input(&mut host, "set-material");

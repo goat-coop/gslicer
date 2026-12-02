@@ -746,7 +746,8 @@ impl Slicer {
     /// assert!((layers[0].z - 1.0).abs() < 1.0e-6);
     /// assert_eq!(layers[0].contours.len(), 1);
     /// assert_eq!(layers[0].perimeters.len(), 2);
-    /// assert!(!layers[0].infill.is_empty());
+    /// assert!(layers[0].infill.len() > layers[10].infill.len());
+    /// assert!(layers[19].infill.len() > layers[10].infill.len());
     /// assert!(!layers[0].toolpaths.is_empty());
     /// ```
     pub fn slice_mesh(mesh: &Mesh, settings: &SliceSettings) -> Vec<SliceLayer> {
@@ -769,6 +770,7 @@ impl Slicer {
         Self::slice_layer_with_supports(
             triangles,
             index,
+            usize::MAX,
             slice_z,
             print_z,
             layer_h,
@@ -777,9 +779,11 @@ impl Slicer {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn slice_layer_with_supports(
         triangles: &[Triangle],
         index: usize,
+        total_layers: usize,
         slice_z: f64,
         print_z: f64,
         layer_h: f64,
@@ -839,15 +843,26 @@ impl Slicer {
             infill_bounds.push(last_valid);
         }
 
-        if settings.infill_percent > 0 {
+        let is_bottom_solid = index < settings.bottom_solid_layers;
+        let is_top_solid = settings.top_solid_layers > 0
+            && total_layers > 0
+            && total_layers < usize::MAX
+            && index >= total_layers.saturating_sub(settings.top_solid_layers);
+        let is_solid_layer = is_bottom_solid || is_top_solid;
+
+        if is_solid_layer || settings.infill_percent > 0 {
             let targets = if layer.perimeters.is_empty() {
                 &layer.contours
             } else {
                 &infill_bounds
             };
+            let spacing = if is_solid_layer {
+                settings.extrusion_width
+            } else {
+                settings.infill_spacing()
+            };
             let angle = if index % 2 == 0 { 45.0 } else { 135.0 };
-            layer.infill =
-                Self::generate_rectilinear_infill(targets, settings.infill_spacing(), angle);
+            layer.infill = Self::generate_rectilinear_infill(targets, spacing, angle);
         }
 
         if let Some(plan) = support_plan {
@@ -995,6 +1010,7 @@ impl SliceJob {
         let layer = Slicer::slice_layer_with_supports(
             &self.bins[idx],
             idx,
+            self.bins.len(),
             self.slice_zs[idx],
             self.print_zs[idx],
             self.layer_heights[idx],
