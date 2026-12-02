@@ -195,6 +195,7 @@ impl AdhesionType {
 /// assert!(!p.relative_extrusion);
 /// assert!(!p.binary_fan);
 /// assert!((p.default_retract_length - 0.8).abs() < 1.0e-9);
+/// assert_eq!(p.min_extrusion_step, 0.0);
 /// assert!(p.validate());
 /// ```
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -212,6 +213,8 @@ pub struct PrinterProfile {
     pub relative_extrusion: bool,
     pub binary_fan: bool,
     pub default_retract_length: f64,
+    /// Minimum cumulative extrusion (`mm`) required before emitting an `E` step; sub-step remainders carry across moves.
+    pub min_extrusion_step: f64,
     pub dialect: String,
     pub output_format: String,
     pub transport: String,
@@ -242,6 +245,7 @@ impl Default for PrinterProfile {
             relative_extrusion: false,
             binary_fan: false,
             default_retract_length: 0.8,
+            min_extrusion_step: 0.0,
             dialect: "reprap".into(),
             output_format: "gcode".into(),
             transport: "none".into(),
@@ -279,7 +283,11 @@ impl PrinterProfile {
         if self.nozzle_diameter <= 0.0 || self.filament_diameter <= 0.0 {
             return false;
         }
-        if !self.default_retract_length.is_finite() || self.default_retract_length < 0.0 {
+        if !self.default_retract_length.is_finite()
+            || self.default_retract_length < 0.0
+            || !self.min_extrusion_step.is_finite()
+            || self.min_extrusion_step < 0.0
+        {
             return false;
         }
         if self.max_hotend_temp < 0 || self.max_bed_temp < 0 {
@@ -450,6 +458,7 @@ impl PrinterProfile {
 /// assert_eq!(s.first_layer_speed, 5.0);
 /// assert_eq!(s.travel_speed, 80.0);
 /// assert!((s.retract_min_travel - 1.5).abs() < 1.0e-9);
+/// assert!((s.retract_min_extrusion - 0.25).abs() < 1.0e-9);
 /// assert!((s.z_hop - 0.35).abs() < 1.0e-9);
 /// assert_eq!(s.exhaust_fan_speed, 0);
 /// assert_eq!(s.fan_speed_percent, 50);
@@ -461,7 +470,7 @@ impl PrinterProfile {
 /// assert_eq!(s.brim_width, 5.0);
 /// assert_eq!(s.raft_layers, 3);
 /// assert_eq!(s.raft_margin, 5.0);
-/// assert!((s.raft_air_gap - 0.20).abs() < 1.0e-9);
+/// assert!((s.raft_air_gap - 0.10).abs() < 1.0e-9);
 /// assert!((s.min_bed_contact_area - 64.0).abs() < 1.0e-9);
 /// assert_eq!(s.support_type, SupportType::None);
 /// assert_eq!(s.support_placement, SupportPlacement::Everywhere);
@@ -488,6 +497,7 @@ pub struct SliceSettings {
     pub retract_length: f64,
     pub retract_speed: f64,
     pub retract_min_travel: f64,
+    pub retract_min_extrusion: f64,
     pub z_hop: f64,
     pub purge_line: bool,
     pub adhesion_type: AdhesionType,
@@ -526,6 +536,7 @@ impl Default for SliceSettings {
             retract_length: 0.8,
             retract_speed: 35.0,
             retract_min_travel: 1.5,
+            retract_min_extrusion: 0.25,
             z_hop: 0.35,
             purge_line: true,
             adhesion_type: AdhesionType::Skirt,
@@ -534,7 +545,7 @@ impl Default for SliceSettings {
             brim_width: 5.0,
             raft_layers: 3,
             raft_margin: 5.0,
-            raft_air_gap: 0.20,
+            raft_air_gap: 0.10,
             min_bed_contact_area: 64.0,
             support_type: SupportType::None,
             support_placement: SupportPlacement::Everywhere,
@@ -576,7 +587,10 @@ impl SliceSettings {
     /// s.raft_margin = 5.0;
     /// s.raft_air_gap = -0.1;
     /// assert!(!s.validate());
-    /// s.raft_air_gap = 0.20;
+    /// s.raft_air_gap = 0.10;
+    /// s.retract_min_extrusion = -0.1;
+    /// assert!(!s.validate());
+    /// s.retract_min_extrusion = 0.25;
     /// s.min_bed_contact_area = -1.0;
     /// assert!(!s.validate());
     /// s.min_bed_contact_area = 64.0;
@@ -617,6 +631,8 @@ impl SliceSettings {
             || self.retract_speed <= 0.0
             || !self.retract_min_travel.is_finite()
             || self.retract_min_travel < 0.0
+            || !self.retract_min_extrusion.is_finite()
+            || self.retract_min_extrusion < 0.0
             || !self.z_hop.is_finite()
             || self.z_hop < 0.0
         {

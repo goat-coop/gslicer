@@ -133,18 +133,38 @@ pub enum MoveKind {
 /// use gslicer_core::{MoveKind, ToolpathSegment, Vec2};
 /// let tp = ToolpathSegment::new(Vec2::new(1.0, 2.0), Vec2::new(3.0, 4.0), MoveKind::Infill);
 /// assert_eq!(tp.kind, MoveKind::Infill);
+/// assert_eq!(tp.speed_override, None);
+///
+/// let fast = ToolpathSegment::with_speed(Vec2::new(0.0, 0.0), Vec2::new(5.0, 0.0), MoveKind::Perimeter, 35.0);
+/// assert_eq!(fast.speed_override, Some(35.0));
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct ToolpathSegment {
     pub start: Vec2,
     pub end: Vec2,
     pub kind: MoveKind,
+    pub speed_override: Option<f64>,
 }
 
 impl ToolpathSegment {
-    /// Creates a toolpath segment.
+    /// Creates a toolpath segment inheriting the layer speed.
     pub fn new(start: Vec2, end: Vec2, kind: MoveKind) -> Self {
-        Self { start, end, kind }
+        Self {
+            start,
+            end,
+            kind,
+            speed_override: None,
+        }
+    }
+
+    /// Creates a toolpath segment with an explicit feed speed in millimeters per second.
+    pub fn with_speed(start: Vec2, end: Vec2, kind: MoveKind, speed_mm_s: f64) -> Self {
+        Self {
+            start,
+            end,
+            kind,
+            speed_override: Some(speed_mm_s),
+        }
     }
 }
 
@@ -786,11 +806,12 @@ impl Slicer {
         }
         let hull = mesh_shadow_hull(mesh, &extra)?;
         let expand = margin.max(0.0);
-        if expand > 1.0e-6 {
-            offset_convex_ccw_rounded(&hull, expand).or(Some(hull))
+        let expanded = if expand > 1.0e-6 {
+            offset_convex_ccw_rounded(&hull, expand).unwrap_or(hull)
         } else {
-            Some(hull)
-        }
+            hull
+        };
+        Some(Self::simplify_contour(&expanded, 0.05))
     }
 
     /// Computes a convex 2D raft outline enclosing `contours` and `supports`, expanded by `margin` mm.
@@ -854,11 +875,12 @@ impl Slicer {
             })
         })?;
         let expand = margin.max(0.0);
-        if expand > 1.0e-6 {
-            offset_convex_ccw_rounded(&hull, expand).or(Some(hull))
+        let expanded = if expand > 1.0e-6 {
+            offset_convex_ccw_rounded(&hull, expand).unwrap_or(hull)
         } else {
-            Some(hull)
-        }
+            hull
+        };
+        Some(Self::simplify_contour(&expanded, 0.05))
     }
 
     /// Generates `settings.raft_layers` raft foundation layers starting above `z_min`.
@@ -2218,7 +2240,7 @@ fn build_layer_toolpaths(layer: &mut SliceLayer, is_outer_perim: &[bool], solid_
         MoveKind::SolidInfill,
         &mut cur_pos,
     );
-    append_segments_serpentine(
+    append_support_segments_chained(
         &mut layer.toolpaths,
         &layer.supports,
         MoveKind::Support,
@@ -2271,5 +2293,121 @@ fn append_segments_serpentine(
         }
         toolpaths.push(ToolpathSegment::new(start, end, kind));
         *cur_pos = Some(end);
+    }
+}
+
+/// Groups contiguous support segments into open/closed chains and travels once per ring/chain.
+///
+/// Rotating each closed tree ring to the vertex nearest `cur_pos` keeps all 12 ring walls in one
+/// continuous loop instead of flipping direction mid-ring and triggering mid-ring retractions.
+fn append_support_segments_chained(
+    toolpaths: &mut Vec<ToolpathSegment>,
+    segments: &[Segment2D],
+    kind: MoveKind,
+    cur_pos: &mut Option<Vec2>,
+) {
+    if segments.is_empty() {
+        return;
+    }
+    let mut chains: Vec<(Vec<Vec2>, bool)> = Vec::new();
+    let mut pts: Vec<Vec2> = vec![segments[0].a, segments[0].b];
+
+    for &seg in &segments[1..] {
+        let tail = *pts.last().unwrap();
+        if tail.distance_to(seg.a) <= 1.0e-4 {
+            pts.push(seg.b);
+        } else {
+            let closed = pts.len() >= 3 && pts[0].distance_to(*pts.last().unwrap()) <= 1.0e-4;
+            if closed {
+                pts.pop();
+            }
+            chains.push((pts, closed));
+            pts = vec![seg.a, seg.b];
+        }
+    }
+    let closed = pts.len() >= 3 && pts[0].distance_to(*pts.last().unwrap()) <= 1.0e-4;
+    if closed {
+        pts.pop();
+    }
+    chains.push((pts, closed));
+
+    let mut used = vec![false; chains.len()];
+    for _ in 0..chains.len() {
+        let ref_pt = cur_pos.unwrap_or_else(|| Vec2::new(0.0, 0.0));
+        let mut best_chain = None;
+        let mut best_dist = f64::INFINITY;
+        let mut best_start = 0usize;
+        let mut best_reverse = false;
+
+        for (ci, (cpts, is_closed)) in chains.iter().enumerate() {
+            if used[ci] || cpts.len() < 2 {
+                continue;
+            }
+            if *is_closed {
+                for (vi, &v) in cpts.iter().enumerate() {
+                    let d = ref_pt.distance_to(v);
+                    if d < best_dist {
+                        best_dist = d;
+                        best_chain = Some(ci);
+                        best_start = vi;
+                        best_reverse = false;
+                    }
+                }
+            } else {
+                let d0 = ref_pt.distance_to(cpts[0]);
+                let d1 = ref_pt.distance_to(*cpts.last().unwrap());
+                let (d, rev) = if d1 < d0 { (d1, true) } else { (d0, false) };
+                if d < best_dist {
+                    best_dist = d;
+                    best_chain = Some(ci);
+                    best_start = 0;
+                    best_reverse = rev;
+                }
+            }
+        }
+
+        let Some(ci) = best_chain else {
+            break;
+        };
+        used[ci] = true;
+        let (ref cpts, is_closed) = chains[ci];
+        if is_closed {
+            let n = cpts.len();
+            let start_pt = cpts[best_start];
+            if let Some(pos) = *cur_pos {
+                if pos.distance_to(start_pt) > 1.0e-4 {
+                    toolpaths.push(ToolpathSegment::new(pos, start_pt, MoveKind::Travel));
+                }
+            }
+            let mut prev = start_pt;
+            for step in 1..=n {
+                let next = cpts[(best_start + step) % n];
+                toolpaths.push(ToolpathSegment::new(prev, next, kind));
+                prev = next;
+            }
+            *cur_pos = Some(start_pt);
+        } else if best_reverse {
+            let start_pt = *cpts.last().unwrap();
+            if let Some(pos) = *cur_pos {
+                if pos.distance_to(start_pt) > 1.0e-4 {
+                    toolpaths.push(ToolpathSegment::new(pos, start_pt, MoveKind::Travel));
+                }
+            }
+            for w in cpts.windows(2).rev() {
+                toolpaths.push(ToolpathSegment::new(w[1], w[0], kind));
+            }
+            *cur_pos = Some(cpts[0]);
+        } else {
+            let start_pt = cpts[0];
+            if let Some(pos) = *cur_pos {
+                if pos.distance_to(start_pt) > 1.0e-4 {
+                    toolpaths.push(ToolpathSegment::new(pos, start_pt, MoveKind::Travel));
+                }
+            }
+            for w in cpts.windows(2) {
+                toolpaths.push(ToolpathSegment::new(w[0], w[1], kind));
+            }
+            *cur_pos = cpts.last().copied();
+        }
     }
 }

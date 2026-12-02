@@ -1,4 +1,4 @@
-use gslicer_core::{DriverAction, GCodeEmitter, SliceSettings, Slicer, StlParser};
+use gslicer_core::{AdhesionType, CalibrationPattern, DriverAction, GCodeEmitter, SliceSettings, Slicer, StlParser};
 use gslicer_drivers::{DriverRegistry, FlashForge, FlashForgeOp, FlashForgeSession};
 
 #[test]
@@ -175,4 +175,32 @@ fn sans_io_legacy_crc_packet_upload_and_errors() {
     let _ = err_session.poll();
     err_session.feed(b"Control failed.\nok\n");
     assert!(matches!(err_session.poll(), DriverAction::Error { .. }));
+}
+
+#[test]
+fn calibration_pattern_packages_to_valid_gx() {
+    let reg = DriverRegistry::with_builtin_drivers();
+    let profile = reg
+        .create_profile(
+            "flashforge-adventurer-3-lite",
+            "ff-lab",
+            "Lab Adv3",
+            "192.168.1.50",
+            8899,
+        )
+        .unwrap();
+    let mut settings = SliceSettings::default();
+    settings.retract_length = 5.0;
+    let layers = CalibrationPattern::generate_layers(&profile, &settings);
+    let gcode = CalibrationPattern::emit_gcode(&profile, &settings);
+    let mut calib_settings = settings;
+    calib_settings.adhesion_type = AdhesionType::None;
+    let gx = reg
+        .package_payload(&layers, &gcode, &profile, &calib_settings, None)
+        .unwrap();
+    assert!(gx.len() > FlashForge::GX_GCODE_OFFSET);
+    assert_eq!(&gx[..12], b"xgcode 1.0\n\0");
+    let extracted = FlashForge::extract_gx_gcode(&gx).unwrap();
+    assert!(extracted.contains("F3000"));
+    assert!(!extracted.contains("E-"));
 }

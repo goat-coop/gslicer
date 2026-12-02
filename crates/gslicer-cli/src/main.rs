@@ -6,8 +6,8 @@ use std::path::Path;
 use std::process;
 
 use gslicer_core::{
-    AdhesionType, GCodeEmitter, MaterialPreset, PrinterProfile, SliceSettings, Slicer, StlParser,
-    SupportPlacement, SupportType,
+    AdhesionType, CalibrationPattern, GCodeEmitter, MaterialPreset, PrinterProfile, SliceSettings,
+    Slicer, StlParser, SupportPlacement, SupportType,
 };
 use gslicer_drivers::DriverRegistry;
 
@@ -15,12 +15,14 @@ fn print_usage() {
     println!("GSlicer CLI 0.1.0");
     println!("Usage:");
     println!("  gslicer-cli --list-drivers");
+    println!("  gslicer-cli --calibration-test [-o <output.gcode|output.gx>] [options]");
     println!("  gslicer-cli --slice <input.stl> [-o <output.gcode|output.gx>] [options]");
     println!();
     println!("Options:");
     println!("  -h, --help                   Show this help message");
     println!("  -V, --version                Show version");
     println!("  --list-drivers               List built-in printer drivers and models");
+    println!("  --calibration-test           Generate 4-layer speed/E-step/retract/raft test");
     println!("  --slice <input.stl>          Slice STL file");
     println!("  -o <output>                  Output path");
     println!("  --printer <model>            Printer model ID (default: reprap-generic)");
@@ -70,6 +72,7 @@ fn run(args: &[String]) -> Result<(), String> {
     let mut offset_x_mm: f64 = 0.0;
     let mut offset_y_mm: f64 = 0.0;
     let mut list_drivers = false;
+    let mut calibration_test = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -84,6 +87,9 @@ fn run(args: &[String]) -> Result<(), String> {
             }
             "--list-drivers" => {
                 list_drivers = true;
+            }
+            "--calibration-test" => {
+                calibration_test = true;
             }
             "--slice" => {
                 i += 1;
@@ -247,10 +253,10 @@ fn run(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
 
-    let Some(input) = slice_input else {
+    if !calibration_test && slice_input.is_none() {
         print_usage();
         return Ok(());
-    };
+    }
 
     let mut profile: PrinterProfile = registry
         .create_profile(&printer_model, &printer_model, &printer_model, "", 0)
@@ -286,6 +292,27 @@ fn run(args: &[String]) -> Result<(), String> {
     if !settings.validate() {
         return Err("Invalid slice settings".into());
     }
+
+    if calibration_test {
+        let layers = CalibrationPattern::generate_layers(&profile, &settings);
+        let gcode = CalibrationPattern::emit_gcode(&profile, &settings);
+        let mut calib_settings = settings.clone();
+        calib_settings.adhesion_type = AdhesionType::None;
+        let payload = registry
+            .package_payload(&layers, &gcode, &profile, &calib_settings, None)
+            .map_err(|e| e.to_string())?;
+        let out = output_path.unwrap_or_else(|| format!("calibration_test{}", profile.file_extension()));
+        fs::write(&out, &payload).map_err(|e| format!("Failed to write '{out}': {e}"))?;
+        println!(
+            "Generated {} calibration layers -> {} ({} bytes)",
+            layers.len(),
+            out,
+            payload.len()
+        );
+        return Ok(());
+    }
+
+    let input = slice_input.unwrap();
     let mut mesh = StlParser::load_file(&input).map_err(|e| e.to_string())?;
     if rot_x_deg.abs() > 1.0e-6 || rot_y_deg.abs() > 1.0e-6 || rot_z_deg.abs() > 1.0e-6 {
         mesh.rotate_euler_deg(rot_x_deg, rot_y_deg, rot_z_deg);

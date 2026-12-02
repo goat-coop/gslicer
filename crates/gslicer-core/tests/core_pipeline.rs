@@ -1,7 +1,7 @@
 use gslicer_core::{
-    AdhesionType, GCodeEmitter, MaterialPreset, Mesh, MoveKind, OriginMode, Polyline2D,
-    PrinterProfile, SliceJob, SliceLayer, SliceSettings, Slicer, StlParser, SupportPlacement,
-    SupportPlan, SupportType, ToolpathSegment, Triangle, Vec2, Vec3,
+    AdhesionType, CalibrationPattern, GCodeEmitter, MaterialPreset, Mesh, MoveKind, OriginMode,
+    Polyline2D, PrinterProfile, SliceJob, SliceLayer, SliceSettings, Slicer, StlParser,
+    SupportPlacement, SupportPlan, SupportType, ToolpathSegment, Triangle, Vec2, Vec3,
 };
 
 fn add_box(mesh: &mut Mesh, min: Vec3, max: Vec3) {
@@ -740,7 +740,9 @@ fn bowden_retraction_standalone_zhop_exhaust_and_brim() {
     assert!(gcode.contains("\nM652\n"));
     assert!(!gcode.contains("M651"));
     assert!(!gcode.contains("M106"));
-    assert!(gcode.contains("G1 E-5.00000 F2100"));
+    // Non-negative M82 retraction resets E baseline to 5.0 before retracting -5.0 -> 0.0.
+    assert!(gcode.contains("G92 E5.00000\nG1 E0.00000 F2100"));
+    assert!(!gcode.contains("E-"));
     assert!(gcode.contains("G1 Z1.350 F1200"));
     for line in gcode.lines().filter(|l| l.starts_with("G1 ") && l.contains(" Z")) {
         assert!(!line.contains(" X") && !line.contains(" Y"), "Z-hop must stay standalone: {line}");
@@ -1377,4 +1379,180 @@ fn long_overhanging_edge_and_large_ceiling_get_distance_spaced_supports() {
         max_x - min_x > 14.0 && max_y - min_y > 14.0,
         "Expected tips distributed across full ceiling, got X=[{min_x:.1}..{max_x:.1}], Y=[{min_y:.1}..{max_y:.1}]"
     );
+}
+
+#[test]
+fn m82_never_emits_negative_e_and_chains_support_rings_without_mid_ring_retracts() {
+    let mut mesh = build_overhang_l_bracket();
+    mesh.rotate_euler_deg(45.0, -45.0, 0.0);
+    mesh.place_on_bed(150.0, 150.0, true, 0.0, 0.0);
+
+    let mut profile = PrinterProfile::default();
+    profile.origin_mode = OriginMode::Center;
+    profile.use_g1_for_travel = true;
+    profile.default_retract_length = 5.0;
+    profile.min_extrusion_step = 0.01;
+    profile.dialect = "flashforge-gx".into();
+
+    let mut settings = SliceSettings::default();
+    settings.adhesion_type = AdhesionType::Raft;
+    settings.support_type = SupportType::Tree;
+    settings.support_placement = SupportPlacement::BuildPlateOnly;
+    settings.retract_length = 5.0;
+
+    let layers = Slicer::slice_mesh(&mesh, &settings);
+
+    // Every closed 12-gon support ring must execute 12 contiguous Support segments with zero mid-ring Travel.
+    for layer in &layers[settings.raft_layers..] {
+        let mut i = 0;
+        while i < layer.toolpaths.len() {
+            if layer.toolpaths[i].kind == MoveKind::Support {
+                let mut run = 0usize;
+                while i + run < layer.toolpaths.len()
+                    && layer.toolpaths[i + run].kind == MoveKind::Support
+                {
+                    run += 1;
+                }
+                assert!(
+                    run >= 12 && run % 12 == 0,
+                    "Mid-ring travel broke contiguous support ring on layer {}: run={run}",
+                    layer.index
+                );
+                i += run;
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    let gcode = GCodeEmitter::emit(&layers, &profile, &settings);
+    assert!(
+        !gcode.contains("E-"),
+        "M82 G-code must never emit negative E coordinates"
+    );
+    for raw in gcode.lines() {
+        let line = raw.split(';').next().unwrap_or("").trim();
+        for tok in line.split_whitespace() {
+            if let Some(rest) = tok.strip_prefix('E') {
+                let v: f64 = rest.parse().unwrap();
+                assert!(v >= 0.0, "Negative E value found on line: {raw}");
+            }
+        }
+    }
+}
+
+#[test]
+fn min_extrusion_step_accumulates_micro_segments_without_losing_filament() {
+    let mut profile = PrinterProfile::default();
+    profile.min_extrusion_step = 0.01;
+    let mut settings = SliceSettings::default();
+    settings.purge_line = false;
+    settings.retract_length = 0.0;
+
+    // Reference unsplit 20mm line.
+    let mut solid_layer = SliceLayer::new(0, 0.2, 0.2);
+    solid_layer.toolpaths.push(ToolpathSegment::new(
+        Vec2::new(10.0, 10.0),
+        Vec2::new(30.0, 10.0),
+        MoveKind::Perimeter,
+    ));
+    let expected_e = GCodeEmitter::estimate_filament_mm(&GCodeEmitter::emit(
+        &[solid_layer],
+        &profile,
+        &settings,
+    ));
+
+    // Same 20mm line split into 200 x 0.10mm micro-segments (each dE ~ 0.00349 < 0.01).
+    let mut micro_layer = SliceLayer::new(0, 0.2, 0.2);
+    for i in 0..200 {
+        let x0 = 10.0 + (i as f64) * 0.1;
+        let x1 = 10.0 + ((i + 1) as f64) * 0.1;
+        micro_layer.toolpaths.push(ToolpathSegment::new(
+            Vec2::new(x0, 10.0),
+            Vec2::new(x1, 10.0),
+            MoveKind::Perimeter,
+        ));
+    }
+    let micro_gcode = GCodeEmitter::emit(&[micro_layer], &profile, &settings);
+    let actual_e = GCodeEmitter::estimate_filament_mm(&micro_gcode);
+    assert!(
+        (actual_e - expected_e).abs() < 0.02,
+        "Filament lost across micro-segments: expected {expected_e:.5}, got {actual_e:.5}"
+    );
+
+    let mut cur_e = 0.0_f64;
+    let mut emitted_e_lines = 0usize;
+    for raw in micro_gcode.lines() {
+        let line = raw.split(';').next().unwrap_or("").trim();
+        if line.starts_with("G1 ") && line.contains('X') {
+            if let Some(e_tok) = line.split_whitespace().find(|t| t.starts_with('E')) {
+                let next_e: f64 = e_tok[1..].parse().unwrap();
+                let de = next_e - cur_e;
+                assert!(
+                    de >= 0.00999,
+                    "Sub-step extrusion delta {de:.6} emitted with min_extrusion_step=0.01 on '{line}'"
+                );
+                cur_e = next_e;
+                emitted_e_lines += 1;
+            }
+        }
+    }
+    assert!(
+        emitted_e_lines > 20 && emitted_e_lines < 100,
+        "Expected ~69 accumulated extrusion steps across 200 segments, got {emitted_e_lines}"
+    );
+}
+
+#[test]
+fn raft_first_model_layer_restarts_speed_ramp_and_uses_tight_air_gap() {
+    let profile = PrinterProfile::default();
+    let cube = StlParser::build_unit_cube(10.0);
+    let mut settings = SliceSettings::default();
+    settings.adhesion_type = AdhesionType::Raft;
+    settings.raft_layers = 3;
+    settings.layer_height = 0.2;
+    settings.first_layer_height = 0.2;
+    settings.first_layer_speed = 5.0;
+    settings.print_speed = 35.0;
+
+    assert!((settings.raft_air_gap - 0.10).abs() < 1.0e-9);
+    let layers = Slicer::slice_mesh(&cube, &settings);
+    // Raft tops out at 0.60mm; model layer 0 sits at 0.60 + 0.10 + 0.20 = 0.90mm.
+    assert!((layers[3].z - 0.90).abs() < 1.0e-6, "got {}", layers[3].z);
+
+    let gcode = GCodeEmitter::emit(&layers, &profile, &settings);
+    let l3 = gcode
+        .split(";LAYER:3")
+        .nth(1)
+        .unwrap()
+        .split(";LAYER:4")
+        .next()
+        .unwrap();
+    assert!(l3.contains("F300"), "Model layer 0 atop raft must restart at F300 (5 mm/s)");
+    // XY moves on model layer 0 must stay at F300 (F2100 is retract_speed only on standalone E lines).
+    for line in l3.lines().filter(|l| l.starts_with("G1 ") && (l.contains(" X") || l.contains(" Y"))) {
+        assert!(!line.contains("F2100"), "Model layer 0 XY move ran at full print speed: {line}");
+    }
+}
+
+#[test]
+fn calibration_pattern_emits_all_five_speeds_without_negative_e() {
+    let mut profile = PrinterProfile::default();
+    profile.origin_mode = OriginMode::Center;
+    profile.use_g1_for_travel = true;
+    profile.default_retract_length = 5.0;
+    profile.min_extrusion_step = 0.01;
+    let mut settings = SliceSettings::default();
+    settings.retract_length = 5.0;
+
+    let layers = CalibrationPattern::generate_layers(&profile, &settings);
+    assert_eq!(layers.len(), 4);
+    assert!((layers[2].z - (layers[1].z + 0.10 + 0.2)).abs() < 1.0e-6);
+    assert!((layers[3].z - (layers[1].z + 0.20 + 0.2)).abs() < 1.0e-6);
+
+    let gcode = CalibrationPattern::emit_gcode(&profile, &settings);
+    for f in ["F300", "F600", "F1200", "F2100", "F3000"] {
+        assert!(gcode.contains(f), "Calibration G-code missing speed {f}");
+    }
+    assert!(!gcode.contains("E-"), "Calibration G-code must never emit negative E");
 }

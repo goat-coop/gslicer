@@ -10,8 +10,8 @@ use std::sync::{Mutex, OnceLock};
 
 use app::FrontendApp;
 use gslicer_core::{
-    DriverAction, GCodeEmitter, Mesh, PrinterProfile, SliceJob, SliceLayer, SliceSettings,
-    StlParser,
+    AdhesionType, CalibrationPattern, DriverAction, GCodeEmitter, Mesh, PrinterProfile, SliceJob,
+    SliceLayer, SliceSettings, StlParser,
 };
 use gslicer_drivers::{DriverRegistry, FlashForgeOp, FlashForgeSession};
 use host::WasmHost;
@@ -207,6 +207,28 @@ impl WasmRuntime {
         mesh.center_on_bed_with_origin(opts.bed_width, opts.bed_depth, opts.center_origin);
         self.base_mesh = Some(mesh.clone());
         self.store_mesh_and_buffers(mesh).unwrap()
+    }
+
+    /// Generates and packages a 4-layer universal hardware calibration pattern directly as sliced layers.
+    pub fn load_calibration_test(
+        &mut self,
+        profile: &PrinterProfile,
+        settings: &SliceSettings,
+    ) -> Result<PackageJobResult, String> {
+        let layers = CalibrationPattern::generate_layers(profile, settings);
+        self.base_mesh = None;
+        self.mesh = None;
+        self.slice_job = None;
+        self.layers = layers;
+        let mut calib_settings = settings.clone();
+        calib_settings.adhesion_type = AdhesionType::None;
+        calib_settings.fan_disable_layers = 0;
+        calib_settings.fan_speed_percent = 0;
+        self.package_job(PackageJobRequest {
+            profile: profile.clone(),
+            settings: calib_settings,
+            filename: "calibration_test".into(),
+        })
     }
 
     /// Rotates the loaded base mesh by `(rot_x_deg, rot_y_deg, rot_z_deg)`, auto-floors `Z min = 0`,

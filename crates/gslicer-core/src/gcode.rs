@@ -5,7 +5,7 @@ use std::fs;
 use std::path::Path;
 
 use crate::geometry::Vec2;
-use crate::settings::{PrinterProfile, SliceSettings};
+use crate::settings::{AdhesionType, PrinterProfile, SliceSettings};
 use crate::slicer::{MoveKind, SliceLayer};
 
 /// Emits G-code from sliced layers and estimates filament usage and print duration.
@@ -244,13 +244,14 @@ impl GCodeEmitter {
     /// assert!(l0.contains("F300"));
     /// assert!(!l0.contains("F7200"));
     ///
-    /// // Verify exact model filament accounting and bounds when purge_line is disabled.
+    /// // Verify exact model filament accounting, non-negative M82 bases, and bounds without purge.
     /// settings.purge_line = false;
     /// let no_purge = GCodeEmitter::emit(&[layer.clone()], &profile, &settings);
     /// assert!(!no_purge.contains(";PURGE_LINE"));
+    /// let e_base = settings.retract_length;
     /// let e10 = 10.0 * settings.extrusion_per_mm(0.2, profile.filament_diameter);
-    /// assert!(no_purge.contains(&format!("E{e10:.5}")));
-    /// assert!(no_purge.contains(&format!("E{:.5} F2100", e10 - 0.8)));
+    /// assert!(no_purge.contains(&format!("E{:.5}", e_base + e10)));
+    /// assert!(no_purge.contains(&format!("E{e10:.5} F2100")));
     /// let expected_e = 30.0 * settings.extrusion_per_mm(0.2, profile.filament_diameter);
     /// assert!((GCodeEmitter::estimate_filament_mm(&no_purge) - expected_e).abs() < 1.0e-3);
     ///
@@ -350,11 +351,23 @@ impl GCodeEmitter {
         }
         // Explicitly assert extruder mode after start_gcode so any G90 in custom start G-code
         // never leaves the printer in absolute E mode when relative_extrusion is enabled (or vice versa).
+        // Keeping M82 G92 baselines at >= retract_length avoids negative E targets on strict firmwares.
+        let e_safe_base = if profile.relative_extrusion {
+            0.0
+        } else {
+            settings.retract_length.max(0.0)
+        };
+        let mut e_pos = 0.0_f64;
         if profile.relative_extrusion {
             let _ = writeln!(out, "M83");
         } else {
             let _ = writeln!(out, "M82");
-            let _ = writeln!(out, "G92 E0");
+            if purge_pts.is_some() || e_safe_base <= 1.0e-9 {
+                let _ = writeln!(out, "G92 E0");
+            } else {
+                e_pos = e_safe_base;
+                let _ = writeln!(out, "G92 E{e_safe_base:.5}");
+            }
         }
 
         let use_g1_travel =
@@ -363,8 +376,8 @@ impl GCodeEmitter {
 
         let mut cur_x = 0.0_f64;
         let mut cur_y = 0.0_f64;
-        let mut e_pos = 0.0_f64;
         let mut e_residual = 0.0_f64;
+        let mut e_since_retract = 0.0_f64;
         let mut retracted = false;
         let mut z_hopped = false;
         let z_hop = if settings.z_hop.is_finite() && settings.z_hop > 0.0 {
@@ -373,6 +386,13 @@ impl GCodeEmitter {
             0.0
         };
         let min_retract_travel = settings.retract_min_travel.max(0.0);
+        let min_retract_extrusion = settings.retract_min_extrusion.max(0.0);
+        let min_e_step = profile.min_extrusion_step.max(0.0);
+        let raft_offset = if settings.adhesion_type == AdhesionType::Raft {
+            settings.raft_layers
+        } else {
+            0
+        };
         let (first_layer_speed, _) = Self::layer_speeds(0, settings);
         let first_layer_f = (first_layer_speed * 60.0).round() as i32;
         let (_, full_travel_speed) = Self::layer_speeds(3, settings);
@@ -400,14 +420,21 @@ impl GCodeEmitter {
                     e_per_mm_purge,
                     first_layer_f,
                     profile.relative_extrusion,
+                    min_e_step,
                     &mut e_pos,
                     &mut e_residual,
+                    &mut e_since_retract,
                     &mut purge_last_f,
                 );
             }
             if !profile.relative_extrusion {
-                e_pos = 0.0;
-                let _ = writeln!(out, "G92 E0");
+                if e_safe_base <= 1.0e-9 {
+                    e_pos = 0.0;
+                    let _ = writeln!(out, "G92 E0");
+                } else {
+                    e_pos = e_safe_base;
+                    let _ = writeln!(out, "G92 E{e_safe_base:.5}");
+                }
             }
             if settings.retract_length > 0.0 {
                 if profile.relative_extrusion {
@@ -417,6 +444,7 @@ impl GCodeEmitter {
                     emit_retract(&mut out, e_pos, retract_f, &mut purge_last_f);
                 }
                 retracted = true;
+                e_since_retract = 0.0;
                 if z_hop > 0.0 {
                     let _ = writeln!(out, "{travel_cmd} Z{:.3} F1200", layer0.z + z_hop);
                     z_hopped = true;
@@ -435,11 +463,14 @@ impl GCodeEmitter {
             );
             if !profile.relative_extrusion && layer.index > 0 {
                 if retracted {
-                    e_pos = -settings.retract_length;
-                    let _ = writeln!(out, "G92 E{e_pos:.5}");
-                } else {
                     e_pos = 0.0;
                     let _ = writeln!(out, "G92 E0");
+                } else if e_safe_base <= 1.0e-9 {
+                    e_pos = 0.0;
+                    let _ = writeln!(out, "G92 E0");
+                } else {
+                    e_pos = e_safe_base;
+                    let _ = writeln!(out, "G92 E{e_safe_base:.5}");
                 }
             }
             // Note: FlashForge Adventurer 3 Lite treats M106 as binary ON/OFF; M107 keeps the fan
@@ -454,8 +485,13 @@ impl GCodeEmitter {
                 }
             }
 
-            let (layer_print_v, layer_travel_v) = Self::layer_speeds(layer.index, settings);
-            let layer_outer_v = Self::layer_outer_perimeter_speed(layer.index, settings);
+            let speed_layer_idx = if raft_offset > 0 && layer.index >= raft_offset {
+                layer.index - raft_offset
+            } else {
+                layer.index
+            };
+            let (layer_print_v, layer_travel_v) = Self::layer_speeds(speed_layer_idx, settings);
+            let layer_outer_v = Self::layer_outer_perimeter_speed(speed_layer_idx, settings);
             let layer_print_f = (layer_print_v * 60.0).round() as i32;
             let layer_outer_f = (layer_outer_v * 60.0).round() as i32;
             let layer_travel_f = (layer_travel_v * 60.0).round() as i32;
@@ -465,7 +501,11 @@ impl GCodeEmitter {
             for s in &layer.toolpaths {
                 if s.kind == MoveKind::Travel {
                     let d = s.start.distance_to(s.end);
-                    if !retracted && settings.retract_length > 0.0 && d >= min_retract_travel {
+                    if !retracted
+                        && settings.retract_length > 0.0
+                        && d >= min_retract_travel
+                        && e_since_retract >= min_retract_extrusion
+                    {
                         if profile.relative_extrusion {
                             emit_retract(
                                 &mut out,
@@ -478,6 +518,7 @@ impl GCodeEmitter {
                             emit_retract(&mut out, e_pos, retract_f, &mut last_f);
                         }
                         retracted = true;
+                        e_since_retract = 0.0;
                         if z_hop > 0.0 && !z_hopped {
                             let _ = writeln!(out, "{travel_cmd} Z{:.3} F1200", layer.z + z_hop);
                             last_f = Some(1200);
@@ -513,10 +554,10 @@ impl GCodeEmitter {
                         retracted = false;
                     }
                     if s.start.distance_to(s.end) > 1.0e-6 {
-                        let seg_f = if s.kind == MoveKind::OuterPerimeter {
-                            layer_outer_f
-                        } else {
-                            layer_print_f
+                        let seg_f = match s.speed_override {
+                            Some(v) if v > 0.0 => (v * 60.0).round() as i32,
+                            _ if s.kind == MoveKind::OuterPerimeter => layer_outer_f,
+                            _ => layer_print_f,
                         };
                         emit_extrude_move(
                             &mut out,
@@ -525,8 +566,10 @@ impl GCodeEmitter {
                             e_per_mm,
                             seg_f,
                             profile.relative_extrusion,
+                            min_e_step,
                             &mut e_pos,
                             &mut e_residual,
+                            &mut e_since_retract,
                             &mut last_f,
                         );
                         cur_x = s.end.x;
@@ -554,17 +597,33 @@ impl GCodeEmitter {
         if layers.is_empty() {
             return 0;
         }
+        let raft_offset = if settings.adhesion_type == AdhesionType::Raft {
+            settings.raft_layers
+        } else {
+            0
+        };
         let mut total_sec = 0.0_f64;
         for layer in layers {
             total_sec += 0.5;
-            let (layer_v, layer_travel_v) = Self::layer_speeds(layer.index, settings);
-            let layer_outer_v = Self::layer_outer_perimeter_speed(layer.index, settings);
+            let speed_layer_idx = if raft_offset > 0 && layer.index >= raft_offset {
+                layer.index - raft_offset
+            } else {
+                layer.index
+            };
+            let (layer_v, layer_travel_v) = Self::layer_speeds(speed_layer_idx, settings);
+            let layer_outer_v = Self::layer_outer_perimeter_speed(speed_layer_idx, settings);
             for seg in &layer.toolpaths {
                 let dist = seg.start.distance_to(seg.end);
                 match seg.kind {
                     MoveKind::Travel => total_sec += dist / layer_travel_v,
-                    MoveKind::OuterPerimeter => total_sec += dist / layer_outer_v,
-                    _ => total_sec += dist / layer_v,
+                    _ => {
+                        let v = match seg.speed_override {
+                            Some(ov) if ov > 0.0 => ov,
+                            _ if seg.kind == MoveKind::OuterPerimeter => layer_outer_v,
+                            _ => layer_v,
+                        };
+                        total_sec += dist / v;
+                    }
                 }
             }
         }
@@ -690,8 +749,10 @@ fn emit_extrude_move(
     e_per_mm: f64,
     feedrate: i32,
     relative_extrusion: bool,
+    min_e_step: f64,
     e_pos: &mut f64,
     e_residual: &mut f64,
+    e_since_retract: &mut f64,
     last_f: &mut Option<i32>,
 ) {
     let seg_len = from.distance_to(to);
@@ -699,8 +760,14 @@ fn emit_extrude_move(
         return;
     }
     let delta_e = seg_len * e_per_mm;
+    *e_since_retract += delta_e;
+    let raw = delta_e + *e_residual;
+    if min_e_step > 0.0 && raw < min_e_step {
+        *e_residual = raw;
+        emit_travel(out, to, feedrate, "G1", last_f);
+        return;
+    }
     if relative_extrusion {
-        let raw = delta_e + *e_residual;
         let quant = (raw * 100_000.0).round() / 100_000.0;
         *e_residual = raw - quant;
         if quant > 0.0 {
@@ -709,7 +776,8 @@ fn emit_extrude_move(
             emit_travel(out, to, feedrate, "G1", last_f);
         }
     } else {
-        *e_pos += delta_e;
+        *e_pos += raw;
+        *e_residual = 0.0;
         emit_extrude(out, to, *e_pos, feedrate, last_f);
     }
 }

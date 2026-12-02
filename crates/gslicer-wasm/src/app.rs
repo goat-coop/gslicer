@@ -282,6 +282,7 @@ impl FrontendApp {
     pub fn on_click(&mut self, host: &mut impl FrontendHost, id: &str) {
         match id {
             "btn-demo-cube" => self.load_demo_cube(host),
+            "btn-calib-test" => self.load_calibration_test(host),
             "btn-slice" => self.start_slice(host),
             "btn-download" => self.download_job(host),
             "btn-upload-print" => self.start_upload(host, true),
@@ -467,6 +468,67 @@ impl FrontendApp {
             &stats.bounds.min,
             &stats.bounds.max,
         );
+    }
+
+    /// Generates and displays the 4-layer hardware calibration test ready for download or upload.
+    pub fn load_calibration_test(&mut self, host: &mut impl FrontendHost) {
+        if self.slicing {
+            return;
+        }
+        self.reset_pose_inputs(host);
+        let profile = self.build_packaging_profile(host);
+        let settings = self.read_slice_settings(host);
+        match self.runtime.load_calibration_test(&profile, &settings) {
+            Ok(pkg) => {
+                self.mesh_loaded = false;
+                self.mesh_name = "calibration_test".into();
+                self.viewport.set_mesh_floats(host, &[]);
+                self.viewport.set_ghost_mesh(host, false);
+                host.dom_set_text(
+                    "hud-model",
+                    "Calibration Test · 5/10/20/35/50 mm/s · 0.1mm segs & 0.1/0.2mm raft",
+                );
+                host.dom_toggle_class("hud-model", "muted", false);
+
+                let total = self.runtime.layers.len();
+                self.sliced_layers = total;
+                let mut calib_settings = settings;
+                calib_settings.adhesion_type = AdhesionType::None;
+                self.sliced_settings = Some(calib_settings);
+
+                self.slice_include_travel = host.dom_get_checked("chk-show-travel");
+                let mut floats = Vec::new();
+                for layer in &self.runtime.layers {
+                    if layer.index == 0 {
+                        if let Some(s) = &self.sliced_settings {
+                            self.append_purge_line_floats(layer, s, &mut floats);
+                        }
+                    }
+                    layer.append_to_line_buffer_filtered(&mut floats, self.slice_include_travel);
+                }
+                self.viewport.set_toolpath_floats(host, &floats);
+
+                host.dom_set_attr("layer-slider", "min", "1");
+                host.dom_set_attr("layer-slider", "max", &total.max(1).to_string());
+                host.dom_set_value("layer-slider", &total.max(1).to_string());
+                host.dom_set_disabled("layer-slider", total == 0);
+                host.dom_set_text("layer-label", &format!("{total} / {total}"));
+                host.dom_set_text("hud-layers", &format!("Layers: {}", pkg.layers));
+                host.dom_set_text(
+                    "hud-filament",
+                    &format!("Filament: {:.1} mm", pkg.filament_mm),
+                );
+                host.dom_set_text(
+                    "hud-time",
+                    &format!("Est. Time: {}", format_duration(pkg.print_time_sec)),
+                );
+                self.sync_controls(host);
+                self.viewport.render_if_needed(host);
+            }
+            Err(err) => {
+                self.show_toast(host, &format!("Calibration generation error: {err}"), true, 3500);
+            }
+        }
     }
 
     fn reset_pose_inputs(&self, host: &mut impl FrontendHost) {
@@ -1684,6 +1746,7 @@ impl FrontendApp {
         });
 
         host.dom_set_disabled("btn-demo-cube", self.slicing);
+        host.dom_set_disabled("btn-calib-test", self.slicing);
         host.dom_set_disabled("btn-tilt-45", !self.mesh_loaded || self.slicing);
         host.dom_set_disabled("btn-reset-pose", !self.mesh_loaded || self.slicing);
         host.dom_set_disabled("btn-slice", !self.mesh_loaded || self.slicing);
@@ -1770,6 +1833,7 @@ impl FrontendApp {
             retract_length: self.selected_retract_length.max(0.0),
             retract_speed: 35.0,
             retract_min_travel: 1.5,
+            retract_min_extrusion: 0.25,
             z_hop,
             purge_line: true,
             adhesion_type,
@@ -1778,7 +1842,7 @@ impl FrontendApp {
             brim_width: 5.0,
             raft_layers: 3,
             raft_margin: 5.0,
-            raft_air_gap: 0.20,
+            raft_air_gap: 0.10,
             min_bed_contact_area: 64.0,
             support_type,
             support_placement,
@@ -1975,7 +2039,8 @@ mod tests {
         assert!(gx_text.contains(";PURGE_LINE"));
         assert!(gx_text.contains("\nM652\n"));
         assert!(!gx_text.contains("M651"));
-        assert!(gx_text.contains("G1 E-5.00000 F2100"));
+        assert!(gx_text.contains("G92 E5.00000\nG1 E0.00000 F2100"));
+        assert!(!gx_text.contains("E-"));
         assert!(gx_text.contains("G1 Z0.850 F1200"));
         for line in gx_text.lines().filter(|l| l.starts_with("G1 ") && l.contains(" Z")) {
             assert!(!line.contains(" X") && !line.contains(" Y"), "Z-hop must stay standalone: {line}");
@@ -2019,7 +2084,7 @@ mod tests {
             .iter()
             .any(|tp| tp.kind == gslicer_core::MoveKind::Skirt));
         assert_eq!(app.runtime.layers[3].index, 3);
-        assert!((app.runtime.layers[3].z - 2.2).abs() < 1.0e-6);
+        assert!((app.runtime.layers[3].z - 2.1).abs() < 1.0e-6);
         assert!(app.runtime.layers[3]
             .toolpaths
             .iter()
@@ -2047,13 +2112,22 @@ mod tests {
             app.on_frame(&mut host);
         }
         assert!(app.sliced_layers > 55);
-        assert!((app.runtime.layers[3].z - 2.2).abs() < 1.0e-6);
+        assert!((app.runtime.layers[3].z - 2.1).abs() < 1.0e-6);
 
         app.on_click(&mut host, "btn-reset-pose");
         assert_eq!(host.values.get("set-rot-x").map(String::as_str), Some("0"));
         assert_eq!(host.values.get("set-pos-x").map(String::as_str), Some("0"));
         let reset_bounds = app.runtime.mesh.as_ref().unwrap().bounds();
         assert!((reset_bounds.size().z - 20.0).abs() < 1.0e-6);
+
+        // Exercise 4-layer hardware Calibration Test button flow.
+        app.on_click(&mut host, "btn-calib-test");
+        assert_eq!(app.sliced_layers, 4);
+        assert_eq!(host.texts.get("hud-layers").map(String::as_str), Some("Layers: 4"));
+        assert_eq!(host.disabled.get("btn-download"), Some(&false));
+        let (calib_name, calib_bytes) = app.runtime.last_package.as_ref().unwrap();
+        assert!(calib_name.ends_with(".gx"));
+        assert_eq!(&calib_bytes[..12], b"xgcode 1.0\n\0");
     }
 
     #[test]

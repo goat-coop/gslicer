@@ -1,5 +1,6 @@
 //! Core geometry, STL parsing, slicing, G-code generation, and driver contracts.
 
+pub mod calibration;
 pub mod driver;
 pub mod gcode;
 pub mod geometry;
@@ -8,6 +9,7 @@ pub mod slicer;
 pub mod stl;
 pub mod support;
 
+pub use calibration::CalibrationPattern;
 pub use driver::{
     DiscoveredPrinter, DriverAction, DriverError, PrinterDriver, PrinterInfo, PrinterModelInfo,
     PrinterStatus,
