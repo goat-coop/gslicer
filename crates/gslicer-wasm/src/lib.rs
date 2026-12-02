@@ -1,0 +1,710 @@
+//! Zero-`wasm-bindgen` WebAssembly bridge exposing slicing, mesh buffers, packaging, and driver sessions.
+
+use std::collections::BTreeMap;
+use std::slice;
+use std::sync::{Mutex, OnceLock};
+
+use gslicer_core::{
+    DriverAction, GCodeEmitter, Mesh, PrinterProfile, SliceJob, SliceLayer, SliceSettings,
+    StlParser,
+};
+use gslicer_drivers::{DriverRegistry, FlashForgeOp, FlashForgeSession};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Deserialize)]
+#[serde(default)]
+pub struct MeshLoadOpts {
+    pub name: String,
+    pub size: f64,
+    pub bed_width: f64,
+    pub bed_depth: f64,
+    pub center_origin: bool,
+}
+
+impl Default for MeshLoadOpts {
+    fn default() -> Self {
+        Self {
+            name: "model".into(),
+            size: 20.0,
+            bed_width: 150.0,
+            bed_depth: 150.0,
+            center_origin: false,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct MeshBoundsSummary {
+    pub min: [f64; 3],
+    pub max: [f64; 3],
+}
+
+#[derive(Debug, Serialize)]
+pub struct MeshStats {
+    pub name: String,
+    pub triangle_count: usize,
+    pub bounds: MeshBoundsSummary,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateProfileRequest {
+    pub model_id: String,
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub host: String,
+    #[serde(default)]
+    pub port: u16,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SliceBeginResult {
+    pub total_layers: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SliceStepResult {
+    pub completed_layers: usize,
+    pub total_layers: usize,
+    pub finished: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ToolpathResult {
+    pub layer_count: usize,
+    pub vertex_count: usize,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PackageJobRequest {
+    pub profile: PrinterProfile,
+    pub settings: SliceSettings,
+    #[serde(default)]
+    pub filename: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PackageJobResult {
+    pub filename: String,
+    pub format: String,
+    pub byte_length: usize,
+    pub layers: usize,
+    pub filament_mm: f64,
+    pub print_time_sec: u32,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SessionCreateRequest {
+    pub driver_id: String,
+    pub op: String,
+    #[serde(default)]
+    pub filename: String,
+    #[serde(default)]
+    pub start_after: bool,
+}
+
+/// Stateful runtime backing the WASM linear-memory ABI (also directly testable in Rust).
+///
+/// ```
+/// use gslicer_core::{PrinterProfile, SliceSettings};
+/// use gslicer_wasm::{MeshLoadOpts, PackageJobRequest, SessionCreateRequest, WasmRuntime};
+///
+/// let mut rt = WasmRuntime::new();
+/// rt.list_models().unwrap();
+/// assert!(std::str::from_utf8(&rt.last_result).unwrap().contains("flashforge"));
+/// rt.load_demo_cube(&MeshLoadOpts { size: 15.0, ..Default::default() });
+/// let total = rt.slice_begin(&SliceSettings::default()).unwrap();
+/// assert!(total > 0);
+/// while !rt.slice_step(16).unwrap().finished {}
+/// let pkg = rt.package_job(PackageJobRequest {
+///     profile: PrinterProfile::default(),
+///     settings: SliceSettings::default(),
+///     filename: "cube".into(),
+/// }).unwrap();
+/// assert!(pkg.byte_length > 0);
+/// assert!(pkg.filename.ends_with(".gcode"));
+/// let handle = rt.session_create(SessionCreateRequest {
+///     driver_id: "flashforge".into(),
+///     op: "fetch_status".into(),
+///     filename: String::new(),
+///     start_after: false,
+/// }).unwrap();
+/// assert!(handle >= 1);
+/// ```
+pub struct WasmRuntime {
+    pub registry: DriverRegistry,
+    pub mesh: Option<Mesh>,
+    pub slice_job: Option<SliceJob>,
+    pub layers: Vec<SliceLayer>,
+    pub last_package: Option<(String, Vec<u8>)>,
+    pub sessions: BTreeMap<u32, FlashForgeSession>,
+    pub next_session_id: u32,
+    pub last_result: Vec<u8>,
+    pub last_binary: Vec<u8>,
+    pub last_error: Vec<u8>,
+}
+
+impl Default for WasmRuntime {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WasmRuntime {
+    /// Creates an isolated runtime with built-in drivers.
+    pub fn new() -> Self {
+        Self {
+            registry: DriverRegistry::with_builtin_drivers(),
+            mesh: None,
+            slice_job: None,
+            layers: Vec::new(),
+            last_package: None,
+            sessions: BTreeMap::new(),
+            next_session_id: 1,
+            last_result: Vec::new(),
+            last_binary: Vec::new(),
+            last_error: Vec::new(),
+        }
+    }
+
+    pub fn list_models(&mut self) -> Result<(), String> {
+        let models = self.registry.supported_models();
+        self.set_json_result(&models)
+    }
+
+    pub fn create_profile(&mut self, req: CreateProfileRequest) -> Result<PrinterProfile, String> {
+        let prof = self
+            .registry
+            .create_profile(&req.model_id, &req.id, &req.name, &req.host, req.port)
+            .map_err(|e| e.to_string())?;
+        self.set_json_result(&prof)?;
+        Ok(prof)
+    }
+
+    pub fn load_stl(&mut self, stl_bytes: &[u8], opts: &MeshLoadOpts) -> Result<MeshStats, String> {
+        let mut mesh = StlParser::parse_bytes(stl_bytes, &opts.name).map_err(|e| e.to_string())?;
+        mesh.center_on_bed_with_origin(opts.bed_width, opts.bed_depth, opts.center_origin);
+        self.store_mesh_and_buffers(mesh)
+    }
+
+    pub fn load_demo_cube(&mut self, opts: &MeshLoadOpts) -> MeshStats {
+        let size = if opts.size > 0.1 { opts.size } else { 20.0 };
+        let mut mesh = StlParser::build_unit_cube(size);
+        if !opts.name.trim().is_empty() {
+            mesh.name = opts.name.clone();
+        }
+        mesh.center_on_bed_with_origin(opts.bed_width, opts.bed_depth, opts.center_origin);
+        self.store_mesh_and_buffers(mesh).unwrap()
+    }
+
+    pub fn recenter_mesh(&mut self, opts: &MeshLoadOpts) -> Result<MeshStats, String> {
+        let mut mesh = self
+            .mesh
+            .take()
+            .ok_or_else(|| "No mesh loaded".to_string())?;
+        mesh.center_on_bed_with_origin(opts.bed_width, opts.bed_depth, opts.center_origin);
+        self.store_mesh_and_buffers(mesh)
+    }
+
+    pub fn slice_begin(&mut self, settings: &SliceSettings) -> Result<usize, String> {
+        if !settings.validate() {
+            return Err("Invalid slice settings".into());
+        }
+        let mesh = self
+            .mesh
+            .as_ref()
+            .ok_or_else(|| "No mesh loaded".to_string())?;
+        self.layers.clear();
+        let job = SliceJob::new(mesh, settings);
+        let total_layers = job.total_layers();
+        self.slice_job = Some(job);
+        self.set_json_result(&SliceBeginResult { total_layers })?;
+        Ok(total_layers)
+    }
+
+    pub fn slice_step(&mut self, max_layers: u32) -> Result<SliceStepResult, String> {
+        let job = self
+            .slice_job
+            .as_mut()
+            .ok_or_else(|| "No active slice job".to_string())?;
+        let completed_layers = job.step_layers(max_layers as usize);
+        let total_layers = job.total_layers();
+        let finished = job.is_finished();
+        if finished {
+            if let Some(done_job) = self.slice_job.take() {
+                self.layers = done_job.into_layers();
+            }
+        }
+        let res = SliceStepResult {
+            completed_layers,
+            total_layers,
+            finished,
+        };
+        self.set_json_result(&res)?;
+        Ok(res)
+    }
+
+    pub fn get_toolpath(&mut self, max_layer_idx: i32) -> Result<ToolpathResult, String> {
+        let slice_layers = if let Some(job) = &self.slice_job {
+            job.layers()
+        } else {
+            &self.layers
+        };
+        let limit = if max_layer_idx < 0 {
+            slice_layers.len()
+        } else {
+            ((max_layer_idx as usize) + 1).min(slice_layers.len())
+        };
+        let mut floats = Vec::new();
+        for layer in &slice_layers[..limit] {
+            layer.append_to_line_buffer(&mut floats);
+        }
+        let vertex_count = floats.len() / 6;
+        self.write_f32_binary(&floats);
+        let res = ToolpathResult {
+            layer_count: limit,
+            vertex_count,
+        };
+        self.set_json_result(&res)?;
+        Ok(res)
+    }
+
+    pub fn package_job(&mut self, req: PackageJobRequest) -> Result<PackageJobResult, String> {
+        if self.layers.is_empty() {
+            return Err("Slice model before packaging".into());
+        }
+        let gcode = GCodeEmitter::emit(&self.layers, &req.profile, &req.settings);
+        let filament_mm = GCodeEmitter::estimate_filament_mm(&gcode);
+        let print_time_sec = GCodeEmitter::estimate_print_time_sec(&self.layers, &req.settings);
+        let payload = self
+            .registry
+            .package_payload(
+                &self.layers,
+                &gcode,
+                &req.profile,
+                &req.settings,
+                self.mesh.as_ref(),
+            )
+            .map_err(|e| e.to_string())?;
+
+        let raw_name = if req.filename.trim().is_empty() {
+            self.mesh
+                .as_ref()
+                .map(|m| m.name.as_str())
+                .unwrap_or("print")
+        } else {
+            req.filename.as_str()
+        };
+        let filename = if let Some(drv) = self.registry.find_driver_for_profile(&req.profile) {
+            drv.sanitize_remote_filename(raw_name, &req.profile)
+        } else {
+            format!("{raw_name}{}", req.profile.file_extension())
+        };
+
+        let byte_length = payload.len();
+        self.last_binary = payload.clone();
+        self.last_package = Some((filename.clone(), payload));
+
+        let res = PackageJobResult {
+            filename,
+            format: req.profile.output_format.clone(),
+            byte_length,
+            layers: self.layers.len(),
+            filament_mm,
+            print_time_sec,
+        };
+        self.set_json_result(&res)?;
+        Ok(res)
+    }
+
+    pub fn session_create(&mut self, req: SessionCreateRequest) -> Result<u32, String> {
+        if !req.driver_id.eq_ignore_ascii_case("flashforge") {
+            return Err(format!("Driver '{}' has no TCP session support", req.driver_id));
+        }
+        let op = match req.op.as_str() {
+            "fetch_info" => FlashForgeOp::FetchInfo,
+            "fetch_status" => FlashForgeOp::FetchStatus,
+            "list_files" => FlashForgeOp::ListFiles,
+            "upload_last_package" => {
+                let (pkg_name, data) = self
+                    .last_package
+                    .clone()
+                    .ok_or_else(|| "No packaged job available".to_string())?;
+                let filename = if req.filename.trim().is_empty() {
+                    pkg_name
+                } else {
+                    req.filename
+                };
+                FlashForgeOp::Upload {
+                    filename,
+                    data,
+                    start_after: req.start_after,
+                }
+            }
+            "start_print" => FlashForgeOp::StartPrint {
+                filename: req.filename,
+            },
+            "pause" => FlashForgeOp::Pause,
+            "resume" => FlashForgeOp::Resume,
+            "cancel" => FlashForgeOp::Cancel,
+            other => return Err(format!("Unknown session operation: {other}")),
+        };
+        let id = self.next_session_id;
+        self.next_session_id += 1;
+        self.sessions.insert(id, FlashForgeSession::new(op));
+        Ok(id)
+    }
+
+    pub fn session_feed(&mut self, handle: u32, bytes: &[u8]) -> Result<(), String> {
+        let session = self
+            .sessions
+            .get_mut(&handle)
+            .ok_or_else(|| format!("Unknown session handle {handle}"))?;
+        session.feed(bytes);
+        Ok(())
+    }
+
+    pub fn session_poll(&mut self, handle: u32) -> Result<DriverAction, String> {
+        let session = self
+            .sessions
+            .get_mut(&handle)
+            .ok_or_else(|| format!("Unknown session handle {handle}"))?;
+        let action = session.poll();
+        if let DriverAction::SendBytes { ref bytes, .. } = action {
+            self.last_binary = bytes.clone();
+        } else {
+            self.last_binary.clear();
+        }
+        self.set_json_result(&action)?;
+        Ok(action)
+    }
+
+    pub fn session_close(&mut self, handle: u32) {
+        self.sessions.remove(&handle);
+    }
+
+    fn store_mesh_and_buffers(&mut self, mesh: Mesh) -> Result<MeshStats, String> {
+        let floats = mesh.to_vertex_normal_buffer();
+        self.write_f32_binary(&floats);
+        let b = mesh.bounds();
+        let stats = MeshStats {
+            name: mesh.name.clone(),
+            triangle_count: mesh.triangle_count(),
+            bounds: MeshBoundsSummary {
+                min: [b.min.x, b.min.y, b.min.z],
+                max: [b.max.x, b.max.y, b.max.z],
+            },
+        };
+        self.mesh = Some(mesh);
+        self.layers.clear();
+        self.slice_job = None;
+        self.set_json_result(&stats)?;
+        Ok(stats)
+    }
+
+    fn write_f32_binary(&mut self, floats: &[f32]) {
+        self.last_binary.clear();
+        self.last_binary.reserve(floats.len() * 4);
+        for &v in floats {
+            self.last_binary.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+
+    fn set_json_result<T: Serialize>(&mut self, val: &T) -> Result<(), String> {
+        self.last_result = serde_json::to_vec(val).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    fn set_error(&mut self, msg: &str) -> i32 {
+        self.last_error = msg.as_bytes().to_vec();
+        -1
+    }
+}
+
+static RUNTIME: OnceLock<Mutex<WasmRuntime>> = OnceLock::new();
+
+fn runtime() -> &'static Mutex<WasmRuntime> {
+    RUNTIME.get_or_init(|| Mutex::new(WasmRuntime::new()))
+}
+
+unsafe fn read_bytes<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
+    if ptr.is_null() || len == 0 {
+        &[]
+    } else {
+        slice::from_raw_parts(ptr, len)
+    }
+}
+
+fn with_rt<F>(f: F) -> i32
+where
+    F: FnOnce(&mut WasmRuntime) -> Result<i32, String>,
+{
+    let mut rt = runtime().lock().unwrap();
+    rt.last_error.clear();
+    match f(&mut rt) {
+        Ok(code) => code,
+        Err(msg) => rt.set_error(&msg),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn gslicer_alloc(len: usize) -> *mut u8 {
+    let mut buf = Vec::<u8>::with_capacity(len.max(1));
+    let ptr = buf.as_mut_ptr();
+    std::mem::forget(buf);
+    ptr
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn gslicer_dealloc(ptr: *mut u8, len: usize) {
+    if !ptr.is_null() && len > 0 {
+        drop(Vec::from_raw_parts(ptr, 0, len));
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn gslicer_result_ptr() -> *const u8 {
+    let rt = runtime().lock().unwrap();
+    rt.last_result.as_ptr()
+}
+
+#[no_mangle]
+pub extern "C" fn gslicer_result_len() -> usize {
+    let rt = runtime().lock().unwrap();
+    rt.last_result.len()
+}
+
+#[no_mangle]
+pub extern "C" fn gslicer_binary_ptr() -> *const u8 {
+    let rt = runtime().lock().unwrap();
+    rt.last_binary.as_ptr()
+}
+
+#[no_mangle]
+pub extern "C" fn gslicer_binary_len() -> usize {
+    let rt = runtime().lock().unwrap();
+    rt.last_binary.len()
+}
+
+#[no_mangle]
+pub extern "C" fn gslicer_error_ptr() -> *const u8 {
+    let rt = runtime().lock().unwrap();
+    rt.last_error.as_ptr()
+}
+
+#[no_mangle]
+pub extern "C" fn gslicer_error_len() -> usize {
+    let rt = runtime().lock().unwrap();
+    rt.last_error.len()
+}
+
+#[no_mangle]
+pub extern "C" fn gslicer_list_models() -> i32 {
+    with_rt(|rt| {
+        rt.list_models()?;
+        Ok(0)
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn gslicer_create_profile(req_ptr: *const u8, req_len: usize) -> i32 {
+    let bytes = read_bytes(req_ptr, req_len);
+    with_rt(|rt| {
+        let req: CreateProfileRequest =
+            serde_json::from_slice(bytes).map_err(|e| format!("Bad profile request: {e}"))?;
+        rt.create_profile(req)?;
+        Ok(0)
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn gslicer_load_stl(
+    stl_ptr: *const u8,
+    stl_len: usize,
+    opts_ptr: *const u8,
+    opts_len: usize,
+) -> i32 {
+    let stl_bytes = read_bytes(stl_ptr, stl_len);
+    let opts_bytes = read_bytes(opts_ptr, opts_len);
+    with_rt(|rt| {
+        let opts: MeshLoadOpts = if opts_bytes.is_empty() {
+            MeshLoadOpts::default()
+        } else {
+            serde_json::from_slice(opts_bytes).map_err(|e| format!("Bad load options: {e}"))?
+        };
+        rt.load_stl(stl_bytes, &opts)?;
+        Ok(0)
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn gslicer_load_demo_cube(opts_ptr: *const u8, opts_len: usize) -> i32 {
+    let opts_bytes = read_bytes(opts_ptr, opts_len);
+    with_rt(|rt| {
+        let opts: MeshLoadOpts = if opts_bytes.is_empty() {
+            MeshLoadOpts::default()
+        } else {
+            serde_json::from_slice(opts_bytes).map_err(|e| format!("Bad cube options: {e}"))?
+        };
+        rt.load_demo_cube(&opts);
+        Ok(0)
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn gslicer_recenter_mesh(opts_ptr: *const u8, opts_len: usize) -> i32 {
+    let opts_bytes = read_bytes(opts_ptr, opts_len);
+    with_rt(|rt| {
+        let opts: MeshLoadOpts = if opts_bytes.is_empty() {
+            MeshLoadOpts::default()
+        } else {
+            serde_json::from_slice(opts_bytes).map_err(|e| format!("Bad recenter options: {e}"))?
+        };
+        rt.recenter_mesh(&opts)?;
+        Ok(0)
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn gslicer_slice_begin(settings_ptr: *const u8, settings_len: usize) -> i32 {
+    let bytes = read_bytes(settings_ptr, settings_len);
+    with_rt(|rt| {
+        let settings: SliceSettings = if bytes.is_empty() {
+            SliceSettings::default()
+        } else {
+            serde_json::from_slice(bytes).map_err(|e| format!("Bad slice settings: {e}"))?
+        };
+        rt.slice_begin(&settings)?;
+        Ok(0)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn gslicer_slice_step(max_layers: u32) -> i32 {
+    with_rt(|rt| {
+        rt.slice_step(max_layers)?;
+        Ok(0)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn gslicer_get_toolpath(max_layer_idx: i32) -> i32 {
+    with_rt(|rt| {
+        rt.get_toolpath(max_layer_idx)?;
+        Ok(0)
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn gslicer_package_job(req_ptr: *const u8, req_len: usize) -> i32 {
+    let bytes = read_bytes(req_ptr, req_len);
+    with_rt(|rt| {
+        let req: PackageJobRequest =
+            serde_json::from_slice(bytes).map_err(|e| format!("Bad package request: {e}"))?;
+        rt.package_job(req)?;
+        Ok(0)
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn gslicer_session_create(req_ptr: *const u8, req_len: usize) -> i32 {
+    let bytes = read_bytes(req_ptr, req_len);
+    with_rt(|rt| {
+        let req: SessionCreateRequest =
+            serde_json::from_slice(bytes).map_err(|e| format!("Bad session request: {e}"))?;
+        let handle = rt.session_create(req)?;
+        Ok(handle as i32)
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn gslicer_session_feed(
+    handle: u32,
+    data_ptr: *const u8,
+    data_len: usize,
+) -> i32 {
+    let bytes = read_bytes(data_ptr, data_len);
+    with_rt(|rt| {
+        rt.session_feed(handle, bytes)?;
+        Ok(0)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn gslicer_session_poll(handle: u32) -> i32 {
+    with_rt(|rt| {
+        rt.session_poll(handle)?;
+        Ok(0)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn gslicer_session_close(handle: u32) {
+    let mut rt = runtime().lock().unwrap();
+    rt.session_close(handle);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gslicer_drivers::FlashForge;
+
+    #[test]
+    fn full_wasm_runtime_lifecycle_and_gx_upload_session() {
+        let mut rt = WasmRuntime::new();
+        let prof = rt
+            .create_profile(CreateProfileRequest {
+                model_id: "flashforge-adventurer-3-lite".into(),
+                id: "ff1".into(),
+                name: "Lab Adv3".into(),
+                host: "192.168.1.50".into(),
+                port: 8899,
+            })
+            .unwrap();
+
+        let stats = rt.load_demo_cube(&MeshLoadOpts {
+            name: "demo_cube".into(),
+            size: 20.0,
+            bed_width: prof.bed_width,
+            bed_depth: prof.bed_depth,
+            center_origin: prof.uses_center_origin(),
+        });
+        assert_eq!(stats.triangle_count, 12);
+        assert_eq!(rt.last_binary.len(), 12 * 18 * 4);
+
+        let mut settings = SliceSettings::default();
+        settings.layer_height = 0.5;
+        settings.first_layer_height = 0.5;
+        assert_eq!(rt.slice_begin(&settings).unwrap(), 40);
+        while !rt.slice_step(15).unwrap().finished {}
+        let tp = rt.get_toolpath(5).unwrap();
+        assert_eq!(tp.layer_count, 6);
+        assert!(tp.vertex_count > 0);
+
+        let pkg = rt
+            .package_job(PackageJobRequest {
+                profile: prof,
+                settings,
+                filename: "demo_cube".into(),
+            })
+            .unwrap();
+        assert_eq!(pkg.filename, "demo_cube.gx");
+        assert!(pkg.byte_length > FlashForge::GX_GCODE_OFFSET);
+        assert_eq!(&rt.last_binary[..12], b"xgcode 1.0\n\0");
+
+        let handle = rt
+            .session_create(SessionCreateRequest {
+                driver_id: "flashforge".into(),
+                op: "upload_last_package".into(),
+                filename: String::new(),
+                start_after: true,
+            })
+            .unwrap();
+        assert!(matches!(rt.session_poll(handle).unwrap(), DriverAction::SendBytes { .. }));
+        rt.session_feed(handle, b"Control Success V2.1.\nok\n").unwrap();
+        assert!(matches!(rt.session_poll(handle).unwrap(), DriverAction::SendBytes { .. }));
+        rt.session_close(handle);
+    }
+}

@@ -1,0 +1,148 @@
+//! Native headless CLI for GSlicer (`--list-drivers`, `--slice`).
+
+use std::env;
+use std::fs;
+use std::path::Path;
+use std::process;
+
+use gslicer_core::{GCodeEmitter, PrinterProfile, SliceSettings, Slicer, StlParser};
+use gslicer_drivers::DriverRegistry;
+
+fn print_usage() {
+    println!("GSlicer CLI 0.1.0");
+    println!("Usage:");
+    println!("  gslicer-cli --list-drivers");
+    println!("  gslicer-cli --slice <input.stl> [-o <output.gcode|output.gx>] [options]");
+    println!();
+    println!("Options:");
+    println!("  -h, --help                 Show this help message");
+    println!("  -V, --version              Show version");
+    println!("  --list-drivers             List built-in printer drivers and models");
+    println!("  --slice <input.stl>        Slice STL file");
+    println!("  -o <output>                Output path");
+    println!("  --printer <model>          Printer model ID (default: reprap-generic)");
+    println!("  --layer-height <mm>        Layer height in mm (default: 0.2)");
+    println!("  --infill <pct>             Infill percent 0-100 (default: 20)");
+    println!("  --perimeters <n>           Perimeter count >= 1 (default: 2)");
+}
+
+fn run(args: &[String]) -> Result<(), String> {
+    if args.len() <= 1 {
+        print_usage();
+        return Ok(());
+    }
+
+    let registry = DriverRegistry::with_builtin_drivers();
+    let mut slice_input: Option<String> = None;
+    let mut output_path: Option<String> = None;
+    let mut printer_model = "reprap-generic".to_string();
+    let mut settings = SliceSettings::default();
+    let mut list_drivers = false;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                print_usage();
+                return Ok(());
+            }
+            "-V" | "--version" => {
+                println!("gslicer-cli 0.1.0");
+                return Ok(());
+            }
+            "--list-drivers" => {
+                list_drivers = true;
+            }
+            "--slice" => {
+                i += 1;
+                slice_input = Some(args.get(i).ok_or("Missing value for --slice")?.clone());
+            }
+            "-o" => {
+                i += 1;
+                output_path = Some(args.get(i).ok_or("Missing value for -o")?.clone());
+            }
+            "--printer" => {
+                i += 1;
+                printer_model = args.get(i).ok_or("Missing value for --printer")?.clone();
+            }
+            "--layer-height" => {
+                i += 1;
+                let raw = args.get(i).ok_or("Missing value for --layer-height")?;
+                let v: f64 = raw.parse().map_err(|_| format!("Invalid layer height: {raw}"))?;
+                settings.layer_height = v;
+                settings.first_layer_height = v;
+            }
+            "--infill" => {
+                i += 1;
+                let raw = args.get(i).ok_or("Missing value for --infill")?;
+                settings.infill_percent = raw.parse().map_err(|_| format!("Invalid infill: {raw}"))?;
+            }
+            "--perimeters" => {
+                i += 1;
+                let raw = args.get(i).ok_or("Missing value for --perimeters")?;
+                settings.perimeters =
+                    raw.parse().map_err(|_| format!("Invalid perimeters: {raw}"))?;
+            }
+            unknown => return Err(format!("Unknown argument: {unknown}")),
+        }
+        i += 1;
+    }
+
+    if list_drivers {
+        for d in registry.drivers() {
+            println!("{} ({}) v{}", d.driver_id(), d.display_name(), d.version());
+            for m in d.supported_models() {
+                println!("  - {}: {}", m.model_id, m.display_name);
+            }
+        }
+        return Ok(());
+    }
+
+    let Some(input) = slice_input else {
+        print_usage();
+        return Ok(());
+    };
+
+    if !settings.validate() {
+        return Err("Invalid slice settings".into());
+    }
+
+    let profile: PrinterProfile = registry
+        .create_profile(&printer_model, &printer_model, &printer_model, "", 0)
+        .map_err(|e| e.to_string())?;
+    let mut mesh = StlParser::load_file(&input).map_err(|e| e.to_string())?;
+    mesh.center_on_bed_with_origin(
+        profile.bed_width,
+        profile.bed_depth,
+        profile.uses_center_origin(),
+    );
+    let layers = Slicer::slice_mesh(&mesh, &settings);
+    let gcode = GCodeEmitter::emit(&layers, &profile, &settings);
+    let payload = registry
+        .package_payload(&layers, &gcode, &profile, &settings, Some(&mesh))
+        .map_err(|e| e.to_string())?;
+
+    let out = output_path.unwrap_or_else(|| {
+        let stem = Path::new(&input)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("output");
+        format!("{stem}{}", profile.file_extension())
+    });
+    fs::write(&out, &payload).map_err(|e| format!("Failed to write '{out}': {e}"))?;
+    println!(
+        "Sliced {} layers -> {} ({} bytes)",
+        layers.len(),
+        out,
+        payload.len()
+    );
+    Ok(())
+}
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    if let Err(err) = run(&args) {
+        eprintln!("Error: {err}");
+        process::exit(1);
+    }
+}

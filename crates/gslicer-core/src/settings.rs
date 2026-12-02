@@ -1,0 +1,373 @@
+//! Printer hardware profiles and slicing parameters.
+
+use std::f64::consts::PI;
+
+use serde::{Deserialize, Serialize};
+
+/// Coordinate origin convention for a printer build plate.
+///
+/// ```
+/// use gslicer_core::OriginMode;
+/// assert_ne!(OriginMode::Corner, OriginMode::Center);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OriginMode {
+    #[default]
+    Corner,
+    Center,
+}
+
+impl OriginMode {
+    /// Serializes `OriginMode` to `"corner"` or `"center"`.
+    ///
+    /// ```
+    /// use gslicer_core::OriginMode;
+    /// assert_eq!(OriginMode::Center.as_str(), "center");
+    /// assert_eq!(OriginMode::from_str_lossy("CENTER"), OriginMode::Center);
+    /// assert_eq!(OriginMode::from_str_lossy("corner"), OriginMode::Corner);
+    /// ```
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Corner => "corner",
+            Self::Center => "center",
+        }
+    }
+
+    /// Parses `OriginMode` from a string, defaulting to `Corner`.
+    pub fn from_str_lossy(raw: &str) -> Self {
+        if raw.trim().eq_ignore_ascii_case("center") {
+            Self::Center
+        } else {
+            Self::Corner
+        }
+    }
+}
+
+/// Printer hardware profile and start/end G-code templates.
+///
+/// Dialect, output format, and transport identifiers are open strings so
+/// drivers can define formats and protocols without modifying core types.
+///
+/// ```
+/// use gslicer_core::{OriginMode, PrinterProfile};
+/// let p = PrinterProfile::default();
+/// assert_eq!(p.name, "RepRapFirmware DIY");
+/// assert_eq!(p.bed_width, 150.0);
+/// assert_eq!(p.origin_mode, OriginMode::Corner);
+/// assert_eq!(p.dialect, "reprap");
+/// assert_eq!(p.output_format, "gcode");
+/// assert_eq!(p.transport, "none");
+/// assert!(!p.use_g1_for_travel);
+/// assert!(p.validate());
+/// ```
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PrinterProfile {
+    pub id: String,
+    pub name: String,
+    pub model: String,
+    pub driver_id: String,
+    pub bed_width: f64,
+    pub bed_depth: f64,
+    pub bed_height: f64,
+    pub origin_mode: OriginMode,
+    pub use_g1_for_travel: bool,
+    pub dialect: String,
+    pub output_format: String,
+    pub transport: String,
+    pub host: String,
+    pub port: u16,
+    pub nozzle_diameter: f64,
+    pub filament_diameter: f64,
+    pub hotend_temp: i32,
+    pub bed_temp: i32,
+    pub max_hotend_temp: i32,
+    pub max_bed_temp: i32,
+    pub start_gcode: String,
+    pub end_gcode: String,
+}
+
+impl Default for PrinterProfile {
+    fn default() -> Self {
+        Self {
+            id: "reprap-diy".into(),
+            name: "RepRapFirmware DIY".into(),
+            model: "reprap-generic".into(),
+            driver_id: "reprap".into(),
+            bed_width: 150.0,
+            bed_depth: 150.0,
+            bed_height: 150.0,
+            origin_mode: OriginMode::Corner,
+            use_g1_for_travel: false,
+            dialect: "reprap".into(),
+            output_format: "gcode".into(),
+            transport: "none".into(),
+            host: String::new(),
+            port: 0,
+            nozzle_diameter: 0.4,
+            filament_diameter: 1.75,
+            hotend_temp: 205,
+            bed_temp: 60,
+            max_hotend_temp: 300,
+            max_bed_temp: 120,
+            start_gcode: "G21 ; mm\nG90 ; absolute positioning\nM83 ; relative extruder\nG28 ; home all axes\nM140 S{bed_temp}\nM104 S{hotend_temp}\nM190 S{bed_temp}\nM109 S{hotend_temp}\nG92 E0\n".into(),
+            end_gcode: "M104 S0\nM140 S0\nG91\nG1 Z5 F600\nG90\nG1 X0 Y{bed_depth} F3000\nM84\n".into(),
+        }
+    }
+}
+
+impl PrinterProfile {
+    /// Returns true when all physical dimensions and temperatures are valid.
+    ///
+    /// ```
+    /// use gslicer_core::PrinterProfile;
+    /// let mut p = PrinterProfile::default();
+    /// assert!(p.validate());
+    /// p.bed_width = 0.0;
+    /// assert!(!p.validate());
+    /// p.bed_width = 150.0;
+    /// p.hotend_temp = 350;
+    /// assert!(!p.validate());
+    /// ```
+    pub fn validate(&self) -> bool {
+        if self.bed_width <= 0.0 || self.bed_depth <= 0.0 || self.bed_height <= 0.0 {
+            return false;
+        }
+        if self.nozzle_diameter <= 0.0 || self.filament_diameter <= 0.0 {
+            return false;
+        }
+        if self.max_hotend_temp < 0 || self.max_bed_temp < 0 {
+            return false;
+        }
+        if self.hotend_temp < 0 || self.bed_temp < 0 {
+            return false;
+        }
+        if self.hotend_temp > self.max_hotend_temp || self.bed_temp > self.max_bed_temp {
+            return false;
+        }
+        true
+    }
+
+    /// Returns true when coordinate `(0, 0)` lies at the center of the bed.
+    ///
+    /// ```
+    /// use gslicer_core::{OriginMode, PrinterProfile};
+    /// let mut p = PrinterProfile::default();
+    /// assert!(!p.uses_center_origin());
+    /// p.origin_mode = OriginMode::Center;
+    /// assert!(p.uses_center_origin());
+    /// ```
+    pub fn uses_center_origin(&self) -> bool {
+        self.origin_mode == OriginMode::Center
+    }
+
+    /// Returns the preferred output file extension (e.g. `".gcode"` or `".gx"`).
+    ///
+    /// ```
+    /// use gslicer_core::PrinterProfile;
+    /// let mut p = PrinterProfile::default();
+    /// assert_eq!(p.file_extension(), ".gcode");
+    /// p.output_format = "gx".into();
+    /// assert_eq!(p.file_extension(), ".gx");
+    /// p.output_format = ".3mf".into();
+    /// assert_eq!(p.file_extension(), ".3mf");
+    /// ```
+    pub fn file_extension(&self) -> String {
+        let fmt = self.output_format.trim().to_ascii_lowercase();
+        if fmt.is_empty() || fmt == "gcode" {
+            ".gcode".into()
+        } else if fmt.starts_with('.') {
+            fmt
+        } else {
+            format!(".{fmt}")
+        }
+    }
+
+    /// Returns true when a network transport, non-empty host, and non-zero port are configured.
+    ///
+    /// ```
+    /// use gslicer_core::PrinterProfile;
+    /// let mut p = PrinterProfile::default();
+    /// assert!(!p.has_network());
+    /// p.transport = "flashforge-tcp".into();
+    /// p.host = "192.168.1.50".into();
+    /// p.port = 8899;
+    /// assert!(p.has_network());
+    /// ```
+    pub fn has_network(&self) -> bool {
+        let tr = self.transport.trim().to_ascii_lowercase();
+        !tr.is_empty() && tr != "none" && !self.host.trim().is_empty() && self.port > 0
+    }
+
+    /// Formats `start_gcode` by substituting bed and temperature placeholders.
+    ///
+    /// ```
+    /// use gslicer_core::PrinterProfile;
+    /// let mut p = PrinterProfile::default();
+    /// p.hotend_temp = 210;
+    /// p.bed_temp = 65;
+    /// let g = p.format_start_gcode();
+    /// assert!(g.contains("M104 S210"));
+    /// assert!(g.contains("M140 S65"));
+    /// p.start_gcode = "W={bed_width} D={bed_depth}".into();
+    /// p.bed_width = 200.5;
+    /// p.bed_depth = 180.0;
+    /// assert_eq!(p.format_start_gcode(), "W=200.5 D=180.0");
+    /// ```
+    pub fn format_start_gcode(&self) -> String {
+        self.format_start_gcode_with_bounds(0.0, 0.0, 0.0)
+    }
+
+    /// Formats `start_gcode` substituting bed, temperature, and bounding-box placeholders.
+    ///
+    /// ```
+    /// use gslicer_core::PrinterProfile;
+    /// let mut p = PrinterProfile::default();
+    /// p.start_gcode = "M118 X{bound_x} Y{bound_y} Z{bound_z} T0".into();
+    /// assert_eq!(
+    ///     p.format_start_gcode_with_bounds(12.5, 25.0, 10.25),
+    ///     "M118 X12.50 Y25.00 Z10.25 T0"
+    /// );
+    /// ```
+    pub fn format_start_gcode_with_bounds(
+        &self,
+        bound_x: f64,
+        bound_y: f64,
+        bound_z: f64,
+    ) -> String {
+        self.format_template(&self.start_gcode)
+            .replace("{bound_x}", &format!("{bound_x:.2}"))
+            .replace("{bound_y}", &format!("{bound_y:.2}"))
+            .replace("{bound_z}", &format!("{bound_z:.2}"))
+    }
+
+    /// Formats `end_gcode` by substituting bed and temperature placeholders.
+    ///
+    /// ```
+    /// use gslicer_core::PrinterProfile;
+    /// let mut p = PrinterProfile::default();
+    /// p.bed_depth = 175.5;
+    /// let g = p.format_end_gcode();
+    /// assert!(g.contains("G1 X0 Y175.5 F3000"));
+    /// ```
+    pub fn format_end_gcode(&self) -> String {
+        self.format_template(&self.end_gcode)
+    }
+
+    fn format_template(&self, template: &str) -> String {
+        template
+            .replace("{bed_temp}", &self.bed_temp.to_string())
+            .replace("{hotend_temp}", &self.hotend_temp.to_string())
+            .replace("{bed_width}", &format!("{:.1}", self.bed_width))
+            .replace("{bed_depth}", &format!("{:.1}", self.bed_depth))
+    }
+}
+
+/// Slicing parameters controlling layer height, perimeters, infill, speed, and retraction.
+///
+/// ```
+/// use gslicer_core::SliceSettings;
+/// let s = SliceSettings::default();
+/// assert_eq!(s.layer_height, 0.2);
+/// assert_eq!(s.perimeters, 2);
+/// assert_eq!(s.infill_percent, 20);
+/// assert!(s.validate());
+/// ```
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SliceSettings {
+    pub layer_height: f64,
+    pub first_layer_height: f64,
+    pub perimeters: u32,
+    pub infill_percent: u32,
+    pub print_speed: f64,
+    pub travel_speed: f64,
+    pub extrusion_width: f64,
+    pub retract_length: f64,
+    pub retract_speed: f64,
+}
+
+impl Default for SliceSettings {
+    fn default() -> Self {
+        Self {
+            layer_height: 0.2,
+            first_layer_height: 0.2,
+            perimeters: 2,
+            infill_percent: 20,
+            print_speed: 50.0,
+            travel_speed: 120.0,
+            extrusion_width: 0.42,
+            retract_length: 0.8,
+            retract_speed: 35.0,
+        }
+    }
+}
+
+impl SliceSettings {
+    /// Returns true when all slicing parameters are within valid ranges.
+    ///
+    /// ```
+    /// use gslicer_core::SliceSettings;
+    /// let mut s = SliceSettings::default();
+    /// assert!(s.validate());
+    /// s.infill_percent = 101;
+    /// assert!(!s.validate());
+    /// s.infill_percent = 20;
+    /// s.perimeters = 0;
+    /// assert!(!s.validate());
+    /// ```
+    pub fn validate(&self) -> bool {
+        if self.layer_height <= 0.0 || self.first_layer_height <= 0.0 {
+            return false;
+        }
+        if self.perimeters < 1 || self.infill_percent > 100 {
+            return false;
+        }
+        if self.print_speed <= 0.0 || self.travel_speed <= 0.0 {
+            return false;
+        }
+        if self.extrusion_width <= 0.0 || self.retract_length < 0.0 || self.retract_speed <= 0.0 {
+            return false;
+        }
+        true
+    }
+
+    /// Computes filament extrusion length per millimeter of nozzle travel.
+    ///
+    /// ```
+    /// use gslicer_core::SliceSettings;
+    /// use std::f64::consts::PI;
+    /// let s = SliceSettings::default();
+    /// assert_eq!(s.extrusion_per_mm(0.0, 1.75), 0.0);
+    /// let e = s.extrusion_per_mm(0.2, 1.75);
+    /// let r = 1.75 / 2.0;
+    /// let expected = (0.42 * 0.2) / (PI * r * r);
+    /// assert!((e - expected).abs() < 1.0e-12);
+    /// ```
+    pub fn extrusion_per_mm(&self, layer_h: f64, filament_diameter: f64) -> f64 {
+        if layer_h <= 0.0 || filament_diameter <= 0.0 {
+            return 0.0;
+        }
+        let r = filament_diameter * 0.5;
+        (self.extrusion_width * layer_h) / (PI * r * r)
+    }
+
+    /// Computes center-to-center infill line spacing in millimeters.
+    ///
+    /// ```
+    /// use gslicer_core::SliceSettings;
+    /// let mut s = SliceSettings::default();
+    /// assert!((s.infill_spacing() - 2.1).abs() < 1.0e-12);
+    /// s.infill_percent = 0;
+    /// assert_eq!(s.infill_spacing(), 0.0);
+    /// s.infill_percent = 100;
+    /// assert!((s.infill_spacing() - 0.42).abs() < 1.0e-12);
+    /// ```
+    pub fn infill_spacing(&self) -> f64 {
+        if self.infill_percent == 0 {
+            return 0.0;
+        }
+        self.extrusion_width * 100.0 / (self.infill_percent as f64)
+    }
+}

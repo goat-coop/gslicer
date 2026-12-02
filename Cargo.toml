@@ -1,0 +1,9 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/gslicer-core",
+    "crates/gslicer-drivers",
+    "crates/gslicer-wasm",
+    "crates/gslicer-cli",
+]
+exclude = ["gslicer-proxy"]

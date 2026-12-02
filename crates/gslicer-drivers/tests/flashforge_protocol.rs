@@ -1,0 +1,175 @@
+use gslicer_core::{DriverAction, GCodeEmitter, SliceSettings, Slicer, StlParser};
+use gslicer_drivers::{DriverRegistry, FlashForge, FlashForgeOp, FlashForgeSession};
+
+#[test]
+fn package_gx_from_sliced_cube() {
+    let reg = DriverRegistry::with_builtin_drivers();
+    let profile = reg
+        .create_profile(
+            "flashforge-adventurer-3-lite",
+            "ff-lab",
+            "Lab Adv3",
+            "192.168.1.50",
+            8899,
+        )
+        .unwrap();
+    let mut cube = StlParser::build_unit_cube(20.0);
+    cube.center_on_bed_with_origin(profile.bed_width, profile.bed_depth, profile.uses_center_origin());
+    let settings = SliceSettings::default();
+    let layers = Slicer::slice_mesh(&cube, &settings);
+    let gcode = GCodeEmitter::emit(&layers, &profile, &settings);
+    let gx = reg
+        .package_payload(&layers, &gcode, &profile, &settings, Some(&cube))
+        .unwrap();
+
+    assert!(gx.len() > FlashForge::GX_GCODE_OFFSET);
+    assert_eq!(&gx[..12], b"xgcode 1.0\n\0");
+    let meta = FlashForge::parse_gx_header(&gx).unwrap();
+    assert_eq!(meta.bed_temp, 60);
+    assert_eq!(meta.right_temp, 205);
+    assert!(FlashForge::extract_gx_gcode(&gx).unwrap().contains("M132 X Y Z A B"));
+}
+
+#[test]
+fn sans_io_v21_raw_upload_and_start_print() {
+    let payload = vec![b'G'; 20_000];
+    let mut session = FlashForgeSession::new(FlashForgeOp::Upload {
+        filename: "My Test Cube.stl".into(),
+        data: payload.clone(),
+        start_after: true,
+    });
+
+    // ~M601 S1
+    match session.poll() {
+        DriverAction::SendBytes { bytes, .. } => assert_eq!(bytes, b"~M601 S1\r\n"),
+        other => panic!("expected M601, got {other:?}"),
+    }
+    assert_eq!(session.poll(), DriverAction::NeedInput);
+    session.feed(b"CMD M601 Received.\nControl Success V2.1.\nok\n");
+
+    // ~M28
+    match session.poll() {
+        DriverAction::SendBytes { bytes, .. } => {
+            assert_eq!(String::from_utf8_lossy(&bytes), "~M28 20000 0:/user/My_Test_Cube.gx\r\n");
+        }
+        other => panic!("expected M28, got {other:?}"),
+    }
+    session.feed(b"CMD M28 Received.\nok\n");
+
+    // Two raw chunks: 16384 + 3616
+    let mut streamed = Vec::new();
+    match session.poll() {
+        DriverAction::SendBytes { bytes, .. } => {
+            assert_eq!(bytes.len(), FlashForge::RAW_CHUNK_SIZE);
+            streamed.extend_from_slice(&bytes);
+        }
+        other => panic!("expected chunk 1, got {other:?}"),
+    }
+    assert_eq!(
+        session.poll(),
+        DriverAction::Progress {
+            sent: 16384,
+            total: 20000
+        }
+    );
+    match session.poll() {
+        DriverAction::SendBytes { bytes, .. } => {
+            assert_eq!(bytes.len(), 20000 - FlashForge::RAW_CHUNK_SIZE);
+            streamed.extend_from_slice(&bytes);
+        }
+        other => panic!("expected chunk 2, got {other:?}"),
+    }
+    assert_eq!(streamed, payload);
+    assert_eq!(
+        session.poll(),
+        DriverAction::Progress {
+            sent: 20000,
+            total: 20000
+        }
+    );
+
+    // ~M29 -> ~M23 -> ~M119 -> ~M24 -> ~M602 -> Done
+    match session.poll() {
+        DriverAction::SendBytes { bytes, .. } => assert_eq!(bytes, b"~M29\r\n"),
+        other => panic!("expected M29, got {other:?}"),
+    }
+    session.feed(b"ok\n");
+    match session.poll() {
+        DriverAction::SendBytes { bytes, .. } => {
+            assert_eq!(bytes, b"~M23 0:/user/My_Test_Cube.gx\r\n");
+        }
+        other => panic!("expected M23, got {other:?}"),
+    }
+    session.feed(b"ok\n");
+    match session.poll() {
+        DriverAction::SendBytes { bytes, .. } => assert_eq!(bytes, b"~M119\r\n"),
+        other => panic!("expected M119, got {other:?}"),
+    }
+    session.feed(b"MachineStatus: READY\nok\n");
+    match session.poll() {
+        DriverAction::SendBytes { bytes, .. } => assert_eq!(bytes, b"~M24\r\n"),
+        other => panic!("expected M24, got {other:?}"),
+    }
+    session.feed(b"ok\n");
+    match session.poll() {
+        DriverAction::SendBytes { bytes, .. } => assert_eq!(bytes, b"~M602\r\n"),
+        other => panic!("expected M602, got {other:?}"),
+    }
+    session.feed(b"ok\n");
+    match session.poll() {
+        DriverAction::Done {
+            remote_filename, ..
+        } => assert_eq!(remote_filename.as_deref(), Some("My_Test_Cube.gx")),
+        other => panic!("expected Done, got {other:?}"),
+    }
+}
+
+#[test]
+fn sans_io_legacy_crc_packet_upload_and_errors() {
+    let payload = b"G28\nG1 X10\n".to_vec();
+    let mut session = FlashForgeSession::new(FlashForgeOp::Upload {
+        filename: "test.gx".into(),
+        data: payload.clone(),
+        start_after: false,
+    });
+    assert!(matches!(session.poll(), DriverAction::SendBytes { .. }));
+    session.feed(b"Control Success.\nok\n");
+    assert!(matches!(session.poll(), DriverAction::SendBytes { .. }));
+    session.feed(b"ok\n");
+
+    match session.poll() {
+        DriverAction::SendBytes { bytes, .. } => {
+            assert_eq!(bytes.len(), FlashForge::PACKET_SIZE);
+            let (counter, len, _) = FlashForge::parse_data_packet_header(&bytes).unwrap();
+            assert_eq!(counter, 0);
+            assert_eq!(len as usize, payload.len());
+        }
+        other => panic!("expected legacy 4112-byte packet, got {other:?}"),
+    }
+    assert_eq!(session.poll(), DriverAction::NeedInput);
+    session.feed(b"ok\n");
+    assert_eq!(
+        session.poll(),
+        DriverAction::Progress {
+            sent: payload.len() as u64,
+            total: payload.len() as u64
+        }
+    );
+    match session.poll() {
+        DriverAction::SendBytes { bytes, .. } => assert_eq!(bytes, b"~M29\r\n"),
+        other => panic!("expected M29, got {other:?}"),
+    }
+    session.feed(b"ok\n");
+    match session.poll() {
+        DriverAction::SendBytes { bytes, .. } => assert_eq!(bytes, b"~M602\r\n"),
+        other => panic!("expected M602, got {other:?}"),
+    }
+    session.feed(b"ok\n");
+    assert!(matches!(session.poll(), DriverAction::Done { .. }));
+
+    // Control failed error path
+    let mut err_session = FlashForgeSession::new(FlashForgeOp::FetchInfo);
+    let _ = err_session.poll();
+    err_session.feed(b"Control failed.\nok\n");
+    assert!(matches!(err_session.poll(), DriverAction::Error { .. }));
+}

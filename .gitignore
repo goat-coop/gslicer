@@ -1,4 +1,6 @@
-build/
+/target
+/gslicer-proxy/target
+/web/gslicer.wasm
 *.swp
 *~
 .DS_Store

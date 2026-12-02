@@ -2,60 +2,49 @@
 
 ## 1. Overview
 
-**GSlicer** is a clean, minimal, GObject/GTK4 3D printer slicer written in **Genie (`.gs`)** and built with **Meson**.
+**GSlicer** is a clean, minimal 3D printer slicer written in **Rust** and compiled to **WebAssembly (`wasm32-unknown-unknown`)** for the browser, paired with **`gslicer-proxy`**, a standalone `#![no_std]` HTTP + WebSocket proxy targeting **ESP32-C6 / FreeRTOS** (with a `host` mode for Linux development and testing).
 
-- **Domain / Brand:** `gslicer.org` (binary: `gslicer`)
-- **Core Differentiator:** Native GObject + GTK4 desktop application in an ecosystem dominated by C++/Qt and browser/Electron slicers. Prioritizes a fast, uncluttered UI without toolbar/animation bloat.
-- **Initial Printer Target:** DIY FDM printers running https://github.com/arcriley/RepRapFirmware
+- **Domain / Brand:** `gslicer.org`
+- **Core Split:** Slicing, STL parsing, G-code generation, and printer driver packaging/protocol state machines all compile to `gslicer.wasm` and run in the browser. `gslicer-proxy` serves the web app and bridges WebSocket control and binary TCP data channels to LAN printers while maintaining shared live printer status for all connected clients.
+- **Initial Printer Targets:** RepRapFirmware DIY printers and FlashForge Adventurer 3 Lite (TCP port 8899, `.gx` format).
 
 ---
 
 ## 2. Tech Stack & Toolchain
 
-- **Language:** Genie (`.gs` read `AGENTS.GenieBook.md`)
-- **Compiler:** Local `valac` with Genie doctest support added
-- **Build System:** Meson + Ninja (`meson.build`, `meson test -C build`)
-- **UI & 3D Viewport:**
-  - **GTK4** (`gtk4`, optionally `libadwaita-1`)
-  - **`Gtk.GLArea`** for the 3D viewport (OpenGL / OpenGL ES context via `epoxy` or `gl`)
-  - GTK4 `GestureDrag` / `EventControllerScroll` for orbit, pan, and zoom camera controls
-- **Testing:** Genie doctests (`valac --doctest --doctest-format=tap`) wired into `meson test` for pure modules (geometry, STL parser, slicing math, G-code emitter).
+- **Language:** Rust (edition 2021)
+- **Browser Slicer & Drivers:** `crates/gslicer-wasm` compiled directly to `wasm32-unknown-unknown` (`--release`, zero `wasm-bindgen` CLI required) via a linear-memory `extern "C"` ABI.
+- **Frontend & 3D Viewport:** Vanilla ES modules + WebGL (`web/index.html`, `web/app.js`, `web/viewport.js`, `web/wasm_bridge.js`, `web/style.css`).
+- **Printer Proxy (`gslicer-proxy/`):** Standalone `#![no_std]` + `alloc` Cargo project targeting `riscv32imac-unknown-none-elf` (ESP32-C6 + FreeRTOS C FFI / LwIP / `esp-hal`), plus a `host` feature using `std::net` over the exact same `no_std` HTTP, RFC 6455 WebSocket, and printer state hub modules.
+- **Testing:** `cargo test --workspace --offline` (Rust doctests + unit + integration tests) and `cd gslicer-proxy && cargo test --features host --offline`.
 
 ---
 
-## 3. Reference Materials
+## 3. Architecture & Crates
 
-- **Genie Book:** Read `AGENTS.GenieBook.md` for everything we know about the language.
-- **Doctests Reference:** Documents the `valac --doctest` flags and `{{{ #!genie ... }}}` / ```` ```genie ```` doc-comment test format.
+- `crates/gslicer-core`: Geometry (`Vec2`, `Vec3`, `Bounds3`, `Triangle`, `Mesh`, `CameraState`), binary/ASCII `StlParser`, `PrinterProfile` & `SliceSettings`, Z-binned `Slicer` & `SliceJob`, `GCodeEmitter`, and sans-I/O `PrinterDriver` / `DriverAction` contracts.
+- `crates/gslicer-drivers`: Built-in printer drivers compiled to both native and WASM (`RepRapDriver`, `FlashForgeDriver`, `.gx` + 80x60 BMP encoder, CRC32 packet builder, and sans-I/O `FlashForgeSession` state machine).
+- `crates/gslicer-wasm`: `cdylib` + `rlib` WASM bridge exposing STL loading, incremental slicing, toolpath/mesh float buffers, job packaging, and driver protocol sessions.
+- `crates/gslicer-cli`: Native headless CLI (`--list-drivers`, `--slice`).
+- `gslicer-proxy/`: Standalone `no_std` webserver, WebSocket data-channel proxy, and multi-client printer status hub (`http`, `ws`, `state`, `transport`, `freertos`, `esp32c6`, `host_server`).
+- `web/`: Browser UI and WebGL viewport served by `gslicer-proxy`.
 
 ---
 
 ## 4. Design Principles
 
-- **Keep it simple and readable:** Small, well-documented `.gs` modules with Genie doctests on non-UI logic.
-- **Test Twice:** Everything that can be documented should have at least one doctest in addition to an integration test that includes it
-- **No UI clutter:** Only expose settings that matter; avoid modal mazes and locked/greyed-out presets.
-- **Hackable:** Easy to tweak bed dimensions, G-code headers/footers, and printer profiles with EXI
+- **Keep it simple and readable:** Small, focused Rust modules with doc comments and Rust doctests on non-UI logic.
+- **Test Twice:** Every public item that can be documented should have at least one doctest (`cargo test --doc`) in addition to integration tests (`cargo test`).
+- **No UI clutter:** Only expose settings and printer controls that matter; avoid modal mazes and locked presets.
+- **Hackable:** Easy to tweak bed dimensions, G-code headers/footers, and add new sans-I/O printer drivers.
 
 ---
 
-## 5. Printer Driver Plugin System
+## 5. Printer Drivers & WebSocket Proxy Protocol
 
-Printer-specific dialects, binary packaging, LAN discovery, and network transports live in dynamically loaded `GLib.Module` plugins under `drivers/`, not in core `src/`.
-
-- **Core Library (`libgslicer-core.so`):** Core types live in a single shared library (`gslicer_core_lib` in `meson.build`) linked by `gslicer`, all tests, and all driver plugins. Never compile `core_sources` directly into a plugin or executable.
-- **Driver Contract (`src/core/driver.gs`):**
-  - Subclass `PrinterDriver` and implement `get_driver_id()`, `get_display_name()`, `get_version()`, `supported_models()`, and `create_profile()`.
-  - Override virtual hooks as needed: `supports_model()`, `matches_output_path()`, `default_port()`, `sanitize_remote_filename()`, `package_payload()`, `write_output_file()`, `supports_discovery()`, `discover_printers()`, `supports_network()`, and async transport methods (`fetch_info_async`, `fetch_status_async`, `list_files_async`, `upload_file_async`, `start_print_async`, `pause_print_async`, `resume_print_async`, `cancel_print_async`).
-  - `PrinterProfile` (`src/core/settings.gs`) uses open string fields (`driver_id`, `dialect`, `output_format`, `transport`) and `use_g1_for_travel` so new plugins need no core enum changes.
-- **C ABI Entry Points:** Every plugin `.gs` file must export:
-  - `[CCode (cname = "gslicer_driver_abi_version")] def gslicer_driver_abi_version() : int` returning `PrinterDriver.ABI_VERSION` (`1`).
-  - `[CCode (cname = "gslicer_driver_create")] def gslicer_driver_create() : PrinterDriver` returning a new instance of your `PrinterDriver` subclass.
-- **Build & Discovery:**
-  - Build plugins as `shared_module` in `drivers/meson.build` linking `gslicer_core_lib` with `include_directories: include_directories('..')` and `install_dir: drivers_install_dir` (`<libdir>/gslicer/drivers`).
-  - `DriverRegistry.default_search_dirs()` scans `GSLICER_DRIVER_PATH`, `<exe_dir>/drivers`, `<user_data_dir>/gslicer/drivers`, and `GSlicer.system_driver_dir()`.
-  - Reference implementation: `drivers/flashforge/flashforge.gs` and `drivers/flashforge/driver.gs`.
-- **Testing Plugins:** Add a `doctests-<driver>` Meson target (against `gslicer-core.vapi` + `libgslicer-core.so`) and integration tests using `DriverRegistry.load_plugin_file()`; verify discovery with `./build/gslicer --list-drivers`.
+- **Sans-I/O Drivers:** Printer drivers live in `crates/gslicer-drivers` and run inside WASM in the browser. Protocol sessions emit `DriverAction` steps (`SendBytes`, `NeedInput`, `Progress`, `Status`, `Info`, `Files`, `Done`, `Error`) so they never block or depend on OS sockets.
+- **Binary Data Channels (`[channel_id: u16 BE][payload]`):** Browsers open a channel to a configured printer via JSON control messages on `/ws`, then stream raw printer protocol bytes (such as FlashForge `~M601`/`~M28`/`~M29`) over WebSocket binary frames. The ESP32-C6 proxy streams bytes straight to the printer's TCP socket without buffering `.gx`/`.gcode` jobs in MCU RAM.
+- **Shared Printer Status Hub:** `ProxyStateHub` tracks every printer across five states (`ready`, `uploading` with `%`, `printing` with `%`, `done_needs_clear`, `error` with `message`) and broadcasts updates to all connected WebSocket clients. `done_needs_clear` persists across idle firmware polls until a user clears the bed.
 
 ---
 

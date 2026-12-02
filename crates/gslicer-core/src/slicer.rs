@@ -1,0 +1,864 @@
+//! Planar mesh slicer producing contours, inset perimeters, rectilinear infill, and toolpaths.
+
+use std::f64::consts::PI;
+
+use crate::geometry::{Mesh, Triangle, Vec2, Vec3};
+use crate::settings::SliceSettings;
+
+/// Two-dimensional line segment defined by endpoints `a` and `b`.
+///
+/// ```
+/// use gslicer_core::{Segment2D, Vec2};
+/// let s = Segment2D::new(Vec2::new(0.0, 0.0), Vec2::new(3.0, 4.0));
+/// assert!((s.length() - 5.0).abs() < 1.0e-9);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Segment2D {
+    pub a: Vec2,
+    pub b: Vec2,
+}
+
+impl Segment2D {
+    /// Creates a 2D line segment.
+    pub fn new(a: Vec2, b: Vec2) -> Self {
+        Self { a, b }
+    }
+
+    /// Returns the Euclidean length of the segment.
+    pub fn length(&self) -> f64 {
+        self.a.distance_to(self.b)
+    }
+}
+
+/// Sequence of 2D vertices representing an open polyline or closed polygon contour.
+///
+/// ```
+/// use gslicer_core::{Polyline2D, Vec2};
+/// let mut p = Polyline2D::new();
+/// p.points.push(Vec2::new(0.0, 0.0));
+/// p.points.push(Vec2::new(10.0, 0.0));
+/// p.points.push(Vec2::new(10.0, 5.0));
+/// p.points.push(Vec2::new(0.0, 5.0));
+/// p.closed = true;
+/// assert!((p.length() - 30.0).abs() < 1.0e-9);
+/// assert!((p.signed_area() - 50.0).abs() < 1.0e-9);
+/// ```
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Polyline2D {
+    pub points: Vec<Vec2>,
+    pub closed: bool,
+}
+
+impl Polyline2D {
+    /// Initializes an empty open polyline.
+    pub fn new() -> Self {
+        Self {
+            points: Vec::new(),
+            closed: false,
+        }
+    }
+
+    /// Returns the total path length, including the closing segment when `closed` is true.
+    pub fn length(&self) -> f64 {
+        if self.points.len() < 2 {
+            return 0.0;
+        }
+        let mut total = 0.0;
+        for w in self.points.windows(2) {
+            total += w[0].distance_to(w[1]);
+        }
+        if self.closed {
+            if let (Some(last), Some(first)) = (self.points.last(), self.points.first()) {
+                total += last.distance_to(*first);
+            }
+        }
+        total
+    }
+
+    /// Computes the signed area using the shoelace formula (positive for CCW, negative for CW).
+    ///
+    /// ```
+    /// use gslicer_core::{Polyline2D, Vec2};
+    /// let mut cw = Polyline2D::new();
+    /// cw.points = vec![
+    ///     Vec2::new(0.0, 0.0),
+    ///     Vec2::new(0.0, 5.0),
+    ///     Vec2::new(10.0, 5.0),
+    ///     Vec2::new(10.0, 0.0),
+    /// ];
+    /// assert!((cw.signed_area() - (-50.0)).abs() < 1.0e-9);
+    /// ```
+    pub fn signed_area(&self) -> f64 {
+        let n = self.points.len();
+        if n < 3 {
+            return 0.0;
+        }
+        let mut sum = 0.0;
+        for i in 0..n {
+            let p0 = self.points[i];
+            let p1 = self.points[(i + 1) % n];
+            sum += (p0.x * p1.y) - (p1.x * p0.y);
+        }
+        0.5 * sum
+    }
+}
+
+/// Motion classification for toolpath segments.
+///
+/// ```
+/// use gslicer_core::MoveKind;
+/// assert_ne!(MoveKind::Perimeter, MoveKind::Travel);
+/// assert_ne!(MoveKind::Perimeter, MoveKind::Infill);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MoveKind {
+    #[default]
+    Travel,
+    Perimeter,
+    Infill,
+}
+
+/// Single 2D toolpath move between `start` and `end` with an associated `MoveKind`.
+///
+/// ```
+/// use gslicer_core::{MoveKind, ToolpathSegment, Vec2};
+/// let tp = ToolpathSegment::new(Vec2::new(1.0, 2.0), Vec2::new(3.0, 4.0), MoveKind::Infill);
+/// assert_eq!(tp.kind, MoveKind::Infill);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ToolpathSegment {
+    pub start: Vec2,
+    pub end: Vec2,
+    pub kind: MoveKind,
+}
+
+impl ToolpathSegment {
+    /// Creates a toolpath segment.
+    pub fn new(start: Vec2, end: Vec2, kind: MoveKind) -> Self {
+        Self { start, end, kind }
+    }
+}
+
+/// Sliced horizontal layer holding contours, perimeters, infill, and ordered toolpaths.
+///
+/// ```
+/// use gslicer_core::{MoveKind, SliceLayer, ToolpathSegment, Vec2};
+/// let mut layer = SliceLayer::new(0, 0.2, 0.2);
+/// layer.toolpaths.push(ToolpathSegment::new(Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0), MoveKind::Perimeter));
+/// layer.toolpaths.push(ToolpathSegment::new(Vec2::new(10.0, 0.0), Vec2::new(5.0, 5.0), MoveKind::Travel));
+/// layer.toolpaths.push(ToolpathSegment::new(Vec2::new(5.0, 5.0), Vec2::new(8.0, 5.0), MoveKind::Infill));
+/// let buf = layer.to_line_buffer();
+/// assert_eq!(buf.len(), 36);
+/// assert!((buf[3] - 1.0).abs() < 1.0e-5 && (buf[4] - 0.55).abs() < 1.0e-5);
+/// assert!((buf[15] - 0.45).abs() < 1.0e-5);
+/// assert!((buf[27] - 0.2).abs() < 1.0e-5 && (buf[28] - 0.85).abs() < 1.0e-5);
+/// ```
+#[derive(Debug, Clone, PartialEq)]
+pub struct SliceLayer {
+    pub index: usize,
+    pub z: f64,
+    pub height: f64,
+    pub contours: Vec<Polyline2D>,
+    pub perimeters: Vec<Polyline2D>,
+    pub infill: Vec<Segment2D>,
+    pub toolpaths: Vec<ToolpathSegment>,
+}
+
+impl Default for SliceLayer {
+    fn default() -> Self {
+        Self::new(0, 0.0, 0.2)
+    }
+}
+
+impl SliceLayer {
+    /// Creates a slice layer with the given index, Z height, and thickness.
+    pub fn new(index: usize, z: f64, height: f64) -> Self {
+        Self {
+            index,
+            z,
+            height,
+            contours: Vec::new(),
+            perimeters: Vec::new(),
+            infill: Vec::new(),
+            toolpaths: Vec::new(),
+        }
+    }
+
+    /// Exports toolpaths as 12 floats per segment: `(sx, sy, z, r, g, b, ex, ey, z, r, g, b)`.
+    pub fn to_line_buffer(&self) -> Vec<f32> {
+        let mut buf = Vec::with_capacity(self.toolpaths.len() * 12);
+        self.append_to_line_buffer(&mut buf);
+        buf
+    }
+
+    /// Appends toolpath line vertices `(x, y, z, r, g, b)` to an existing float buffer.
+    pub fn append_to_line_buffer(&self, buf: &mut Vec<f32>) {
+        let zf = self.z as f32;
+        for tp in &self.toolpaths {
+            let (r, g, b) = match tp.kind {
+                MoveKind::Perimeter => (1.0f32, 0.55f32, 0.1f32),
+                MoveKind::Infill => (0.2f32, 0.85f32, 0.95f32),
+                MoveKind::Travel => (0.45f32, 0.45f32, 0.55f32),
+            };
+            buf.push(tp.start.x as f32);
+            buf.push(tp.start.y as f32);
+            buf.push(zf);
+            buf.push(r);
+            buf.push(g);
+            buf.push(b);
+            buf.push(tp.end.x as f32);
+            buf.push(tp.end.y as f32);
+            buf.push(zf);
+            buf.push(r);
+            buf.push(g);
+            buf.push(b);
+        }
+    }
+}
+
+/// Planar mesh slicer producing contours, inset perimeters, rectilinear infill, and toolpaths.
+///
+/// ```
+/// use gslicer_core::{SliceSettings, Slicer, StlParser};
+/// let cube = StlParser::build_unit_cube(10.0);
+/// let layers = Slicer::slice_mesh(&cube, &SliceSettings::default());
+/// assert_eq!(layers.len(), 50);
+/// ```
+pub struct Slicer;
+
+impl Slicer {
+    /// Intersects a triangle with horizontal plane `z` using a half-open (`vz < z`) test.
+    ///
+    /// ```
+    /// use gslicer_core::{Slicer, Triangle, Vec3};
+    /// let tri = Triangle::new(
+    ///     Vec3::new(0.0, 0.0, 0.0),
+    ///     Vec3::new(10.0, 0.0, 0.0),
+    ///     Vec3::new(0.0, 10.0, 10.0),
+    /// );
+    /// let seg = Slicer::intersect_triangle_z(&tri, 5.0).unwrap();
+    /// assert!((seg.length() - 5.0).abs() < 1.0e-6);
+    /// assert!(Slicer::intersect_triangle_z(&tri, 0.0).is_none());
+    /// assert!(Slicer::intersect_triangle_z(&tri, 10.0).is_none());
+    /// ```
+    pub fn intersect_triangle_z(tri: &Triangle, z: f64) -> Option<Segment2D> {
+        let b0 = tri.v0.z < z;
+        let b1 = tri.v1.z < z;
+        let b2 = tri.v2.z < z;
+        if b0 == b1 && b1 == b2 {
+            return None;
+        }
+
+        let (iso, o1, o2) = if b0 != b1 && b0 != b2 {
+            (tri.v0, tri.v1, tri.v2)
+        } else if b1 != b0 && b1 != b2 {
+            (tri.v1, tri.v2, tri.v0)
+        } else {
+            (tri.v2, tri.v0, tri.v1)
+        };
+
+        let p0 = interp_edge_z(iso, o1, z);
+        let p1 = interp_edge_z(iso, o2, z);
+        let seg = Segment2D::new(p0, p1);
+        if seg.length() > 1.0e-7 {
+            Some(seg)
+        } else {
+            None
+        }
+    }
+
+    /// Collects all 2D intersection segments of a mesh at height `z`.
+    ///
+    /// ```
+    /// use gslicer_core::{Slicer, StlParser};
+    /// let cube = StlParser::build_unit_cube(10.0);
+    /// assert_eq!(Slicer::slice_mesh_at_z(&cube, 5.0).len(), 8);
+    /// ```
+    pub fn slice_mesh_at_z(mesh: &Mesh, z: f64) -> Vec<Segment2D> {
+        let mut result = Vec::new();
+        for tri in &mesh.triangles {
+            if let Some(seg) = Self::intersect_triangle_z(tri, z) {
+                result.push(seg);
+            }
+        }
+        result
+    }
+
+    /// Chains unordered segments matching within `eps` into open or closed `Polyline2D` contours.
+    ///
+    /// ```
+    /// use gslicer_core::{Segment2D, Slicer, Vec2};
+    /// let segs = vec![
+    ///     Segment2D::new(Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0)),
+    ///     Segment2D::new(Vec2::new(10.0, 10.0), Vec2::new(10.0, 0.0)),
+    ///     Segment2D::new(Vec2::new(10.0, 10.0), Vec2::new(0.0, 10.0)),
+    ///     Segment2D::new(Vec2::new(0.0, 10.0), Vec2::new(0.0, 0.0)),
+    /// ];
+    /// let contours = Slicer::stitch_contours(&segs, 1.0e-4);
+    /// assert_eq!(contours.len(), 1);
+    /// assert!(contours[0].closed);
+    /// assert_eq!(contours[0].points.len(), 4);
+    /// assert!((contours[0].length() - 40.0).abs() < 1.0e-6);
+    /// ```
+    pub fn stitch_contours(segments: &[Segment2D], eps: f64) -> Vec<Polyline2D> {
+        let count = segments.len();
+        let mut contours = Vec::new();
+        if count == 0 {
+            return contours;
+        }
+        let mut used = vec![false; count];
+
+        for i in 0..count {
+            if used[i] {
+                continue;
+            }
+            used[i] = true;
+            let seg0 = segments[i];
+            let mut poly = Polyline2D::new();
+            poly.points.push(seg0.a);
+            poly.points.push(seg0.b);
+
+            loop {
+                let start_pt = poly.points[0];
+                let end_pt = *poly.points.last().unwrap();
+                let close_dist = end_pt.distance_to(start_pt);
+
+                let match_res = find_best_match(segments, &used, end_pt, eps);
+                let best_dist = match_res.map(|(_, d, _)| d).unwrap_or(eps + 1.0);
+
+                if poly.points.len() >= 4
+                    && close_dist <= eps
+                    && (match_res.is_none() || close_dist <= best_dist + 1.0e-9)
+                {
+                    break;
+                }
+                match match_res {
+                    None => break,
+                    Some((idx, _, next_pt)) => {
+                        used[idx] = true;
+                        poly.points.push(next_pt);
+                    }
+                }
+            }
+
+            let first_pt = poly.points[0];
+            let last_pt = *poly.points.last().unwrap();
+            if poly.points.len() < 3 || first_pt.distance_to(last_pt) > eps {
+                loop {
+                    let head_pt = poly.points[0];
+                    match find_best_match(segments, &used, head_pt, eps) {
+                        None => break,
+                        Some((idx, _, prev_pt)) => {
+                            used[idx] = true;
+                            poly.points.insert(0, prev_pt);
+                        }
+                    }
+                }
+            }
+
+            let first_pt = poly.points[0];
+            let last_pt = *poly.points.last().unwrap();
+            if poly.points.len() >= 3 && first_pt.distance_to(last_pt) <= eps {
+                poly.points.pop();
+                poly.closed = true;
+            }
+            contours.push(poly);
+        }
+        contours
+    }
+
+    /// Offsets a closed contour inward by `distance` using clamped mitered bisectors.
+    ///
+    /// ```
+    /// use gslicer_core::{Polyline2D, Slicer, Vec2};
+    /// let mut sq = Polyline2D::new();
+    /// sq.points = vec![
+    ///     Vec2::new(0.0, 0.0),
+    ///     Vec2::new(10.0, 0.0),
+    ///     Vec2::new(10.0, 10.0),
+    ///     Vec2::new(0.0, 10.0),
+    /// ];
+    /// sq.closed = true;
+    /// let inset = Slicer::offset_contour_inward(&sq, 1.0).unwrap();
+    /// assert!(inset.closed);
+    /// assert!((inset.signed_area() - 64.0).abs() < 1.0e-6);
+    /// assert!(Slicer::offset_contour_inward(&sq, 6.0).is_none());
+    /// ```
+    pub fn offset_contour_inward(contour: &Polyline2D, distance: f64) -> Option<Polyline2D> {
+        if !contour.closed || contour.points.len() < 3 || distance <= 0.0 {
+            return None;
+        }
+        let area = contour.signed_area();
+        if area.abs() <= 1.0e-9 {
+            return None;
+        }
+        let pts = normalized_ccw_points(contour, area < 0.0);
+        let n = pts.len();
+        if n < 3 {
+            return None;
+        }
+
+        let mut result = Polyline2D::new();
+        result.closed = true;
+        let max_miter = 2.0 * distance;
+
+        for i in 0..n {
+            let prev_pt = pts[(i + n - 1) % n];
+            let curr_pt = pts[i];
+            let next_pt = pts[(i + 1) % n];
+
+            let e1 = curr_pt.sub(prev_pt);
+            let e2 = next_pt.sub(curr_pt);
+            let l1 = e1.length();
+            let l2 = e2.length();
+            if l1 <= 1.0e-12 || l2 <= 1.0e-12 {
+                return None;
+            }
+
+            // For a CCW polygon, the inward normal lies to the left of each directed edge.
+            let n1 = Vec2::new(-e1.y / l1, e1.x / l1);
+            let n2 = Vec2::new(-e2.y / l2, e2.x / l2);
+
+            let bisector = n1.add(n2);
+            let b_len = bisector.length();
+            let offset_vec = if b_len <= 1.0e-12 {
+                n1.scale(distance)
+            } else {
+                let b_unit = Vec2::new(bisector.x / b_len, bisector.y / b_len);
+                let denom = b_unit.dot(n1);
+                let miter_len = if denom > 1.0e-6 {
+                    (distance / denom).min(max_miter)
+                } else {
+                    max_miter
+                };
+                b_unit.scale(miter_len)
+            };
+            result.points.push(curr_pt.add(offset_vec));
+        }
+
+        let result_area = result.signed_area();
+        if result_area <= 1.0e-4 || result_area >= area.abs() {
+            return None;
+        }
+
+        // Reject inside-out double inversions where all edges reverse direction.
+        let mut dot_sum = 0.0;
+        for i in 0..n {
+            let orig_dir = pts[(i + 1) % n].sub(pts[i]);
+            let orig_len = orig_dir.length();
+            if orig_len > 1.0e-12 {
+                let new_edge = result.points[(i + 1) % n].sub(result.points[i]);
+                dot_sum += (orig_dir.x * new_edge.x + orig_dir.y * new_edge.y) / orig_len;
+            }
+        }
+        if dot_sum <= 1.0e-6 {
+            return None;
+        }
+        Some(result)
+    }
+
+    /// Generates parallel rectilinear infill segments across closed contours at `angle_deg`.
+    ///
+    /// ```
+    /// use gslicer_core::{Polyline2D, Slicer, Vec2};
+    /// let mut sq = Polyline2D::new();
+    /// sq.points = vec![
+    ///     Vec2::new(0.0, 0.0),
+    ///     Vec2::new(10.0, 0.0),
+    ///     Vec2::new(10.0, 10.0),
+    ///     Vec2::new(0.0, 10.0),
+    /// ];
+    /// sq.closed = true;
+    /// let lines = Slicer::generate_rectilinear_infill(&[sq.clone()], 2.0, 0.0);
+    /// assert_eq!(lines.len(), 5);
+    /// let diag = Slicer::generate_rectilinear_infill(&[sq.clone()], 2.0, 45.0);
+    /// assert!(!diag.is_empty());
+    /// assert!(Slicer::generate_rectilinear_infill(&[sq], 0.0, 0.0).is_empty());
+    /// ```
+    pub fn generate_rectilinear_infill(
+        contours: &[Polyline2D],
+        spacing: f64,
+        angle_deg: f64,
+    ) -> Vec<Segment2D> {
+        let mut result = Vec::new();
+        if spacing <= 0.0 || contours.is_empty() {
+            return result;
+        }
+
+        let rad = angle_deg * PI / 180.0;
+        let cos_a = rad.cos();
+        let sin_a = rad.sin();
+
+        let mut rotated_polys: Vec<Vec<Vec2>> = Vec::new();
+        let mut min_y = f64::INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+
+        for poly in contours {
+            if !poly.closed || poly.points.len() < 3 {
+                continue;
+            }
+            let mut rpoly = Vec::with_capacity(poly.points.len());
+            for &p in &poly.points {
+                let rp = rotate_vec2(p, cos_a, -sin_a);
+                min_y = min_y.min(rp.y);
+                max_y = max_y.max(rp.y);
+                rpoly.push(rp);
+            }
+            rotated_polys.push(rpoly);
+        }
+
+        if !min_y.is_finite() || !max_y.is_finite() {
+            return result;
+        }
+
+        let mut scan_y = min_y + spacing * 0.5;
+        let mut crossings = Vec::new();
+        while scan_y < max_y {
+            crossings.clear();
+            for rpoly in &rotated_polys {
+                let n = rpoly.len();
+                for i in 0..n {
+                    let p0 = rpoly[i];
+                    let p1 = rpoly[(i + 1) % n];
+                    if (p0.y <= scan_y && p1.y > scan_y) || (p1.y <= scan_y && p0.y > scan_y) {
+                        let t = (scan_y - p0.y) / (p1.y - p0.y);
+                        crossings.push(p0.x + t * (p1.x - p0.x));
+                    }
+                }
+            }
+            crossings.sort_by(|a, b| a.total_cmp(b));
+            for pair in crossings.chunks_exact(2) {
+                if pair[1] - pair[0] > 1.0e-4 {
+                    let a = rotate_vec2(Vec2::new(pair[0], scan_y), cos_a, sin_a);
+                    let b = rotate_vec2(Vec2::new(pair[1], scan_y), cos_a, sin_a);
+                    result.push(Segment2D::new(a, b));
+                }
+            }
+            scan_y += spacing;
+        }
+        result
+    }
+
+    /// Slices a 3D mesh synchronously into ordered `SliceLayer` toolpaths.
+    ///
+    /// ```
+    /// use gslicer_core::{SliceSettings, Slicer, StlParser};
+    /// let cube = StlParser::build_unit_cube(20.0);
+    /// let mut settings = SliceSettings::default();
+    /// settings.layer_height = 1.0;
+    /// settings.first_layer_height = 1.0;
+    /// let layers = Slicer::slice_mesh(&cube, &settings);
+    /// assert_eq!(layers.len(), 20);
+    /// assert!((layers[0].z - 1.0).abs() < 1.0e-6);
+    /// assert_eq!(layers[0].contours.len(), 1);
+    /// assert_eq!(layers[0].perimeters.len(), 2);
+    /// assert!(!layers[0].infill.is_empty());
+    /// assert!(!layers[0].toolpaths.is_empty());
+    /// ```
+    pub fn slice_mesh(mesh: &Mesh, settings: &SliceSettings) -> Vec<SliceLayer> {
+        let mut job = SliceJob::new(mesh, settings);
+        while !job.is_finished() {
+            job.step_layer();
+        }
+        job.into_layers()
+    }
+
+    /// Slices a single horizontal layer from a pre-filtered triangle slice.
+    pub fn slice_layer_triangles(
+        triangles: &[Triangle],
+        index: usize,
+        slice_z: f64,
+        print_z: f64,
+        layer_h: f64,
+        settings: &SliceSettings,
+    ) -> SliceLayer {
+        let mut layer = SliceLayer::new(index, print_z, layer_h);
+        let mut segs = Vec::new();
+        for tri in triangles {
+            if let Some(seg) = Self::intersect_triangle_z(tri, slice_z) {
+                segs.push(seg);
+            }
+        }
+        layer.contours = Self::stitch_contours(&segs, 1.0e-4);
+
+        let mut infill_bounds = Vec::new();
+        for contour in &layer.contours {
+            let current = Self::offset_contour_inward(contour, 0.5 * settings.extrusion_width)
+                .unwrap_or_else(|| contour.clone());
+            layer.perimeters.push(current.clone());
+
+            let mut last_valid = current;
+            for _ in 1..settings.perimeters {
+                let Some(next_p) = Self::offset_contour_inward(&last_valid, settings.extrusion_width)
+                else {
+                    break;
+                };
+                last_valid = next_p.clone();
+                layer.perimeters.push(next_p);
+            }
+            infill_bounds.push(last_valid);
+        }
+
+        if settings.infill_percent > 0 {
+            let targets = if layer.perimeters.is_empty() {
+                &layer.contours
+            } else {
+                &infill_bounds
+            };
+            let angle = if index % 2 == 0 { 45.0 } else { 135.0 };
+            layer.infill =
+                Self::generate_rectilinear_infill(targets, settings.infill_spacing(), angle);
+        }
+
+        build_layer_toolpaths(&mut layer);
+        layer
+    }
+}
+
+/// Incremental Z-binned slicer job suited for yielding between layers in browser `requestAnimationFrame` loops.
+///
+/// ```
+/// use gslicer_core::{SliceJob, SliceSettings, StlParser};
+/// let cube = StlParser::build_unit_cube(10.0);
+/// let mut job = SliceJob::new(&cube, &SliceSettings::default());
+/// assert_eq!(job.total_layers(), 50);
+/// assert!(!job.is_finished());
+/// let done_chunk = job.step_layers(20);
+/// assert_eq!(done_chunk, 20);
+/// assert_eq!(job.completed_layers(), 20);
+/// while !job.is_finished() {
+///     job.step_layers(20);
+/// }
+/// assert_eq!(job.into_layers().len(), 50);
+/// ```
+#[derive(Debug, Clone)]
+pub struct SliceJob {
+    settings: SliceSettings,
+    bins: Vec<Vec<Triangle>>,
+    slice_zs: Vec<f64>,
+    print_zs: Vec<f64>,
+    layer_heights: Vec<f64>,
+    layers: Vec<SliceLayer>,
+    current_index: usize,
+}
+
+impl SliceJob {
+    /// Prepares Z-layer metadata and bins mesh triangles by their Z span.
+    pub fn new(mesh: &Mesh, settings: &SliceSettings) -> Self {
+        let mut job = Self {
+            settings: settings.clone(),
+            bins: Vec::new(),
+            slice_zs: Vec::new(),
+            print_zs: Vec::new(),
+            layer_heights: Vec::new(),
+            layers: Vec::new(),
+            current_index: 0,
+        };
+
+        if mesh.triangle_count() == 0 || !settings.validate() {
+            return job;
+        }
+        let b = mesh.bounds();
+        if !b.valid {
+            return job;
+        }
+
+        let z0 = b.min.z + settings.first_layer_height * 0.5;
+        let mut i = 0usize;
+        loop {
+            let slice_z = z0 + (i as f64) * settings.layer_height;
+            if slice_z >= b.max.z - 1.0e-6 {
+                break;
+            }
+            let print_z = b.min.z + settings.first_layer_height + (i as f64) * settings.layer_height;
+            let layer_h = if i == 0 {
+                settings.first_layer_height
+            } else {
+                settings.layer_height
+            };
+            job.slice_zs.push(slice_z);
+            job.print_zs.push(print_z);
+            job.layer_heights.push(layer_h);
+            job.bins.push(Vec::new());
+            i += 1;
+        }
+
+        let total = job.bins.len();
+        if total == 0 {
+            return job;
+        }
+
+        let lh = settings.layer_height;
+        for &tri in &mesh.triangles {
+            let t_min = tri.v0.z.min(tri.v1.z).min(tri.v2.z);
+            let t_max = tri.v0.z.max(tri.v1.z).max(tri.v2.z);
+            let first_idx = ((t_min - z0) / lh).floor().max(0.0) as usize;
+            let last_idx = (((t_max - z0) / lh).ceil().max(0.0) as usize).min(total - 1);
+            if first_idx <= last_idx {
+                for bin in &mut job.bins[first_idx..=last_idx] {
+                    bin.push(tri);
+                }
+            }
+        }
+        job
+    }
+
+    /// Returns total planned layer count.
+    pub fn total_layers(&self) -> usize {
+        self.bins.len()
+    }
+
+    /// Returns number of completed layers so far.
+    pub fn completed_layers(&self) -> usize {
+        self.current_index
+    }
+
+    /// Returns true when all layers have been sliced.
+    pub fn is_finished(&self) -> bool {
+        self.current_index >= self.bins.len()
+    }
+
+    /// Slices the next pending layer; returns true if more layers remain.
+    pub fn step_layer(&mut self) -> bool {
+        if self.is_finished() {
+            return false;
+        }
+        let idx = self.current_index;
+        let layer = Slicer::slice_layer_triangles(
+            &self.bins[idx],
+            idx,
+            self.slice_zs[idx],
+            self.print_zs[idx],
+            self.layer_heights[idx],
+            &self.settings,
+        );
+        self.layers.push(layer);
+        self.current_index += 1;
+        !self.is_finished()
+    }
+
+    /// Slices up to `max_layers` layers and returns the completed layer count.
+    pub fn step_layers(&mut self, max_layers: usize) -> usize {
+        let limit = max_layers.max(1);
+        for _ in 0..limit {
+            if !self.step_layer() {
+                break;
+            }
+        }
+        self.current_index
+    }
+
+    /// Returns borrowed slice of layers computed so far.
+    pub fn layers(&self) -> &[SliceLayer] {
+        &self.layers
+    }
+
+    /// Consumes the job and returns the computed layers.
+    pub fn into_layers(self) -> Vec<SliceLayer> {
+        self.layers
+    }
+}
+
+fn interp_edge_z(p: Vec3, q: Vec3, z: f64) -> Vec2 {
+    let dz = q.z - p.z;
+    if dz.abs() <= 1.0e-12 {
+        return Vec2::new(p.x, p.y);
+    }
+    let t = (z - p.z) / dz;
+    Vec2::new(p.x + t * (q.x - p.x), p.y + t * (q.y - p.y))
+}
+
+fn find_best_match(
+    segments: &[Segment2D],
+    used: &[bool],
+    target: Vec2,
+    eps: f64,
+) -> Option<(usize, f64, Vec2)> {
+    let mut best: Option<(usize, f64, Vec2)> = None;
+    for (j, seg) in segments.iter().enumerate() {
+        if used[j] {
+            continue;
+        }
+        let da = target.distance_to(seg.a);
+        if da <= eps && best.map(|(_, bd, _)| da < bd).unwrap_or(true) {
+            best = Some((j, da, seg.b));
+        }
+        let db = target.distance_to(seg.b);
+        if db <= eps && best.map(|(_, bd, _)| db < bd).unwrap_or(true) {
+            best = Some((j, db, seg.a));
+        }
+    }
+    best
+}
+
+fn normalized_ccw_points(contour: &Polyline2D, reverse_order: bool) -> Vec<Vec2> {
+    let iter: Box<dyn Iterator<Item = &Vec2>> = if reverse_order {
+        Box::new(contour.points.iter().rev())
+    } else {
+        Box::new(contour.points.iter())
+    };
+    let mut clean: Vec<Vec2> = Vec::with_capacity(contour.points.len());
+    for &pt in iter {
+        if clean
+            .last()
+            .map(|prev| prev.distance_to(pt) > 1.0e-9)
+            .unwrap_or(true)
+        {
+            clean.push(pt);
+        }
+    }
+    if clean.len() >= 2 && clean[0].distance_to(*clean.last().unwrap()) <= 1.0e-9 {
+        clean.pop();
+    }
+    clean
+}
+
+fn rotate_vec2(p: Vec2, cos_a: f64, sin_a: f64) -> Vec2 {
+    Vec2::new(p.x * cos_a - p.y * sin_a, p.x * sin_a + p.y * cos_a)
+}
+
+fn build_layer_toolpaths(layer: &mut SliceLayer) {
+    let mut cur_pos: Option<Vec2> = None;
+
+    for perim in &layer.perimeters {
+        if perim.points.len() < 2 {
+            continue;
+        }
+        let p0 = perim.points[0];
+        if let Some(pos) = cur_pos {
+            if pos.distance_to(p0) > 1.0e-4 {
+                layer
+                    .toolpaths
+                    .push(ToolpathSegment::new(pos, p0, MoveKind::Travel));
+            }
+        }
+        for w in perim.points.windows(2) {
+            layer
+                .toolpaths
+                .push(ToolpathSegment::new(w[0], w[1], MoveKind::Perimeter));
+        }
+        if perim.closed {
+            let last_p = *perim.points.last().unwrap();
+            layer
+                .toolpaths
+                .push(ToolpathSegment::new(last_p, p0, MoveKind::Perimeter));
+            cur_pos = Some(p0);
+        } else {
+            cur_pos = perim.points.last().copied();
+        }
+    }
+
+    for &seg in &layer.infill {
+        if let Some(pos) = cur_pos {
+            if pos.distance_to(seg.a) > 1.0e-4 {
+                layer
+                    .toolpaths
+                    .push(ToolpathSegment::new(pos, seg.a, MoveKind::Travel));
+            }
+        }
+        layer
+            .toolpaths
+            .push(ToolpathSegment::new(seg.a, seg.b, MoveKind::Infill));
+        cur_pos = Some(seg.b);
+    }
+}
