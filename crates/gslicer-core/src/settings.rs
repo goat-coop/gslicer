@@ -86,13 +86,58 @@ impl SupportType {
     }
 }
 
+/// Support structure placement filter.
+///
+/// ```
+/// use gslicer_core::SupportPlacement;
+/// assert_eq!(SupportPlacement::default(), SupportPlacement::Everywhere);
+/// assert_eq!(SupportPlacement::BuildPlateOnly.as_str(), "buildplate_only");
+/// assert_eq!(SupportPlacement::from_str_lossy("buildplate_only"), SupportPlacement::BuildPlateOnly);
+/// assert_eq!(SupportPlacement::from_str_lossy("raft"), SupportPlacement::BuildPlateOnly);
+/// assert_eq!(SupportPlacement::from_str_lossy("everywhere"), SupportPlacement::Everywhere);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SupportPlacement {
+    #[default]
+    Everywhere,
+    BuildPlateOnly,
+}
+
+impl SupportPlacement {
+    /// Serializes `SupportPlacement` to `"everywhere"` or `"buildplate_only"`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Everywhere => "everywhere",
+            Self::BuildPlateOnly => "buildplate_only",
+        }
+    }
+
+    /// Parses `SupportPlacement` from a string, defaulting to `Everywhere`.
+    pub fn from_str_lossy(raw: &str) -> Self {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("buildplate_only")
+            || trimmed.eq_ignore_ascii_case("build_plate_only")
+            || trimmed.eq_ignore_ascii_case("buildplate")
+            || trimmed.eq_ignore_ascii_case("plate")
+            || trimmed.eq_ignore_ascii_case("raft")
+        {
+            Self::BuildPlateOnly
+        } else {
+            Self::Everywhere
+        }
+    }
+}
+
 /// First-layer build-plate adhesion strategy.
 ///
 /// ```
 /// use gslicer_core::AdhesionType;
 /// assert_eq!(AdhesionType::default(), AdhesionType::Skirt);
 /// assert_eq!(AdhesionType::Brim.as_str(), "brim");
+/// assert_eq!(AdhesionType::Raft.as_str(), "raft");
 /// assert_eq!(AdhesionType::from_str_lossy("BRIM"), AdhesionType::Brim);
+/// assert_eq!(AdhesionType::from_str_lossy("RAFT"), AdhesionType::Raft);
 /// assert_eq!(AdhesionType::from_str_lossy("none"), AdhesionType::None);
 /// assert_eq!(AdhesionType::from_str_lossy("unknown"), AdhesionType::Skirt);
 /// ```
@@ -103,15 +148,17 @@ pub enum AdhesionType {
     #[default]
     Skirt,
     Brim,
+    Raft,
 }
 
 impl AdhesionType {
-    /// Serializes `AdhesionType` to `"none"`, `"skirt"`, or `"brim"`.
+    /// Serializes `AdhesionType` to `"none"`, `"skirt"`, `"brim"`, or `"raft"`.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::None => "none",
             Self::Skirt => "skirt",
             Self::Brim => "brim",
+            Self::Raft => "raft",
         }
     }
 
@@ -122,6 +169,8 @@ impl AdhesionType {
             Self::None
         } else if trimmed.eq_ignore_ascii_case("brim") {
             Self::Brim
+        } else if trimmed.eq_ignore_ascii_case("raft") {
+            Self::Raft
         } else {
             Self::Skirt
         }
@@ -389,7 +438,7 @@ impl PrinterProfile {
 /// Slicing parameters controlling layer height, perimeters, infill, speed, fan, retraction, Z-hop, adhesion, purge line, and supports.
 ///
 /// ```
-/// use gslicer_core::{AdhesionType, SliceSettings, SupportType};
+/// use gslicer_core::{AdhesionType, SliceSettings, SupportPlacement, SupportType};
 /// let s = SliceSettings::default();
 /// assert_eq!(s.layer_height, 0.2);
 /// assert_eq!(s.perimeters, 2);
@@ -410,7 +459,11 @@ impl PrinterProfile {
 /// assert_eq!(s.skirt_loops, 2);
 /// assert_eq!(s.skirt_distance, 3.0);
 /// assert_eq!(s.brim_width, 5.0);
+/// assert_eq!(s.raft_layers, 3);
+/// assert_eq!(s.raft_margin, 5.0);
+/// assert!((s.raft_air_gap - 0.20).abs() < 1.0e-9);
 /// assert_eq!(s.support_type, SupportType::None);
+/// assert_eq!(s.support_placement, SupportPlacement::Everywhere);
 /// assert!(s.validate());
 /// ```
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -439,7 +492,11 @@ pub struct SliceSettings {
     pub skirt_loops: u32,
     pub skirt_distance: f64,
     pub brim_width: f64,
+    pub raft_layers: usize,
+    pub raft_margin: f64,
+    pub raft_air_gap: f64,
     pub support_type: SupportType,
+    pub support_placement: SupportPlacement,
     pub support_overhang_angle: f64,
     pub support_density: u32,
     pub support_z_gap: f64,
@@ -471,7 +528,11 @@ impl Default for SliceSettings {
             skirt_loops: 2,
             skirt_distance: 3.0,
             brim_width: 5.0,
+            raft_layers: 3,
+            raft_margin: 5.0,
+            raft_air_gap: 0.20,
             support_type: SupportType::None,
+            support_placement: SupportPlacement::Everywhere,
             support_overhang_angle: 45.0,
             support_density: 15,
             support_z_gap: 0.2,
@@ -504,6 +565,12 @@ impl SliceSettings {
     /// s.skirt_distance = -1.0;
     /// assert!(!s.validate());
     /// s.skirt_distance = 3.0;
+    /// s.raft_margin = -0.5;
+    /// assert!(!s.validate());
+    /// s.raft_margin = 5.0;
+    /// s.raft_air_gap = -0.1;
+    /// assert!(!s.validate());
+    /// s.raft_air_gap = 0.20;
     /// s.support_overhang_angle = 95.0;
     /// assert!(!s.validate());
     /// s.support_overhang_angle = 45.0;
@@ -545,6 +612,10 @@ impl SliceSettings {
             || self.skirt_distance < 0.0
             || !self.brim_width.is_finite()
             || self.brim_width < 0.0
+            || !self.raft_margin.is_finite()
+            || self.raft_margin < 0.0
+            || !self.raft_air_gap.is_finite()
+            || self.raft_air_gap < 0.0
         {
             return false;
         }

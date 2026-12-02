@@ -1,18 +1,18 @@
 //! Breakaway normal and tree support structure generation for overhanging mesh geometry.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::PI;
 
 use crate::geometry::{Mesh, Triangle, Vec2};
-use crate::settings::{SliceSettings, SupportType};
+use crate::settings::{SliceSettings, SupportPlacement, SupportType};
 use crate::slicer::{Polyline2D, Segment2D, Slicer};
 
 /// Precomputed per-layer support toolpath segments (`Normal` breakaway zig-zag or `Tree` trunks).
 ///
 /// ```
-/// use gslicer_core::{Mesh, SliceSettings, SupportPlan, SupportType, Triangle, Vec3};
+/// use gslicer_core::{Mesh, SliceSettings, SupportPlacement, SupportPlan, SupportType, Triangle, Vec3};
 ///
-/// // Create a floating horizontal overhang plate from z=6..8 above z=0.
+/// // Create a floating horizontal overhang plate from z=6..8 above z=0, plus a lower deck on x=[0..4].
 /// let mut mesh = Mesh::new("overhang");
 /// let v00 = Vec3::new(0.0, 0.0, 6.0);
 /// let v10 = Vec3::new(10.0, 0.0, 6.0);
@@ -26,6 +26,17 @@ use crate::slicer::{Polyline2D, Segment2D, Slicer};
 ///     Vec3::new(0.0, 0.0, 8.0),
 ///     Vec3::new(10.0, 0.0, 8.0),
 ///     Vec3::new(10.0, 10.0, 8.0),
+/// ));
+/// // Lower upward deck covering only x=[0..4] at z=2, leaving x=[4..10] open to the build plate.
+/// mesh.add_triangle(Triangle::new(
+///     Vec3::new(0.0, 0.0, 2.0),
+///     Vec3::new(4.0, 0.0, 2.0),
+///     Vec3::new(4.0, 10.0, 2.0),
+/// ));
+/// mesh.add_triangle(Triangle::new(
+///     Vec3::new(0.0, 0.0, 2.0),
+///     Vec3::new(4.0, 10.0, 2.0),
+///     Vec3::new(0.0, 10.0, 2.0),
 /// ));
 /// // Ground contact point at z=0
 /// mesh.add_triangle(Triangle::new(
@@ -43,6 +54,14 @@ use crate::slicer::{Polyline2D, Segment2D, Slicer};
 /// let plan = SupportPlan::build(&mesh, &slice_zs, &print_zs, &heights, &settings);
 /// assert!(!plan.layer_segments(0, &[], 0.55).is_empty());
 /// assert!(plan.layer_segments(29, &[], 0.55).is_empty());
+///
+/// // With BuildPlateOnly, normal supports above x=[0..4] are dropped while open x=[4..10] remain.
+/// settings.support_type = SupportType::Normal;
+/// settings.support_placement = SupportPlacement::BuildPlateOnly;
+/// let plate_plan = SupportPlan::build(&mesh, &slice_zs, &print_zs, &heights, &settings);
+/// let segs = plate_plan.layer_segments(15, &[], 0.55);
+/// assert!(!segs.is_empty());
+/// assert!(segs.iter().all(|s| s.a.x >= 4.0 || s.b.x >= 4.0));
 /// ```
 #[derive(Debug, Clone, Default)]
 pub struct SupportPlan {
@@ -63,6 +82,7 @@ impl Default for LayerSupportData {
 
 #[derive(Debug, Clone)]
 struct TreeRing {
+    branch_id: usize,
     center: Vec2,
     segments: Vec<Segment2D>,
     is_brim: bool,
@@ -83,6 +103,7 @@ struct NormalSpan {
 
 #[derive(Debug, Clone, Copy)]
 struct TreeBranch {
+    id: usize,
     x: f64,
     y: f64,
     radius: f64,
@@ -156,7 +177,9 @@ impl SupportPlan {
                 mesh,
                 bounds.min.z,
                 &overhang_points,
+                &slice_zs[..layer_count],
                 &print_zs[..layer_count],
+                bins,
                 settings,
             ),
             SupportType::Tree => build_tree_supports(
@@ -231,10 +254,11 @@ impl SupportPlan {
                 if model_contours.is_empty() {
                     return raw.clone();
                 }
-                raw.iter()
-                    .copied()
-                    .filter(|&seg| segment_clears_contours(seg, model_contours, min_dist_sq))
-                    .collect()
+                let mut out = Vec::with_capacity(raw.len());
+                for &seg in raw {
+                    push_trimmed_segment(&mut out, seg, model_contours, min_dist_sq);
+                }
+                out
             }
             LayerSupportData::TreeRings(rings) => {
                 let mut out = Vec::new();
@@ -278,6 +302,62 @@ impl SupportPlan {
                 }
                 out
             }
+        }
+    }
+}
+
+fn point_clears_contours(pt: Vec2, model_contours: &[Polyline2D], min_dist_sq: f64) -> bool {
+    if point_in_contours(pt, model_contours) {
+        return false;
+    }
+    if min_dist_sq <= 0.0 {
+        return true;
+    }
+    for contour in model_contours {
+        if min_dist_sq_to_contour(pt, contour) < min_dist_sq {
+            return false;
+        }
+    }
+    true
+}
+
+fn push_trimmed_segment(
+    out: &mut Vec<Segment2D>,
+    seg: Segment2D,
+    model_contours: &[Polyline2D],
+    min_dist_sq: f64,
+) {
+    if segment_clears_contours(seg, model_contours, min_dist_sq) {
+        out.push(seg);
+        return;
+    }
+    let len = seg.length();
+    if len <= 0.5 {
+        return;
+    }
+    let steps = (len / 0.5).ceil().clamp(2.0, 200.0) as usize;
+    let mut run_start: Option<Vec2> = None;
+    let mut run_end = seg.a;
+    for i in 0..=steps {
+        let t = (i as f64) / (steps as f64);
+        let pt = Vec2::new(
+            seg.a.x + t * (seg.b.x - seg.a.x),
+            seg.a.y + t * (seg.b.y - seg.a.y),
+        );
+        if point_clears_contours(pt, model_contours, min_dist_sq) {
+            if run_start.is_none() {
+                run_start = Some(pt);
+            }
+            run_end = pt;
+        } else if let Some(s) = run_start.take() {
+            if s.distance_to(run_end) >= 0.4 {
+                out.push(Segment2D::new(s, run_end));
+            }
+        }
+    }
+    if let Some(s) = run_start {
+        if s.distance_to(run_end) >= 0.4 {
+            out.push(Segment2D::new(s, run_end));
         }
     }
 }
@@ -422,10 +502,21 @@ fn build_normal_supports(
     mesh: &Mesh,
     z_min: f64,
     overhang_points: &[OverhangPoint],
+    slice_zs: &[f64],
     print_zs: &[f64],
+    bins: Option<&[Vec<Triangle>]>,
     settings: &SliceSettings,
 ) -> Vec<LayerSupportData> {
     let spacing = settings.support_spacing();
+    let plate_only = settings.support_placement == SupportPlacement::BuildPlateOnly;
+    let layer0_segs = if plate_only && !slice_zs.is_empty() {
+        match bins {
+            Some(b) if !b.is_empty() => slice_triangles_raw(&b[0], slice_zs[0]),
+            _ => Slicer::slice_mesh_at_z(mesh, slice_zs[0]),
+        }
+    } else {
+        Vec::new()
+    };
     let mut cells: BTreeMap<(i64, i64), f64> = BTreeMap::new();
 
     for pt in overhang_points {
@@ -446,7 +537,14 @@ fn build_normal_supports(
         }
         let px = (cx as f64 + 0.5) * spacing;
         let py = (cy as f64 + 0.5) * spacing;
-        let z_bottom = match find_lower_surface_z(mesh, px, py, z_overhang) {
+        let lower = find_lower_surface_z(mesh, px, py, z_overhang);
+        if plate_only
+            && (lower.is_some()
+                || (!layer0_segs.is_empty() && point_in_segments(Vec2::new(px, py), &layer0_segs)))
+        {
+            continue;
+        }
+        let z_bottom = match lower {
             Some(z_lower) => (z_lower + settings.support_z_gap).max(z_min),
             None => z_min,
         };
@@ -556,9 +654,12 @@ fn build_tree_supports(
         return per_layer;
     }
 
+    let plate_only = settings.support_placement == SupportPlacement::BuildPlateOnly;
     let mut tips_by_layer: Vec<Vec<TreeBranch>> = vec![Vec::new(); layer_count];
     let mut tip_slices: BTreeMap<usize, Vec<Segment2D>> = BTreeMap::new();
     let mut max_top_layer = 0usize;
+    let mut next_branch_id: usize = 0;
+    let mut merged_into: Vec<Option<usize>> = Vec::new();
 
     for tip in tips {
         let z_tip = tip.z - settings.support_z_gap;
@@ -573,7 +674,11 @@ fn build_tree_supports(
             continue;
         }
         max_top_layer = max_top_layer.max(top_idx);
+        let id = next_branch_id;
+        next_branch_id += 1;
+        merged_into.push(None);
         tips_by_layer[top_idx].push(TreeBranch {
+            id,
             x: tip.x,
             y: tip.y,
             radius: 0.65,
@@ -583,6 +688,7 @@ fn build_tree_supports(
 
     let lean_tan = 40.0_f64.to_radians().tan();
     let mut active: Vec<TreeBranch> = Vec::new();
+    let mut valid_roots: BTreeSet<usize> = BTreeSet::new();
 
     for layer_idx in (0..=max_top_layer).rev() {
         if !tips_by_layer[layer_idx].is_empty() {
@@ -598,6 +704,7 @@ fn build_tree_supports(
             let mut trunk_segs = Vec::with_capacity(12);
             push_circle_ring(&mut trunk_segs, branch.x, branch.y, branch.radius, 12);
             rings.push(TreeRing {
+                branch_id: branch.id,
                 center: Vec2::new(branch.x, branch.y),
                 segments: trunk_segs,
                 is_brim: false,
@@ -613,6 +720,7 @@ fn build_tree_supports(
                     12,
                 );
                 rings.push(TreeRing {
+                    branch_id: branch.id,
                     center: Vec2::new(branch.x, branch.y),
                     segments: brim_segs,
                     is_brim: true,
@@ -622,6 +730,21 @@ fn build_tree_supports(
         per_layer[layer_idx] = LayerSupportData::TreeRings(rings);
 
         if layer_idx == 0 {
+            if plate_only {
+                let layer0_segs = match bins {
+                    Some(b) => slice_triangles_raw(&b[0], slice_zs[0]),
+                    None => Slicer::slice_mesh_at_z(mesh, slice_zs[0]),
+                };
+                for b in &active {
+                    let pt = Vec2::new(b.x, b.y);
+                    let clear = layer0_segs.is_empty()
+                        || (!point_in_segments(pt, &layer0_segs)
+                            && min_dist_sq_to_segments(pt, &layer0_segs) >= 0.55 * 0.55);
+                    if clear {
+                        valid_roots.insert(b.id);
+                    }
+                }
+            }
             break;
         }
 
@@ -669,8 +792,22 @@ fn build_tree_supports(
             branch.radius = branch.radius.max(target_r).min(5.5);
         }
 
+        if plate_only && !next_slice_segs.is_empty() {
+            active.retain(|b| !point_in_segments(Vec2::new(b.x, b.y), &next_slice_segs));
+        }
+
         // Merge branches whose trunks touch.
-        merge_close_branches(&mut active);
+        merge_close_branches(&mut active, &mut merged_into);
+    }
+
+    if plate_only {
+        for layer_data in &mut per_layer {
+            if let LayerSupportData::TreeRings(rings) = layer_data {
+                rings.retain(|r| {
+                    valid_roots.contains(&resolve_branch_root(r.branch_id, &merged_into))
+                });
+            }
+        }
     }
 
     per_layer
@@ -712,7 +849,7 @@ fn cluster_tree_tips(
         .collect()
 }
 
-fn merge_close_branches(branches: &mut Vec<TreeBranch>) {
+fn merge_close_branches(branches: &mut Vec<TreeBranch>, merged_into: &mut [Option<usize>]) {
     let mut i = 0;
     while i < branches.len() {
         let mut j = i + 1;
@@ -729,6 +866,9 @@ fn merge_close_branches(branches: &mut Vec<TreeBranch>) {
                 branches[i].y = (branches[i].y * a1 + branches[j].y * a2) / total_a;
                 branches[i].radius = branches[i].radius.hypot(branches[j].radius).min(5.5);
                 branches[i].tip_layer = branches[i].tip_layer.max(branches[j].tip_layer);
+                if let Some(slot) = merged_into.get_mut(branches[j].id) {
+                    *slot = Some(branches[i].id);
+                }
                 branches.swap_remove(j);
             } else {
                 j += 1;
@@ -736,6 +876,27 @@ fn merge_close_branches(branches: &mut Vec<TreeBranch>) {
         }
         i += 1;
     }
+}
+
+fn resolve_branch_root(mut id: usize, merged_into: &[Option<usize>]) -> usize {
+    for _ in 0..merged_into.len() {
+        match merged_into.get(id).copied().flatten() {
+            Some(parent) if parent != id => id = parent,
+            _ => break,
+        }
+    }
+    id
+}
+
+fn min_dist_sq_to_segments(pt: Vec2, segs: &[Segment2D]) -> f64 {
+    let mut best = f64::INFINITY;
+    for seg in segs {
+        let (_, d_sq) = closest_point_on_segment(pt, seg.a, seg.b);
+        if d_sq < best {
+            best = d_sq;
+        }
+    }
+    best
 }
 
 fn nudge_away_from_segments(branch: &mut TreeBranch, segs: &[Segment2D], max_shift: f64) {

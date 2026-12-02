@@ -59,8 +59,9 @@
                     <span id="hud-time">Est. Time: —</span>
                 </div>
                 <div class="toolpath-legend" aria-label="Toolpath color legend">
-                    <span class="legend-item"><i class="legend-dot" style="background:#facc26"></i>Skirt / Brim</span>
+                    <span class="legend-item"><i class="legend-dot" style="background:#facc26"></i>Skirt / Brim / Raft</span>
                     <span class="legend-item"><i class="legend-dot" style="background:#ff8c1a"></i>Perimeter</span>
+                    <span class="legend-item"><i class="legend-dot" style="background:#f472b6"></i>Top/Bottom</span>
                     <span class="legend-item"><i class="legend-dot" style="background:#33d9f2"></i>Infill</span>
                     <span class="legend-item"><i class="legend-dot" style="background:#59eb73"></i>Support</span>
                     <span class="legend-item"><i class="legend-dot" style="background:#73738c"></i>Travel</span>
@@ -188,11 +189,19 @@
                         <span>Overhang (°)</span>
                         <input id="set-support-angle" type="number" step="5" min="15" max="80" value="45">
                     </label>
+                    <label class="setting-field setting-field-full">
+                        <span>Support Placement</span>
+                        <select id="set-support-placement">
+                            <option value="everywhere" selected>Everywhere</option>
+                            <option value="buildplate_only">Build Plate / Raft Only</option>
+                        </select>
+                    </label>
                     <label class="setting-field">
                         <span>Adhesion</span>
                         <select id="set-adhesion">
                             <option value="skirt" selected>Skirt</option>
                             <option value="brim">Brim (5 mm)</option>
+                            <option value="raft">Raft (5 mm)</option>
                             <option value="none">None</option>
                         </select>
                     </label>

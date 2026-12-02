@@ -306,7 +306,13 @@ impl GCodeEmitter {
                 settings.fan_disable_layers
             );
         }
+        let _ = writeln!(out, "; Adhesion: {}", settings.adhesion_type.as_str());
         let _ = writeln!(out, "; Support: {}", settings.support_type.as_str());
+        let _ = writeln!(
+            out,
+            "; Support placement: {}",
+            settings.support_placement.as_str()
+        );
 
         let purge_pts = layers
             .first()

@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 
 use gslicer_core::{
     AdhesionType, DriverAction, GCodeEmitter, MaterialPreset, PrinterModelInfo, PrinterProfile,
-    PrinterStatus, SliceLayer, SliceSettings, SupportType,
+    PrinterStatus, SliceLayer, SliceSettings, SupportPlacement, SupportType,
 };
 use gslicer_drivers::{FlashForgeOp, FlashForgeSession};
 use serde::{Deserialize, Serialize};
@@ -1695,6 +1695,8 @@ impl FrontendApp {
         let adhesion_type = AdhesionType::from_str_lossy(&host.dom_get_value("set-adhesion"));
         let z_hop = parse_f64(&host.dom_get_value("set-z-hop"), 0.35).clamp(0.0, 5.0);
         let support_type = SupportType::from_str_lossy(&host.dom_get_value("set-support-type"));
+        let support_placement =
+            SupportPlacement::from_str_lossy(&host.dom_get_value("set-support-placement"));
         let support_overhang_angle =
             parse_f64(&host.dom_get_value("set-support-angle"), 45.0).clamp(15.0, 80.0);
 
@@ -1722,7 +1724,11 @@ impl FrontendApp {
             skirt_loops: 2,
             skirt_distance: 3.0,
             brim_width: 5.0,
+            raft_layers: 3,
+            raft_margin: 5.0,
+            raft_air_gap: 0.20,
             support_type,
+            support_placement,
             support_overhang_angle,
             support_density: 15,
             support_z_gap: layer_height,
@@ -1943,6 +1949,27 @@ mod tests {
         assert_eq!(host.downloads.len(), 1);
         assert!(host.downloads[0].0.ends_with(".gx"));
         assert_eq!(&host.downloads[0].1[..12], b"xgcode 1.0\n\0");
+
+        // Verify Raft + BuildPlateOnly support settings round-trip cleanly.
+        host.values.insert("set-adhesion".into(), "raft".into());
+        host.values
+            .insert("set-support-placement".into(), "buildplate_only".into());
+        app.on_click(&mut host, "btn-slice");
+        while app.slicing {
+            host.now += 20.0;
+            app.on_frame(&mut host);
+        }
+        assert_eq!(app.sliced_layers, 43);
+        assert!(app.runtime.layers[0]
+            .toolpaths
+            .iter()
+            .any(|tp| tp.kind == gslicer_core::MoveKind::Skirt));
+        assert_eq!(app.runtime.layers[3].index, 3);
+        assert!((app.runtime.layers[3].z - 2.2).abs() < 1.0e-6);
+        assert!(app.runtime.layers[3]
+            .toolpaths
+            .iter()
+            .any(|tp| tp.kind == gslicer_core::MoveKind::SolidInfill));
     }
 
     #[test]

@@ -111,6 +111,7 @@ impl Polyline2D {
 /// assert_ne!(MoveKind::Perimeter, MoveKind::Travel);
 /// assert_ne!(MoveKind::OuterPerimeter, MoveKind::Perimeter);
 /// assert_ne!(MoveKind::Perimeter, MoveKind::Infill);
+/// assert_ne!(MoveKind::SolidInfill, MoveKind::Infill);
 /// assert_ne!(MoveKind::Support, MoveKind::Infill);
 /// assert_ne!(MoveKind::Skirt, MoveKind::OuterPerimeter);
 /// ```
@@ -122,6 +123,7 @@ pub enum MoveKind {
     Perimeter,
     OuterPerimeter,
     Infill,
+    SolidInfill,
     Support,
 }
 
@@ -215,12 +217,14 @@ impl SliceLayer {
     /// layer.toolpaths.push(ToolpathSegment::new(Vec2::new(-5.0, 0.0), Vec2::new(0.0, 0.0), MoveKind::Skirt));
     /// layer.toolpaths.push(ToolpathSegment::new(Vec2::new(0.0, 0.0), Vec2::new(5.0, 0.0), MoveKind::Perimeter));
     /// layer.toolpaths.push(ToolpathSegment::new(Vec2::new(5.0, 0.0), Vec2::new(8.0, 0.0), MoveKind::Travel));
-    /// layer.toolpaths.push(ToolpathSegment::new(Vec2::new(8.0, 0.0), Vec2::new(10.0, 0.0), MoveKind::Support));
+    /// layer.toolpaths.push(ToolpathSegment::new(Vec2::new(8.0, 0.0), Vec2::new(10.0, 0.0), MoveKind::SolidInfill));
+    /// layer.toolpaths.push(ToolpathSegment::new(Vec2::new(10.0, 0.0), Vec2::new(12.0, 0.0), MoveKind::Support));
     /// let mut no_travel = Vec::new();
     /// layer.append_to_line_buffer_filtered(&mut no_travel, false);
-    /// assert_eq!(no_travel.len(), 36);
+    /// assert_eq!(no_travel.len(), 48);
     /// assert!((no_travel[3] - 0.98).abs() < 1.0e-5 && (no_travel[4] - 0.80).abs() < 1.0e-5);
-    /// assert!((no_travel[27] - 0.35).abs() < 1.0e-5 && (no_travel[28] - 0.92).abs() < 1.0e-5);
+    /// assert!((no_travel[27] - 0.96).abs() < 1.0e-5 && (no_travel[28] - 0.45).abs() < 1.0e-5);
+    /// assert!((no_travel[39] - 0.35).abs() < 1.0e-5 && (no_travel[40] - 0.92).abs() < 1.0e-5);
     /// ```
     pub fn append_to_line_buffer_filtered(&self, buf: &mut Vec<f32>, include_travel: bool) {
         let zf = self.z as f32;
@@ -233,6 +237,7 @@ impl SliceLayer {
                 MoveKind::Perimeter => (1.0f32, 0.55f32, 0.1f32),
                 MoveKind::OuterPerimeter => (1.0f32, 0.48f32, 0.08f32),
                 MoveKind::Infill => (0.2f32, 0.85f32, 0.95f32),
+                MoveKind::SolidInfill => (0.96f32, 0.45f32, 0.71f32),
                 MoveKind::Support => (0.35f32, 0.92f32, 0.45f32),
                 MoveKind::Travel => (0.45f32, 0.45f32, 0.55f32),
             };
@@ -700,7 +705,142 @@ impl Slicer {
         out
     }
 
-    /// Generates parallel rectilinear infill segments across closed contours at `angle_deg`.
+    /// Computes a convex 2D raft outline enclosing `contours` and `supports`, expanded by `margin` mm.
+    ///
+    /// ```
+    /// use gslicer_core::{Polyline2D, Segment2D, Slicer, Vec2};
+    /// let mut sq = Polyline2D::new();
+    /// sq.closed = true;
+    /// sq.points = vec![
+    ///     Vec2::new(0.0, 0.0),
+    ///     Vec2::new(10.0, 0.0),
+    ///     Vec2::new(10.0, 10.0),
+    ///     Vec2::new(0.0, 10.0),
+    /// ];
+    /// let sup = Segment2D::new(Vec2::new(15.0, 2.0), Vec2::new(15.0, 8.0));
+    /// let outline = Slicer::generate_raft_outline(&[sq], &[sup], 5.0).unwrap();
+    /// assert!(outline.closed);
+    /// assert!(outline.signed_area() > 200.0);
+    /// assert!(Slicer::generate_raft_outline(&[], &[], 5.0).is_none());
+    /// ```
+    pub fn generate_raft_outline(
+        contours: &[Polyline2D],
+        supports: &[Segment2D],
+        margin: f64,
+    ) -> Option<Polyline2D> {
+        let mut pts = Vec::new();
+        for c in contours {
+            pts.extend_from_slice(&c.points);
+        }
+        for s in supports {
+            pts.push(s.a);
+            pts.push(s.b);
+        }
+        if pts.is_empty() {
+            return None;
+        }
+        let hull = Self::convex_hull_2d(&pts).or_else(|| {
+            let mut min_x = f64::INFINITY;
+            let mut max_x = f64::NEG_INFINITY;
+            let mut min_y = f64::INFINITY;
+            let mut max_y = f64::NEG_INFINITY;
+            for &p in &pts {
+                if p.x.is_finite() && p.y.is_finite() {
+                    min_x = min_x.min(p.x);
+                    max_x = max_x.max(p.x);
+                    min_y = min_y.min(p.y);
+                    max_y = max_y.max(p.y);
+                }
+            }
+            if !min_x.is_finite() {
+                return None;
+            }
+            Some(Polyline2D {
+                points: vec![
+                    Vec2::new(min_x - 0.5, min_y - 0.5),
+                    Vec2::new(max_x + 0.5, min_y - 0.5),
+                    Vec2::new(max_x + 0.5, max_y + 0.5),
+                    Vec2::new(min_x - 0.5, max_y + 0.5),
+                ],
+                closed: true,
+            })
+        })?;
+        let expand = margin.max(0.0);
+        if expand > 1.0e-6 {
+            offset_convex_ccw_rounded(&hull, expand).or(Some(hull))
+        } else {
+            Some(hull)
+        }
+    }
+
+    /// Generates `settings.raft_layers` raft foundation layers starting above `z_min`.
+    ///
+    /// Layer 0 prints a coarse bed-grip base at `first_layer_height`; upper layers build a dense
+    /// alternating interface platform tagged as `MoveKind::Skirt`.
+    ///
+    /// ```
+    /// use gslicer_core::{MoveKind, Polyline2D, SliceSettings, Slicer, Vec2};
+    /// let mut outline = Polyline2D::new();
+    /// outline.closed = true;
+    /// outline.points = vec![
+    ///     Vec2::new(-10.0, -10.0),
+    ///     Vec2::new(10.0, -10.0),
+    ///     Vec2::new(10.0, 10.0),
+    ///     Vec2::new(-10.0, 10.0),
+    /// ];
+    /// let settings = SliceSettings::default();
+    /// let raft = Slicer::generate_raft_layers(&outline, 0.0, &settings);
+    /// assert_eq!(raft.len(), 3);
+    /// assert!((raft[0].z - 0.2).abs() < 1.0e-9);
+    /// assert!((raft[2].z - 0.6).abs() < 1.0e-9);
+    /// assert!(raft.iter().all(|l| !l.toolpaths.is_empty()
+    ///     && l.toolpaths.iter().all(|t| t.kind == MoveKind::Skirt || t.kind == MoveKind::Travel)));
+    /// ```
+    pub fn generate_raft_layers(
+        outline: &Polyline2D,
+        z_min: f64,
+        settings: &SliceSettings,
+    ) -> Vec<SliceLayer> {
+        let ew = settings.extrusion_width;
+        if settings.raft_layers == 0 || !outline.closed || outline.points.len() < 3 || ew <= 0.0 {
+            return Vec::new();
+        }
+        let mut layers = Vec::with_capacity(settings.raft_layers);
+        for r in 0..settings.raft_layers {
+            let layer_h = if r == 0 {
+                settings.first_layer_height
+            } else {
+                settings.layer_height
+            };
+            let print_z = z_min + settings.first_layer_height + (r as f64) * settings.layer_height;
+            let mut layer = SliceLayer::new(r, print_z, layer_h);
+            let p0 = Self::offset_contour_inward(outline, 0.5 * ew)
+                .unwrap_or_else(|| outline.clone());
+            let mut loops = vec![p0.clone()];
+            let (fill_bound, spacing, angle) = if r == 0 {
+                let mut inner = p0.clone();
+                if let Some(p1) = Self::offset_contour_inward(&p0, ew) {
+                    inner = p1.clone();
+                    loops.push(p1);
+                }
+                (inner, ew * 2.5, 0.0)
+            } else if r + 1 == settings.raft_layers {
+                (p0, ew * 1.05, 45.0)
+            } else {
+                let ang = if r % 2 == 1 { 90.0 } else { 0.0 };
+                (p0, ew * 1.5, ang)
+            };
+            let fill = Self::generate_rectilinear_infill(&[fill_bound], spacing, angle);
+            layer.skirt = loops;
+            let mut cur_pos: Option<Vec2> = None;
+            for poly in &layer.skirt {
+                append_polyline(&mut layer.toolpaths, poly, MoveKind::Skirt, &mut cur_pos);
+            }
+            append_segments_serpentine(&mut layer.toolpaths, &fill, MoveKind::Skirt, &mut cur_pos);
+            layers.push(layer);
+        }
+        layers
+    }
     ///
     /// ```
     /// use gslicer_core::{Polyline2D, Slicer, Vec2};
@@ -782,11 +922,10 @@ impl Slicer {
         result
     }
 
-    /// Generates rectilinear infill with 100% solid top/bottom skins for regions exposed to `neighbor_slices`.
+    /// Generates rectilinear infill separated into `(sparse_segments, solid_skin_segments)` using `neighbor_slices`.
     ///
-    /// Areas covered by every slice in `neighbor_slices` receive `sparse_spacing` (when `> 0.0`),
-    /// while any area uncovered by at least one neighbor receives solid `solid_spacing` infill
-    /// expanded by `solid_spacing` under adjacent walls for anchoring.
+    /// Regions uncovered by at least one neighbor slice receive solid `solid_spacing` infill
+    /// expanded by `solid_spacing` under adjacent walls, while covered interiors receive `sparse_spacing`.
     ///
     /// ```
     /// use gslicer_core::{Polyline2D, Segment2D, Slicer, Vec2};
@@ -798,36 +937,40 @@ impl Slicer {
     ///     Vec2::new(20.0, 10.0),
     ///     Vec2::new(0.0, 10.0),
     /// ];
-    /// // Neighbor only covers the left half [0..10], so the right half [10..20] is an exposed roof.
     /// let nbr = vec![
     ///     Segment2D::new(Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0)),
     ///     Segment2D::new(Vec2::new(10.0, 0.0), Vec2::new(10.0, 10.0)),
     ///     Segment2D::new(Vec2::new(10.0, 10.0), Vec2::new(0.0, 10.0)),
     ///     Segment2D::new(Vec2::new(0.0, 10.0), Vec2::new(0.0, 0.0)),
     /// ];
-    /// let segs = Slicer::generate_rectilinear_infill_with_skins(&[sq], &[&nbr], 0.5, 2.5, 0.0);
-    /// let left_segs = segs.iter().filter(|s| (s.a.x + s.b.x) * 0.5 < 9.0).count();
-    /// let right_segs = segs.iter().filter(|s| (s.a.x + s.b.x) * 0.5 > 11.0).count();
-    /// assert!(right_segs > left_segs * 3);
+    /// let (sparse, solid) = Slicer::generate_rectilinear_infill_and_skins(&[sq], &[&nbr], 0.5, 2.5, 0.0);
+    /// assert!(!sparse.is_empty());
+    /// assert!(solid.len() > sparse.len() * 2);
     /// ```
-    pub fn generate_rectilinear_infill_with_skins(
+    pub fn generate_rectilinear_infill_and_skins(
         contours: &[Polyline2D],
         neighbor_slices: &[&[Segment2D]],
         solid_spacing: f64,
         sparse_spacing: f64,
         angle_deg: f64,
-    ) -> Vec<Segment2D> {
+    ) -> (Vec<Segment2D>, Vec<Segment2D>) {
         if contours.is_empty() || solid_spacing <= 0.0 {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
         if sparse_spacing > 0.0 && sparse_spacing <= solid_spacing + 1.0e-6 {
-            return Self::generate_rectilinear_infill(contours, solid_spacing, angle_deg);
+            return (
+                Vec::new(),
+                Self::generate_rectilinear_infill(contours, solid_spacing, angle_deg),
+            );
         }
         if neighbor_slices.is_empty() {
             return if sparse_spacing > 0.0 {
-                Self::generate_rectilinear_infill(contours, sparse_spacing, angle_deg)
+                (
+                    Self::generate_rectilinear_infill(contours, sparse_spacing, angle_deg),
+                    Vec::new(),
+                )
             } else {
-                Vec::new()
+                (Vec::new(), Vec::new())
             };
         }
 
@@ -857,7 +1000,7 @@ impl Slicer {
             }
         }
         if layer_edges.is_empty() || !min_y.is_finite() || !max_y.is_finite() {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
 
         let rotated_neighbors: Vec<Vec<(Vec2, Vec2)>> = neighbor_slices
@@ -942,8 +1085,53 @@ impl Slicer {
             }
         }
 
-        sparse_segs.extend(skin_segs);
-        sparse_segs
+        (sparse_segs, skin_segs)
+    }
+
+    /// Generates rectilinear infill with 100% solid top/bottom skins for regions exposed to `neighbor_slices`.
+    ///
+    /// Areas covered by every slice in `neighbor_slices` receive `sparse_spacing` (when `> 0.0`),
+    /// while any area uncovered by at least one neighbor receives solid `solid_spacing` infill
+    /// expanded by `solid_spacing` under adjacent walls for anchoring.
+    ///
+    /// ```
+    /// use gslicer_core::{Polyline2D, Segment2D, Slicer, Vec2};
+    /// let mut sq = Polyline2D::new();
+    /// sq.closed = true;
+    /// sq.points = vec![
+    ///     Vec2::new(0.0, 0.0),
+    ///     Vec2::new(20.0, 0.0),
+    ///     Vec2::new(20.0, 10.0),
+    ///     Vec2::new(0.0, 10.0),
+    /// ];
+    /// // Neighbor only covers the left half [0..10], so the right half [10..20] is an exposed roof.
+    /// let nbr = vec![
+    ///     Segment2D::new(Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0)),
+    ///     Segment2D::new(Vec2::new(10.0, 0.0), Vec2::new(10.0, 10.0)),
+    ///     Segment2D::new(Vec2::new(10.0, 10.0), Vec2::new(0.0, 10.0)),
+    ///     Segment2D::new(Vec2::new(0.0, 10.0), Vec2::new(0.0, 0.0)),
+    /// ];
+    /// let segs = Slicer::generate_rectilinear_infill_with_skins(&[sq], &[&nbr], 0.5, 2.5, 0.0);
+    /// let left_segs = segs.iter().filter(|s| (s.a.x + s.b.x) * 0.5 < 9.0).count();
+    /// let right_segs = segs.iter().filter(|s| (s.a.x + s.b.x) * 0.5 > 11.0).count();
+    /// assert!(right_segs > left_segs * 3);
+    /// ```
+    pub fn generate_rectilinear_infill_with_skins(
+        contours: &[Polyline2D],
+        neighbor_slices: &[&[Segment2D]],
+        solid_spacing: f64,
+        sparse_spacing: f64,
+        angle_deg: f64,
+    ) -> Vec<Segment2D> {
+        let (mut sparse, solid) = Self::generate_rectilinear_infill_and_skins(
+            contours,
+            neighbor_slices,
+            solid_spacing,
+            sparse_spacing,
+            angle_deg,
+        );
+        sparse.extend(solid);
+        sparse
     }
 
     /// Slices a 3D mesh synchronously into ordered `SliceLayer` toolpaths.
@@ -985,6 +1173,7 @@ impl Slicer {
             None,
             &[],
             index,
+            index,
             usize::MAX,
             slice_z,
             print_z,
@@ -999,15 +1188,16 @@ impl Slicer {
         triangles: &[Triangle],
         pre_sliced: Option<&[Segment2D]>,
         neighbor_slices: &[&[Segment2D]],
-        index: usize,
-        total_layers: usize,
+        model_index: usize,
+        output_index: usize,
+        model_total_layers: usize,
         slice_z: f64,
         print_z: f64,
         layer_h: f64,
         settings: &SliceSettings,
         support_plan: Option<&SupportPlan>,
     ) -> SliceLayer {
-        let mut layer = SliceLayer::new(index, print_z, layer_h);
+        let mut layer = SliceLayer::new(output_index, print_z, layer_h);
         let owned_segs;
         let segs = match pre_sliced {
             Some(s) => s,
@@ -1065,11 +1255,11 @@ impl Slicer {
             infill_bounds.push(last_valid);
         }
 
-        let is_bottom_solid = index < settings.bottom_solid_layers;
+        let is_bottom_solid = model_index < settings.bottom_solid_layers;
         let is_top_solid = settings.top_solid_layers > 0
-            && total_layers > 0
-            && total_layers < usize::MAX
-            && index >= total_layers.saturating_sub(settings.top_solid_layers);
+            && model_total_layers > 0
+            && model_total_layers < usize::MAX
+            && model_index >= model_total_layers.saturating_sub(settings.top_solid_layers);
         let is_solid_layer = is_bottom_solid || is_top_solid;
 
         let targets = if layer.perimeters.is_empty() {
@@ -1077,29 +1267,37 @@ impl Slicer {
         } else {
             &infill_bounds
         };
-        let angle = if index % 2 == 0 { 45.0 } else { 135.0 };
-        if is_solid_layer {
+        let angle = if model_index % 2 == 0 { 45.0 } else { 135.0 };
+        let solid_start = if is_solid_layer {
             layer.infill = Self::generate_rectilinear_infill(targets, settings.extrusion_width, angle);
+            0
         } else if !neighbor_slices.is_empty() {
-            layer.infill = Self::generate_rectilinear_infill_with_skins(
+            let (mut sparse, solid) = Self::generate_rectilinear_infill_and_skins(
                 targets,
                 neighbor_slices,
                 settings.extrusion_width,
                 settings.infill_spacing(),
                 angle,
             );
+            let split = sparse.len();
+            sparse.extend(solid);
+            layer.infill = sparse;
+            split
         } else if settings.infill_percent > 0 {
             layer.infill =
                 Self::generate_rectilinear_infill(targets, settings.infill_spacing(), angle);
-        }
+            layer.infill.len()
+        } else {
+            0
+        };
 
         if let Some(plan) = support_plan {
-            layer.supports = plan.layer_segments(index, &layer.contours, 0.55);
+            layer.supports = plan.layer_segments(model_index, &layer.contours, 0.55);
         }
 
-        if index == 0 {
+        if model_index == 0 {
             layer.skirt = match settings.adhesion_type {
-                AdhesionType::None => Vec::new(),
+                AdhesionType::None | AdhesionType::Raft => Vec::new(),
                 AdhesionType::Skirt if settings.skirt_loops > 0 => Self::generate_skirt(
                     &layer.contours,
                     &layer.supports,
@@ -1120,7 +1318,7 @@ impl Slicer {
             };
         }
 
-        build_layer_toolpaths(&mut layer, &is_outer_perim);
+        build_layer_toolpaths(&mut layer, &is_outer_perim, solid_start);
         layer
     }
 }
@@ -1150,6 +1348,8 @@ pub struct SliceJob {
     print_zs: Vec<f64>,
     layer_heights: Vec<f64>,
     support_plan: SupportPlan,
+    raft_layers: Vec<SliceLayer>,
+    raft_z_offset: f64,
     layers: Vec<SliceLayer>,
     current_index: usize,
 }
@@ -1165,6 +1365,8 @@ impl SliceJob {
             print_zs: Vec::new(),
             layer_heights: Vec::new(),
             support_plan: SupportPlan::default(),
+            raft_layers: Vec::new(),
+            raft_z_offset: 0.0,
             layers: Vec::new(),
             current_index: 0,
         };
@@ -1226,12 +1428,46 @@ impl SliceJob {
                 settings,
             );
         }
+
+        if settings.adhesion_type == AdhesionType::Raft && settings.raft_layers > 0 {
+            let segs0 = slice_bin_segments(&job.bins[0], job.slice_zs[0]);
+            let mut contours0: Vec<Polyline2D> = Slicer::stitch_contours(&segs0, 1.0e-4)
+                .into_iter()
+                .map(|c| Slicer::simplify_contour(&c, 0.025))
+                .collect();
+            job.raw_slices[0] = Some(segs0);
+
+            let supports0 = if settings.support_type != SupportType::None {
+                job.support_plan.layer_segments(0, &contours0, 0.55)
+            } else {
+                Vec::new()
+            };
+
+            if contours0.is_empty() && supports0.is_empty() && total > 1 {
+                let segs1 = slice_bin_segments(&job.bins[1], job.slice_zs[1]);
+                contours0 = Slicer::stitch_contours(&segs1, 1.0e-4)
+                    .into_iter()
+                    .map(|c| Slicer::simplify_contour(&c, 0.025))
+                    .collect();
+                job.raw_slices[1] = Some(segs1);
+            }
+
+            if let Some(outline) =
+                Slicer::generate_raft_outline(&contours0, &supports0, settings.raft_margin)
+            {
+                job.raft_layers = Slicer::generate_raft_layers(&outline, b.min.z, settings);
+                if let Some(last_raft) = job.raft_layers.last() {
+                    job.raft_z_offset = (last_raft.z - b.min.z) + settings.raft_air_gap;
+                }
+            }
+        }
+
         job
     }
 
-    /// Returns total planned layer count.
+    /// Returns total planned layer count (including any prepended raft layers).
     pub fn total_layers(&self) -> usize {
-        self.bins.len()
+        self.raft_layers.len() + self.bins.len()
     }
 
     /// Returns number of completed layers so far.
@@ -1241,7 +1477,7 @@ impl SliceJob {
 
     /// Returns true when all layers have been sliced.
     pub fn is_finished(&self) -> bool {
-        self.current_index >= self.bins.len()
+        self.current_index >= self.total_layers()
     }
 
     fn ensure_raw_slice(&mut self, layer_idx: usize) {
@@ -1258,23 +1494,30 @@ impl SliceJob {
         if self.is_finished() {
             return false;
         }
-        let idx = self.current_index;
-        let total = self.bins.len();
-        self.ensure_raw_slice(idx);
+        let output_idx = self.current_index;
+        if output_idx < self.raft_layers.len() {
+            self.layers.push(self.raft_layers[output_idx].clone());
+            self.current_index += 1;
+            return !self.is_finished();
+        }
 
-        let is_bottom_solid = idx < self.settings.bottom_solid_layers;
+        let model_idx = output_idx - self.raft_layers.len();
+        let model_total = self.bins.len();
+        self.ensure_raw_slice(model_idx);
+
+        let is_bottom_solid = model_idx < self.settings.bottom_solid_layers;
         let is_top_solid = self.settings.top_solid_layers > 0
-            && idx >= total.saturating_sub(self.settings.top_solid_layers);
+            && model_idx >= model_total.saturating_sub(self.settings.top_solid_layers);
         let is_global_solid = is_bottom_solid || is_top_solid;
 
         let mut neighbor_indices = Vec::new();
         if !is_global_solid
             && (self.settings.bottom_solid_layers > 0 || self.settings.top_solid_layers > 0)
         {
-            let start = idx.saturating_sub(self.settings.bottom_solid_layers);
-            let end = (idx + self.settings.top_solid_layers).min(total - 1);
+            let start = model_idx.saturating_sub(self.settings.bottom_solid_layers);
+            let end = (model_idx + self.settings.top_solid_layers).min(model_total - 1);
             for k in start..=end {
-                if k != idx {
+                if k != model_idx {
                     self.ensure_raw_slice(k);
                     neighbor_indices.push(k);
                 }
@@ -1288,20 +1531,21 @@ impl SliceJob {
 
         let plan = (self.settings.support_type != SupportType::None).then_some(&self.support_plan);
         let layer = Slicer::slice_layer_with_supports(
-            &self.bins[idx],
-            self.raw_slices[idx].as_deref(),
+            &self.bins[model_idx],
+            self.raw_slices[model_idx].as_deref(),
             &neighbor_slices,
-            idx,
-            total,
-            self.slice_zs[idx],
-            self.print_zs[idx],
-            self.layer_heights[idx],
+            model_idx,
+            output_idx,
+            model_total,
+            self.slice_zs[model_idx],
+            self.print_zs[model_idx] + self.raft_z_offset,
+            self.layer_heights[model_idx],
             &self.settings,
             plan,
         );
         self.layers.push(layer);
-        if idx >= self.settings.bottom_solid_layers {
-            self.raw_slices[idx - self.settings.bottom_solid_layers] = None;
+        if model_idx >= self.settings.bottom_solid_layers {
+            self.raw_slices[model_idx - self.settings.bottom_solid_layers] = None;
         }
         self.current_index += 1;
         !self.is_finished()
@@ -1718,7 +1962,7 @@ fn offset_convex_ccw_rounded(hull: &Polyline2D, radius: f64) -> Option<Polyline2
     })
 }
 
-fn build_layer_toolpaths(layer: &mut SliceLayer, is_outer_perim: &[bool]) {
+fn build_layer_toolpaths(layer: &mut SliceLayer, is_outer_perim: &[bool], solid_start: usize) {
     let mut cur_pos: Option<Vec2> = None;
 
     for poly in &layer.skirt {
@@ -1739,7 +1983,19 @@ fn build_layer_toolpaths(layer: &mut SliceLayer, is_outer_perim: &[bool]) {
             );
         }
     }
-    append_segments_serpentine(&mut layer.toolpaths, &layer.infill, MoveKind::Infill, &mut cur_pos);
+    let split = solid_start.min(layer.infill.len());
+    append_segments_serpentine(
+        &mut layer.toolpaths,
+        &layer.infill[..split],
+        MoveKind::Infill,
+        &mut cur_pos,
+    );
+    append_segments_serpentine(
+        &mut layer.toolpaths,
+        &layer.infill[split..],
+        MoveKind::SolidInfill,
+        &mut cur_pos,
+    );
     append_segments_serpentine(
         &mut layer.toolpaths,
         &layer.supports,

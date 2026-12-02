@@ -7,7 +7,7 @@ use std::process;
 
 use gslicer_core::{
     AdhesionType, GCodeEmitter, MaterialPreset, PrinterProfile, SliceSettings, Slicer, StlParser,
-    SupportType,
+    SupportPlacement, SupportType,
 };
 use gslicer_drivers::DriverRegistry;
 
@@ -18,21 +18,23 @@ fn print_usage() {
     println!("  gslicer-cli --slice <input.stl> [-o <output.gcode|output.gx>] [options]");
     println!();
     println!("Options:");
-    println!("  -h, --help                 Show this help message");
-    println!("  -V, --version              Show version");
-    println!("  --list-drivers             List built-in printer drivers and models");
-    println!("  --slice <input.stl>        Slice STL file");
-    println!("  -o <output>                Output path");
-    println!("  --printer <model>          Printer model ID (default: reprap-generic)");
-    println!("  --layer-height <mm>        Layer height in mm (default: 0.2)");
-    println!("  --infill <pct>             Infill percent 0-100 (default: 20)");
-    println!("  --perimeters <n>           Perimeter count >= 1 (default: 2)");
-    println!("  --support <mode>           Support mode: none, normal, tree (default: none)");
-    println!("  --adhesion <mode>          Bed adhesion: none, skirt, brim (default: skirt)");
-    println!("  --z-hop <mm>               Travel Z-hop lift in mm (default: 0.35)");
-    println!("  --material <preset>        Material preset: petg, pla, tpu, abs, asa");
-    println!("  --fan <pct>                Fan speed percent 0-100 after layer 4 (default: 50)");
-    println!("  --first-layer-speed <mm/s> First layer print & travel speed in mm/s (default: 5)");
+    println!("  -h, --help                   Show this help message");
+    println!("  -V, --version                Show version");
+    println!("  --list-drivers               List built-in printer drivers and models");
+    println!("  --slice <input.stl>          Slice STL file");
+    println!("  -o <output>                  Output path");
+    println!("  --printer <model>            Printer model ID (default: reprap-generic)");
+    println!("  --layer-height <mm>          Layer height in mm (default: 0.2)");
+    println!("  --infill <pct>               Infill percent 0-100 (default: 20)");
+    println!("  --perimeters <n>             Perimeter count >= 1 (default: 2)");
+    println!("  --support <mode>             Support mode: none, normal, tree (default: none)");
+    println!("  --support-placement <mode>   Support placement: everywhere, buildplate_only");
+    println!("  --support-buildplate-only    Only place supports on build plate / raft");
+    println!("  --adhesion <mode>            Bed adhesion: none, skirt, brim, raft (default: skirt)");
+    println!("  --z-hop <mm>                 Travel Z-hop lift in mm (default: 0.35)");
+    println!("  --material <preset>          Material preset: petg, pla, tpu, abs, asa");
+    println!("  --fan <pct>                  Fan speed percent 0-100 after layer 4 (default: 50)");
+    println!("  --first-layer-speed <mm/s>   First layer print & travel speed in mm/s (default: 5)");
 }
 
 fn run(args: &[String]) -> Result<(), String> {
@@ -111,6 +113,24 @@ fn run(args: &[String]) -> Result<(), String> {
                     }
                 };
             }
+            "--support-placement" => {
+                i += 1;
+                let raw = args.get(i).ok_or("Missing value for --support-placement")?;
+                settings.support_placement = match raw.trim().to_ascii_lowercase().as_str() {
+                    "everywhere" => SupportPlacement::Everywhere,
+                    "buildplate_only" | "build_plate_only" | "buildplate" | "plate" | "raft" => {
+                        SupportPlacement::BuildPlateOnly
+                    }
+                    _ => {
+                        return Err(format!(
+                            "Invalid support placement '{raw}': expected everywhere or buildplate_only"
+                        ))
+                    }
+                };
+            }
+            "--support-buildplate-only" => {
+                settings.support_placement = SupportPlacement::BuildPlateOnly;
+            }
             "--material" => {
                 i += 1;
                 material_name = Some(args.get(i).ok_or("Missing value for --material")?.clone());
@@ -122,9 +142,10 @@ fn run(args: &[String]) -> Result<(), String> {
                     "none" => AdhesionType::None,
                     "skirt" => AdhesionType::Skirt,
                     "brim" => AdhesionType::Brim,
+                    "raft" => AdhesionType::Raft,
                     _ => {
                         return Err(format!(
-                            "Invalid adhesion mode '{raw}': expected none, skirt, or brim"
+                            "Invalid adhesion mode '{raw}': expected none, skirt, brim, or raft"
                         ))
                     }
                 };

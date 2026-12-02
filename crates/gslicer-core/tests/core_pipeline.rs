@@ -1,7 +1,7 @@
 use gslicer_core::{
     AdhesionType, GCodeEmitter, MaterialPreset, Mesh, MoveKind, OriginMode, Polyline2D,
-    PrinterProfile, SliceJob, SliceLayer, SliceSettings, Slicer, StlParser, SupportType,
-    ToolpathSegment, Triangle, Vec2, Vec3,
+    PrinterProfile, SliceJob, SliceLayer, SliceSettings, Slicer, StlParser, SupportPlacement,
+    SupportType, ToolpathSegment, Triangle, Vec2, Vec3,
 };
 
 fn add_box(mesh: &mut Mesh, min: Vec3, max: Vec3) {
@@ -168,7 +168,7 @@ fn zigzag_infill_reduces_travel_and_filter_omits_travel() {
     for tp in &layer.toolpaths {
         let d = tp.start.distance_to(tp.end);
         match tp.kind {
-            MoveKind::Infill => infill_len += d,
+            MoveKind::Infill | MoveKind::SolidInfill => infill_len += d,
             MoveKind::Travel => travel_len += d,
             _ => {}
         }
@@ -279,6 +279,7 @@ fn interior_hole_contour_offsets_outward_into_solid() {
         if tp.kind == MoveKind::Perimeter
             || tp.kind == MoveKind::OuterPerimeter
             || tp.kind == MoveKind::Infill
+            || tp.kind == MoveKind::SolidInfill
         {
             let mx = (tp.start.x + tp.end.x) * 0.5;
             let my = (tp.start.y + tp.end.y) * 0.5;
@@ -753,4 +754,230 @@ fn bowden_retraction_standalone_zhop_exhaust_and_brim() {
         .toolpaths
         .iter()
         .any(|tp| tp.kind == MoveKind::Skirt));
+}
+
+#[test]
+fn interior_cabin_floor_and_ceiling_emit_solid_infill_toolpaths() {
+    // Hollow cabin: lower floor slab z=0..6 (exposed floor at z=6 across x=[0..30], y=[4..16]),
+    // two disjoint side walls along y=[0..4] and y=[16..20] from z=6..14,
+    // and roof slab z=14..18 (exposed ceiling at z=14 across interior).
+    let mut mesh = Mesh::new("hollow_cabin");
+    add_box(&mut mesh, Vec3::new(0.0, 0.0, 0.0), Vec3::new(30.0, 20.0, 6.0));
+    add_box(&mut mesh, Vec3::new(0.0, 0.0, 6.0), Vec3::new(30.0, 4.0, 14.0));
+    add_box(&mut mesh, Vec3::new(0.0, 16.0, 6.0), Vec3::new(30.0, 20.0, 14.0));
+    add_box(&mut mesh, Vec3::new(0.0, 0.0, 14.0), Vec3::new(30.0, 20.0, 18.0));
+
+    let mut settings = SliceSettings::default();
+    settings.layer_height = 1.0;
+    settings.first_layer_height = 1.0;
+    settings.infill_percent = 20;
+    settings.bottom_solid_layers = 2;
+    settings.top_solid_layers = 2;
+
+    let layers = Slicer::slice_mesh(&mesh, &settings);
+    assert_eq!(layers.len(), 18);
+
+    // Cabin floor top layers (4, 5) have SolidInfill segments inside interior cavity.
+    for idx in [4usize, 5] {
+        let solid_in_interior = layers[idx]
+            .toolpaths
+            .iter()
+            .filter(|t| {
+                let mx = (t.start.x + t.end.x) * 0.5;
+                let my = (t.start.y + t.end.y) * 0.5;
+                t.kind == MoveKind::SolidInfill
+                    && mx >= 6.0
+                    && mx <= 24.0
+                    && my >= 6.0
+                    && my <= 14.0
+            })
+            .count();
+        assert!(solid_in_interior > 10, "Cabin floor L{idx} missing SolidInfill");
+    }
+
+    // Mid-wall layer (9) has sparse Infill in walls and zero false SolidInfill.
+    assert!(!layers[9]
+        .toolpaths
+        .iter()
+        .any(|t| t.kind == MoveKind::SolidInfill));
+    assert!(layers[9]
+        .toolpaths
+        .iter()
+        .any(|t| t.kind == MoveKind::Infill));
+
+    // Cabin ceiling underside layers (14, 15) emit SolidInfill across the interior span.
+    for idx in [14usize, 15] {
+        let ceiling_solid = layers[idx]
+            .toolpaths
+            .iter()
+            .filter(|t| {
+                let mx = (t.start.x + t.end.x) * 0.5;
+                let my = (t.start.y + t.end.y) * 0.5;
+                t.kind == MoveKind::SolidInfill
+                    && mx >= 6.0
+                    && mx <= 24.0
+                    && my >= 6.0
+                    && my <= 14.0
+            })
+            .count();
+        assert!(ceiling_solid > 10, "Cabin ceiling L{idx} missing SolidInfill");
+    }
+}
+
+#[test]
+fn raft_prepends_layers_lifts_model_with_air_gap_and_keeps_bottom_skins() {
+    let mut profile = PrinterProfile::default();
+    profile.origin_mode = OriginMode::Center;
+
+    let mut cube = StlParser::build_unit_cube(20.0);
+    cube.center_on_bed_with_origin(profile.bed_width, profile.bed_depth, true);
+
+    let mut settings = SliceSettings::default();
+    settings.layer_height = 0.5;
+    settings.first_layer_height = 0.5;
+    settings.adhesion_type = AdhesionType::Raft;
+    settings.raft_layers = 3;
+    settings.raft_margin = 5.0;
+    settings.raft_air_gap = 0.20;
+    settings.bottom_solid_layers = 2;
+    settings.top_solid_layers = 2;
+
+    let layers = Slicer::slice_mesh(&cube, &settings);
+    assert_eq!(layers.len(), 43);
+
+    for (r, expected_z) in [(0usize, 0.5), (1, 1.0), (2, 1.5)] {
+        assert_eq!(layers[r].index, r);
+        assert!((layers[r].z - expected_z).abs() < 1.0e-6);
+        assert!(layers[r]
+            .toolpaths
+            .iter()
+            .any(|t| t.kind == MoveKind::Skirt));
+        assert!(!layers[r]
+            .toolpaths
+            .iter()
+            .any(|t| t.kind == MoveKind::Perimeter || t.kind == MoveKind::OuterPerimeter));
+    }
+
+    // Raft footprint extends ~5 mm beyond the [-10..10] cube.
+    let raft_max_x = layers[0]
+        .toolpaths
+        .iter()
+        .filter(|t| t.kind == MoveKind::Skirt)
+        .map(|t| t.start.x.max(t.end.x))
+        .fold(f64::NEG_INFINITY, f64::max);
+    assert!(raft_max_x > 14.0 && raft_max_x < 16.0, "raft_max_x={raft_max_x}");
+
+    // Model layer 0 (layers[3]) is lifted by raft height (1.5) + air gap (0.20) + first_layer (0.5) = 2.20.
+    assert_eq!(layers[3].index, 3);
+    assert!((layers[3].z - 2.20).abs() < 1.0e-6);
+    assert!(!layers[3]
+        .toolpaths
+        .iter()
+        .any(|t| t.kind == MoveKind::Skirt));
+    assert!(
+        layers[3]
+            .toolpaths
+            .iter()
+            .any(|t| t.kind == MoveKind::SolidInfill),
+        "Model layer 0 must still get bottom solid infill on top of raft"
+    );
+
+    let gcode = GCodeEmitter::emit(&layers, &profile, &settings);
+    assert!(gcode.contains("; Adhesion: raft"));
+    assert!(gcode.contains(";PURGE_LINE"));
+    let l0 = gcode
+        .split(";LAYER:0")
+        .nth(1)
+        .unwrap()
+        .split(";LAYER:1")
+        .next()
+        .unwrap();
+    assert!(l0.contains("F300"));
+    assert!(!l0.contains("F4800"));
+}
+
+#[test]
+fn buildplate_only_supports_prune_model_resting_normal_and_tree_supports() {
+    // Mesh with:
+    // - Lower base box x=[0..12], y=[0..10], z=[0..4] (deck top at z=4)
+    // - Supporting wall x=[0..4], y=[0..10], z=[4..12]
+    // - Overhang balcony above the lower deck x=[4..12], y=[0..10], z=[10..12]
+    // - Exterior cantilever wing above open build plate x=[12..24], y=[0..10], z=[10..12]
+    let mut mesh = Mesh::new("deck_plus_cantilever");
+    add_box(&mut mesh, Vec3::new(0.0, 0.0, 0.0), Vec3::new(12.0, 10.0, 4.0));
+    add_box(&mut mesh, Vec3::new(0.0, 0.0, 4.0), Vec3::new(4.0, 10.0, 12.0));
+    add_box(&mut mesh, Vec3::new(4.0, 0.0, 10.0), Vec3::new(24.0, 10.0, 12.0));
+
+    for support_type in [SupportType::Normal, SupportType::Tree] {
+        let mut everywhere = SliceSettings::default();
+        everywhere.layer_height = 1.0;
+        everywhere.first_layer_height = 1.0;
+        everywhere.support_type = support_type;
+        everywhere.support_placement = SupportPlacement::Everywhere;
+        let every_layers = Slicer::slice_mesh(&mesh, &everywhere);
+
+        // Above the z=4 deck (say layer 6, z=7), Everywhere places support above x in [4..11.5].
+        let has_above_deck_everywhere = every_layers[6].supports.iter().any(|s| {
+            let mx = (s.a.x + s.b.x) * 0.5;
+            mx > 4.5 && mx < 11.5
+        });
+        assert!(
+            has_above_deck_everywhere,
+            "Expected {support_type:?} Everywhere to place support above deck"
+        );
+
+        let mut plate_only = everywhere.clone();
+        plate_only.support_placement = SupportPlacement::BuildPlateOnly;
+        let plate_layers = Slicer::slice_mesh(&mesh, &plate_only);
+
+        // Zero support segments above the lower deck x=[4.2..11.8] at layer 6.
+        let has_above_deck_plate = plate_layers[6].supports.iter().any(|s| {
+            let mx = (s.a.x + s.b.x) * 0.5;
+            mx > 4.2 && mx < 11.8
+        });
+        assert!(
+            !has_above_deck_plate,
+            "Expected {support_type:?} BuildPlateOnly to omit supports resting on lower deck"
+        );
+
+        // Exterior cantilever wing x > 13 keeps supports all the way down to layer 0.
+        let has_exterior_at_l0 = plate_layers[0]
+            .supports
+            .iter()
+            .any(|s| (s.a.x + s.b.x) * 0.5 > 13.0);
+        let has_exterior_at_l6 = plate_layers[6]
+            .supports
+            .iter()
+            .any(|s| (s.a.x + s.b.x) * 0.5 > 13.0);
+        assert!(has_exterior_at_l0, "{support_type:?} BuildPlateOnly should keep L0 exterior support");
+        assert!(has_exterior_at_l6, "{support_type:?} BuildPlateOnly should keep L6 exterior support");
+    }
+
+    // Raft + Tree + BuildPlateOnly wraps both model layer 0 and the exterior tree trunks.
+    let mut raft_settings = SliceSettings::default();
+    raft_settings.layer_height = 1.0;
+    raft_settings.first_layer_height = 1.0;
+    raft_settings.adhesion_type = AdhesionType::Raft;
+    raft_settings.raft_layers = 3;
+    raft_settings.raft_margin = 4.0;
+    raft_settings.support_type = SupportType::Tree;
+    raft_settings.support_placement = SupportPlacement::BuildPlateOnly;
+    let raft_layers = Slicer::slice_mesh(&mesh, &raft_settings);
+    assert_eq!(raft_layers.len(), 15);
+    let raft_max_x = raft_layers[0]
+        .toolpaths
+        .iter()
+        .filter(|t| t.kind == MoveKind::Skirt)
+        .map(|t| t.start.x.max(t.end.x))
+        .fold(f64::NEG_INFINITY, f64::max);
+    let sup_max_x = raft_layers[3]
+        .supports
+        .iter()
+        .map(|s| s.a.x.max(s.b.x))
+        .fold(f64::NEG_INFINITY, f64::max);
+    assert!(sup_max_x > 13.0);
+    assert!(
+        raft_max_x > sup_max_x + 2.0,
+        "Raft max X ({raft_max_x}) should enclose exterior tree support max X ({sup_max_x})"
+    );
 }
