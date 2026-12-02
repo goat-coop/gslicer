@@ -62,6 +62,32 @@ use crate::slicer::{Polyline2D, Segment2D, Slicer};
 /// let segs = plate_plan.layer_segments(15, &[], 0.55);
 /// assert!(!segs.is_empty());
 /// assert!(segs.iter().all(|s| s.a.x >= 4.0 || s.b.x >= 4.0));
+///
+/// // Overhang angle threshold filters sloped faces cleanly by surface angle.
+/// let mut ramp = Mesh::new("ramp_45");
+/// ramp.add_triangle(Triangle::new(
+///     Vec3::new(0.0, 0.0, 4.0),
+///     Vec3::new(0.0, 10.0, 4.0),
+///     Vec3::new(10.0, 0.0, 14.0),
+/// ));
+/// ramp.add_triangle(Triangle::new(
+///     Vec3::new(-2.0, 0.0, 0.0),
+///     Vec3::new(-1.0, 0.0, 0.0),
+///     Vec3::new(-2.0, 1.0, 0.0),
+/// ));
+/// let ramp_zs: Vec<f64> = (0..70).map(|i| 0.1 + i as f64 * 0.2).collect();
+/// let ramp_pzs: Vec<f64> = (0..70).map(|i| 0.2 + i as f64 * 0.2).collect();
+/// let ramp_hs = vec![0.2; 70];
+/// let mut steep_cfg = SliceSettings::default();
+/// steep_cfg.support_type = SupportType::Normal;
+/// steep_cfg.support_overhang_angle = 30.0;
+/// assert!(!SupportPlan::build(&ramp, &ramp_zs, &ramp_pzs, &ramp_hs, &steep_cfg)
+///     .layer_segments(10, &[], 0.55)
+///     .is_empty());
+/// steep_cfg.support_overhang_angle = 60.0;
+/// assert!(SupportPlan::build(&ramp, &ramp_zs, &ramp_pzs, &ramp_hs, &steep_cfg)
+///     .layer_segments(10, &[], 0.55)
+///     .is_empty());
 /// ```
 #[derive(Debug, Clone, Default)]
 pub struct SupportPlan {
@@ -93,6 +119,7 @@ struct OverhangPoint {
     x: f64,
     y: f64,
     z: f64,
+    area_xy: f64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -416,16 +443,15 @@ fn detect_overhang_points(
         if n.length() <= 1.0e-9 || n.z >= nz_thresh {
             continue;
         }
-
-        let cz = (tri.v0.z + tri.v1.z + tri.v2.z) / 3.0;
-        if cz > min_overhang_z {
-            points.push(OverhangPoint {
-                x: (tri.v0.x + tri.v1.x + tri.v2.x) / 3.0,
-                y: (tri.v0.y + tri.v1.y + tri.v2.y) / 3.0,
-                z: cz,
-            });
+        let tri_area_xy = 0.5
+            * ((tri.v1.x - tri.v0.x) * (tri.v2.y - tri.v0.y)
+                - (tri.v1.y - tri.v0.y) * (tri.v2.x - tri.v0.x))
+                .abs();
+        if tri_area_xy <= 1.0e-9 {
+            continue;
         }
 
+        let cz = (tri.v0.z + tri.v1.z + tri.v2.z) / 3.0;
         let min_x = tri.v0.x.min(tri.v1.x).min(tri.v2.x);
         let max_x = tri.v0.x.max(tri.v1.x).max(tri.v2.x);
         let min_y = tri.v0.y.min(tri.v1.y).min(tri.v2.y);
@@ -437,23 +463,49 @@ fn detect_overhang_points(
 
         // Cap per-triangle samples in case a single huge degenerate triangle spans the bed.
         if (gx1 - gx0).saturating_mul(gy1 - gy0) > 10_000 {
+            if cz > min_overhang_z {
+                points.push(OverhangPoint {
+                    x: (tri.v0.x + tri.v1.x + tri.v2.x) / 3.0,
+                    y: (tri.v0.y + tri.v1.y + tri.v2.y) / 3.0,
+                    z: cz,
+                    area_xy: tri_area_xy,
+                });
+            }
             continue;
         }
 
+        let mut hit_count = 0usize;
+        let mut samples = Vec::new();
         for gx in gx0..=gx1 {
             let px = (gx as f64 + 0.5) * sample_step;
             for gy in gy0..=gy1 {
                 let py = (gy as f64 + 0.5) * sample_step;
                 if let Some(pz) = barycentric_z_in_tri_xy(tri, px, py) {
+                    hit_count += 1;
                     if pz > min_overhang_z {
-                        points.push(OverhangPoint {
-                            x: px,
-                            y: py,
-                            z: pz,
-                        });
+                        samples.push((px, py, pz));
                     }
                 }
             }
+        }
+
+        if hit_count > 0 {
+            let per_sample_area = tri_area_xy / (hit_count as f64);
+            for (px, py, pz) in samples {
+                points.push(OverhangPoint {
+                    x: px,
+                    y: py,
+                    z: pz,
+                    area_xy: per_sample_area,
+                });
+            }
+        } else if cz > min_overhang_z {
+            points.push(OverhangPoint {
+                x: (tri.v0.x + tri.v1.x + tri.v2.x) / 3.0,
+                y: (tri.v0.y + tri.v1.y + tri.v2.y) / 3.0,
+                z: cz,
+                area_xy: tri_area_xy,
+            });
         }
     }
 
@@ -517,20 +569,27 @@ fn build_normal_supports(
     } else {
         Vec::new()
     };
-    let mut cells: BTreeMap<(i64, i64), f64> = BTreeMap::new();
+    let mut cells: BTreeMap<(i64, i64), (f64, f64)> = BTreeMap::new();
 
     for pt in overhang_points {
         let cx = (pt.x / spacing).floor() as i64;
         let cy = (pt.y / spacing).floor() as i64;
         cells
             .entry((cx, cy))
-            .and_modify(|z| *z = z.max(pt.z))
-            .or_insert(pt.z);
+            .and_modify(|(z, area)| {
+                *z = z.max(pt.z);
+                *area += pt.area_xy;
+            })
+            .or_insert((pt.z, pt.area_xy));
     }
 
+    let min_cell_area = (settings.extrusion_width * 3.0).max(1.2);
     let mut cell_spans: Vec<((i64, i64), NormalSpan)> = Vec::with_capacity(cells.len());
     let first_z = print_zs[0];
-    for ((cx, cy), z_overhang) in cells {
+    for ((cx, cy), (z_overhang, area_xy)) in cells {
+        if area_xy < min_cell_area {
+            continue;
+        }
         let z_top = z_overhang - settings.support_z_gap;
         if z_top < first_z {
             continue;
@@ -649,7 +708,8 @@ fn build_tree_supports(
 ) -> Vec<LayerSupportData> {
     let layer_count = slice_zs.len();
     let mut per_layer = vec![LayerSupportData::TreeRings(Vec::new()); layer_count];
-    let tips = cluster_tree_tips(overhang_points, 4.0, 2.0);
+    let min_tip_area = (settings.extrusion_width * 4.5).max(1.8);
+    let tips = cluster_tree_tips(overhang_points, 4.0, 2.0, min_tip_area);
     if tips.is_empty() {
         return per_layer;
     }
@@ -817,11 +877,15 @@ fn cluster_tree_tips(
     points: &[OverhangPoint],
     xy_radius: f64,
     z_tolerance: f64,
+    min_area: f64,
 ) -> Vec<OverhangPoint> {
-    let mut clusters: Vec<(f64, f64, f64, usize)> = Vec::new();
+    let mut clusters: Vec<(f64, f64, f64, f64)> = Vec::new();
     let xy_sq = xy_radius * xy_radius;
 
     for &pt in points {
+        if pt.area_xy <= 0.0 {
+            continue;
+        }
         let mut matched = None;
         for (idx, c) in clusters.iter().enumerate() {
             let dx = pt.x - c.0;
@@ -833,19 +897,22 @@ fn cluster_tree_tips(
         }
         if let Some(idx) = matched {
             let c = &mut clusters[idx];
-            let n = c.3 as f64;
-            c.0 = (c.0 * n + pt.x) / (n + 1.0);
-            c.1 = (c.1 * n + pt.y) / (n + 1.0);
+            let new_area = c.3 + pt.area_xy;
+            if new_area > 1.0e-12 {
+                c.0 = (c.0 * c.3 + pt.x * pt.area_xy) / new_area;
+                c.1 = (c.1 * c.3 + pt.y * pt.area_xy) / new_area;
+            }
             c.2 = c.2.max(pt.z);
-            c.3 += 1;
+            c.3 = new_area;
         } else {
-            clusters.push((pt.x, pt.y, pt.z, 1));
+            clusters.push((pt.x, pt.y, pt.z, pt.area_xy));
         }
     }
 
     clusters
         .into_iter()
-        .map(|(x, y, z, _)| OverhangPoint { x, y, z })
+        .filter(|c| c.3 >= min_area)
+        .map(|(x, y, z, area_xy)| OverhangPoint { x, y, z, area_xy })
         .collect()
 }
 

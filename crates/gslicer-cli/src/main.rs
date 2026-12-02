@@ -27,7 +27,13 @@ fn print_usage() {
     println!("  --layer-height <mm>          Layer height in mm (default: 0.2)");
     println!("  --infill <pct>               Infill percent 0-100 (default: 20)");
     println!("  --perimeters <n>             Perimeter count >= 1 (default: 2)");
+    println!("  --rotate-x <deg>             Rotate mesh around X axis before slicing");
+    println!("  --rotate-y <deg>             Rotate mesh around Y axis before slicing");
+    println!("  --rotate-z <deg>             Rotate mesh around Z axis before slicing");
+    println!("  --offset-x <mm>              Shift mesh X placement relative to bed center");
+    println!("  --offset-y <mm>              Shift mesh Y placement relative to bed center");
     println!("  --support <mode>             Support mode: none, normal, tree (default: none)");
+    println!("  --overhang <deg>             Support overhang angle threshold (default: 45)");
     println!("  --support-placement <mode>   Support placement: everywhere, buildplate_only");
     println!("  --support-buildplate-only    Only place supports on build plate / raft");
     println!("  --adhesion <mode>            Bed adhesion: none, skirt, brim, raft (default: skirt)");
@@ -53,6 +59,12 @@ fn run(args: &[String]) -> Result<(), String> {
     let mut first_layer_speed_override: Option<f64> = None;
     let mut adhesion_override: Option<AdhesionType> = None;
     let mut z_hop_override: Option<f64> = None;
+    let mut overhang_override: Option<f64> = None;
+    let mut rot_x_deg: f64 = 0.0;
+    let mut rot_y_deg: f64 = 0.0;
+    let mut rot_z_deg: f64 = 0.0;
+    let mut offset_x_mm: f64 = 0.0;
+    let mut offset_y_mm: f64 = 0.0;
     let mut list_drivers = false;
 
     let mut i = 1;
@@ -151,6 +163,37 @@ fn run(args: &[String]) -> Result<(), String> {
                 };
                 adhesion_override = Some(mode);
             }
+            "--rotate-x" => {
+                i += 1;
+                let raw = args.get(i).ok_or("Missing value for --rotate-x")?;
+                rot_x_deg = raw.parse().map_err(|_| format!("Invalid --rotate-x: {raw}"))?;
+            }
+            "--rotate-y" => {
+                i += 1;
+                let raw = args.get(i).ok_or("Missing value for --rotate-y")?;
+                rot_y_deg = raw.parse().map_err(|_| format!("Invalid --rotate-y: {raw}"))?;
+            }
+            "--rotate-z" => {
+                i += 1;
+                let raw = args.get(i).ok_or("Missing value for --rotate-z")?;
+                rot_z_deg = raw.parse().map_err(|_| format!("Invalid --rotate-z: {raw}"))?;
+            }
+            "--offset-x" => {
+                i += 1;
+                let raw = args.get(i).ok_or("Missing value for --offset-x")?;
+                offset_x_mm = raw.parse().map_err(|_| format!("Invalid --offset-x: {raw}"))?;
+            }
+            "--offset-y" => {
+                i += 1;
+                let raw = args.get(i).ok_or("Missing value for --offset-y")?;
+                offset_y_mm = raw.parse().map_err(|_| format!("Invalid --offset-y: {raw}"))?;
+            }
+            "--overhang" => {
+                i += 1;
+                let raw = args.get(i).ok_or("Missing value for --overhang")?;
+                overhang_override =
+                    Some(raw.parse().map_err(|_| format!("Invalid overhang angle: {raw}"))?);
+            }
             "--z-hop" => {
                 i += 1;
                 let raw = args.get(i).ok_or("Missing value for --z-hop")?;
@@ -212,15 +255,23 @@ fn run(args: &[String]) -> Result<(), String> {
     if let Some(zh) = z_hop_override {
         settings.z_hop = zh;
     }
+    if let Some(ang) = overhang_override {
+        settings.support_overhang_angle = ang;
+    }
 
     if !settings.validate() {
         return Err("Invalid slice settings".into());
     }
     let mut mesh = StlParser::load_file(&input).map_err(|e| e.to_string())?;
-    mesh.center_on_bed_with_origin(
+    if rot_x_deg.abs() > 1.0e-6 || rot_y_deg.abs() > 1.0e-6 || rot_z_deg.abs() > 1.0e-6 {
+        mesh.rotate_euler_deg(rot_x_deg, rot_y_deg, rot_z_deg);
+    }
+    mesh.place_on_bed(
         profile.bed_width,
         profile.bed_depth,
         profile.uses_center_origin(),
+        offset_x_mm,
+        offset_y_mm,
     );
     let layers = Slicer::slice_mesh(&mesh, &settings);
     let gcode = GCodeEmitter::emit(&layers, &profile, &settings);

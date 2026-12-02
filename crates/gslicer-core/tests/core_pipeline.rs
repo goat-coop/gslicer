@@ -1,7 +1,7 @@
 use gslicer_core::{
     AdhesionType, GCodeEmitter, MaterialPreset, Mesh, MoveKind, OriginMode, Polyline2D,
     PrinterProfile, SliceJob, SliceLayer, SliceSettings, Slicer, StlParser, SupportPlacement,
-    SupportType, ToolpathSegment, Triangle, Vec2, Vec3,
+    SupportPlan, SupportType, ToolpathSegment, Triangle, Vec2, Vec3,
 };
 
 fn add_box(mesh: &mut Mesh, min: Vec3, max: Vec3) {
@@ -980,4 +980,118 @@ fn buildplate_only_supports_prune_model_resting_normal_and_tree_supports() {
         raft_max_x > sup_max_x + 2.0,
         "Raft max X ({raft_max_x}) should enclose exterior tree support max X ({sup_max_x})"
     );
+}
+
+#[test]
+fn mesh_rotation_auto_floors_and_places_on_bed_and_raft() {
+    let mut cube = StlParser::build_unit_cube(20.0);
+    cube.rotate_euler_deg(45.0, 45.0, 0.0);
+    cube.place_on_bed(150.0, 150.0, true, 12.0, -8.0);
+
+    let b = cube.bounds();
+    assert!(b.valid);
+    assert!(b.min.z.abs() < 1.0e-6, "Rotated cube must auto-floor at Z=0, got {}", b.min.z);
+    assert!((b.center().x - 12.0).abs() < 1.0e-6);
+    assert!((b.center().y - (-8.0)).abs() < 1.0e-6);
+    assert!(b.size().z > 25.0, "45+45 tilted 20mm cube should exceed 25mm tall, got {}", b.size().z);
+
+    let mut settings = SliceSettings::default();
+    settings.layer_height = 0.5;
+    settings.first_layer_height = 0.5;
+    settings.adhesion_type = AdhesionType::Raft;
+    settings.raft_layers = 3;
+    settings.raft_margin = 5.0;
+    settings.raft_air_gap = 0.20;
+    settings.support_type = SupportType::Tree;
+    settings.support_placement = SupportPlacement::BuildPlateOnly;
+    settings.support_overhang_angle = 35.0;
+    settings.support_z_gap = 0.5;
+
+    let layers = Slicer::slice_mesh(&cube, &settings);
+    assert!(layers.len() > 55);
+    assert!((layers[0].z - 0.5).abs() < 1.0e-6);
+    assert!((layers[2].z - 1.5).abs() < 1.0e-6);
+    // First model layer rests at raft_top (1.5) + air_gap (0.20) + first_layer_height (0.5) = 2.20.
+    assert!((layers[3].z - 2.20).abs() < 1.0e-6);
+    assert!(!layers[3].supports.is_empty(), "Tilted cube should emit tree supports onto the raft");
+
+    let raft_min_x = layers[0]
+        .toolpaths
+        .iter()
+        .filter(|t| t.kind == MoveKind::Skirt)
+        .map(|t| t.start.x.min(t.end.x))
+        .fold(f64::INFINITY, f64::min);
+    let raft_max_x = layers[0]
+        .toolpaths
+        .iter()
+        .filter(|t| t.kind == MoveKind::Skirt)
+        .map(|t| t.start.x.max(t.end.x))
+        .fold(f64::NEG_INFINITY, f64::max);
+    for seg in &layers[3].supports {
+        assert!(seg.a.x >= raft_min_x && seg.a.x <= raft_max_x);
+        assert!(seg.b.x >= raft_min_x && seg.b.x <= raft_max_x);
+    }
+}
+
+#[test]
+fn overhang_angle_threshold_filters_sloped_walls_and_chamfer_slivers() {
+    let mut mesh = Mesh::new("overhang_ramps");
+    // Ground anchor at Z=0..1 and top cap at Z=17..18.
+    add_box(&mut mesh, Vec3::new(-4.0, 0.0, 0.0), Vec3::new(-2.0, 8.0, 18.0));
+
+    // 45-degree overhanging ramp at x=[0..8], y=[0..8]: z(x) = 8 + x (n.z = -0.707, area_xy = 64 mm^2).
+    let r45_00 = Vec3::new(0.0, 0.0, 8.0);
+    let r45_10 = Vec3::new(8.0, 0.0, 16.0);
+    let r45_11 = Vec3::new(8.0, 8.0, 16.0);
+    let r45_01 = Vec3::new(0.0, 8.0, 8.0);
+    mesh.add_triangle(Triangle::new(r45_00, r45_11, r45_10));
+    mesh.add_triangle(Triangle::new(r45_00, r45_01, r45_11));
+
+    // 65-degree overhanging ramp at x=[20..28], y=[0..8]: z(x) = 10 + 0.4663*(x-20) (n.z = -0.906, area_xy = 64 mm^2).
+    let dz = 8.0 * 0.466307658;
+    let r65_00 = Vec3::new(20.0, 0.0, 10.0);
+    let r65_10 = Vec3::new(28.0, 0.0, 10.0 + dz);
+    let r65_11 = Vec3::new(28.0, 8.0, 10.0 + dz);
+    let r65_01 = Vec3::new(20.0, 8.0, 10.0);
+    mesh.add_triangle(Triangle::new(r65_00, r65_11, r65_10));
+    mesh.add_triangle(Triangle::new(r65_00, r65_01, r65_11));
+
+    // Tiny 0.05 mm^2 horizontal chamfer sliver at x=[40..40.5], y=[0..0.2], z=12 (n.z = -1.0).
+    mesh.add_triangle(Triangle::new(
+        Vec3::new(40.0, 0.0, 12.0),
+        Vec3::new(40.5, 0.2, 12.0),
+        Vec3::new(40.5, 0.0, 12.0),
+    ));
+
+    let slice_zs: Vec<f64> = (0..32).map(|i| 0.25 + i as f64 * 0.5).collect();
+    let print_zs: Vec<f64> = (0..32).map(|i| 0.5 + i as f64 * 0.5).collect();
+    let heights = vec![0.5; 32];
+
+    for support_type in [SupportType::Normal, SupportType::Tree] {
+        let mut settings = SliceSettings::default();
+        settings.layer_height = 0.5;
+        settings.first_layer_height = 0.5;
+        settings.support_type = support_type;
+        settings.support_z_gap = 0.5;
+
+        // 30 deg: supports BOTH 45-deg and 65-deg ramps, ignores tiny 0.05 mm^2 sliver at x=40.
+        settings.support_overhang_angle = 30.0;
+        let plan30 = SupportPlan::build(&mesh, &slice_zs, &print_zs, &heights, &settings);
+        let segs30 = plan30.layer_segments(6, &[], 0.55);
+        assert!(segs30.iter().any(|s| s.a.x < 12.0), "{support_type:?} 30 deg should support 45-deg ramp");
+        assert!(segs30.iter().any(|s| s.a.x > 16.0 && s.a.x < 34.0), "{support_type:?} 30 deg should support 65-deg ramp");
+        assert!(!segs30.iter().any(|s| s.a.x > 36.0), "{support_type:?} should ignore tiny chamfer sliver");
+
+        // 55 deg: filters out 45-deg ramp, keeps 65-deg ramp.
+        settings.support_overhang_angle = 55.0;
+        let plan55 = SupportPlan::build(&mesh, &slice_zs, &print_zs, &heights, &settings);
+        let segs55 = plan55.layer_segments(6, &[], 0.55);
+        assert!(!segs55.iter().any(|s| s.a.x < 12.0), "{support_type:?} 55 deg must not support 45-deg ramp");
+        assert!(segs55.iter().any(|s| s.a.x > 16.0 && s.a.x < 34.0), "{support_type:?} 55 deg should support 65-deg ramp");
+
+        // 80 deg: filters out BOTH ramps and the sliver -> zero supports.
+        settings.support_overhang_angle = 80.0;
+        let plan80 = SupportPlan::build(&mesh, &slice_zs, &print_zs, &heights, &settings);
+        assert!(plan80.layer_segments(6, &[], 0.55).is_empty(), "{support_type:?} 80 deg should emit zero supports");
+    }
 }

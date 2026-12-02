@@ -123,6 +123,40 @@
 
             <section class="panel">
                 <div class="panel-header">
+                    <h2>Model Placement</h2>
+                </div>
+                <div class="form-grid-3">
+                    <label class="setting-field">
+                        <span>Rot X (°)</span>
+                        <input id="set-rot-x" type="number" step="15" min="-180" max="180" value="0">
+                    </label>
+                    <label class="setting-field">
+                        <span>Rot Y (°)</span>
+                        <input id="set-rot-y" type="number" step="15" min="-180" max="180" value="0">
+                    </label>
+                    <label class="setting-field">
+                        <span>Rot Z (°)</span>
+                        <input id="set-rot-z" type="number" step="15" min="-180" max="180" value="0">
+                    </label>
+                </div>
+                <div class="settings-grid">
+                    <label class="setting-field">
+                        <span>Pos X (mm)</span>
+                        <input id="set-pos-x" type="number" step="5" min="-100" max="100" value="0">
+                    </label>
+                    <label class="setting-field">
+                        <span>Pos Y (mm)</span>
+                        <input id="set-pos-y" type="number" step="5" min="-100" max="100" value="0">
+                    </label>
+                </div>
+                <div class="pose-actions">
+                    <button id="btn-tilt-45" class="btn btn-sm btn-secondary" type="button" disabled>45° Tilt (X+Y)</button>
+                    <button id="btn-reset-pose" class="btn btn-sm btn-secondary" type="button" disabled>Reset Pose</button>
+                </div>
+            </section>
+
+            <section class="panel">
+                <div class="panel-header">
                     <h2>Slice Settings</h2>
                 </div>
                 <div class="settings-grid">
@@ -187,7 +221,7 @@
                     </label>
                     <label class="setting-field">
                         <span>Overhang (°)</span>
-                        <input id="set-support-angle" type="number" step="5" min="15" max="80" value="45">
+                        <input id="set-support-angle" type="number" step="5" min="5" max="85" value="45" title="Minimum overhang angle from vertical that receives support (higher = fewer supports)">
                     </label>
                     <label class="setting-field setting-field-full">
                         <span>Support Placement</span>

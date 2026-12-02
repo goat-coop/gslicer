@@ -313,6 +313,9 @@ impl GCodeEmitter {
             "; Support placement: {}",
             settings.support_placement.as_str()
         );
+        if settings.support_type != crate::settings::SupportType::None {
+            let _ = writeln!(out, "; Overhang angle: {:.0} deg", settings.support_overhang_angle);
+        }
 
         let purge_pts = layers
             .first()

@@ -287,6 +287,20 @@ impl FrontendApp {
             "btn-upload-print" => self.start_upload(host, true),
             "btn-upload-only" => self.start_upload(host, false),
             "btn-reset-cam" => self.viewport.reset_camera(host),
+            "btn-tilt-45" => {
+                host.dom_set_value("set-rot-x", "45");
+                host.dom_set_value("set-rot-y", "45");
+                host.dom_set_value("set-rot-z", "0");
+                if self.mesh_loaded && !self.slicing {
+                    self.apply_mesh_transform(host);
+                }
+            }
+            "btn-reset-pose" => {
+                self.reset_pose_inputs(host);
+                if self.mesh_loaded && !self.slicing {
+                    self.apply_mesh_transform(host);
+                }
+            }
             "btn-toggle-add" => {
                 self.add_form_open = !self.add_form_open;
                 host.dom_toggle_class("add-printer-form", "hidden", !self.add_form_open);
@@ -344,6 +358,11 @@ impl FrontendApp {
             "set-hotend-temp" | "set-bed-temp" | "set-print-speed"
             | "set-first-layer-speed" | "set-travel-speed" | "set-fan-speed" | "set-z-hop" => {
                 self.sync_material_dropdown(host);
+            }
+            "set-rot-x" | "set-rot-y" | "set-rot-z" | "set-pos-x" | "set-pos-y" => {
+                if self.mesh_loaded && !self.slicing {
+                    self.apply_mesh_transform(host);
+                }
             }
             _ => {}
         }
@@ -424,6 +443,7 @@ impl FrontendApp {
 
     /// Parses and displays an uploaded or dropped STL file on the bed.
     pub fn load_stl(&mut self, host: &mut impl FrontendHost, name: &str, bytes: &[u8]) {
+        self.reset_pose_inputs(host);
         let opts = self.mesh_load_opts(name, 20.0);
         match self.runtime.load_stl(bytes, &opts) {
             Ok(stats) => {
@@ -437,6 +457,7 @@ impl FrontendApp {
 
     /// Generates and displays the 20mm demo cube on the bed.
     pub fn load_demo_cube(&mut self, host: &mut impl FrontendHost) {
+        self.reset_pose_inputs(host);
         let opts = self.mesh_load_opts("demo_cube", 20.0);
         let stats = self.runtime.load_demo_cube(&opts);
         self.upload_loaded_mesh(
@@ -446,6 +467,39 @@ impl FrontendApp {
             &stats.bounds.min,
             &stats.bounds.max,
         );
+    }
+
+    fn reset_pose_inputs(&self, host: &mut impl FrontendHost) {
+        host.dom_set_value("set-rot-x", "0");
+        host.dom_set_value("set-rot-y", "0");
+        host.dom_set_value("set-rot-z", "0");
+        host.dom_set_value("set-pos-x", "0");
+        host.dom_set_value("set-pos-y", "0");
+    }
+
+    fn apply_mesh_transform(&mut self, host: &mut impl FrontendHost) {
+        let (bed_w, bed_d) = match &self.active_profile {
+            Some(p) => (p.bed_width, p.bed_depth),
+            None => (150.0, 150.0),
+        };
+        let rot_x = parse_f64(&host.dom_get_value("set-rot-x"), 0.0).clamp(-360.0, 360.0);
+        let rot_y = parse_f64(&host.dom_get_value("set-rot-y"), 0.0).clamp(-360.0, 360.0);
+        let rot_z = parse_f64(&host.dom_get_value("set-rot-z"), 0.0).clamp(-360.0, 360.0);
+        let pos_x = parse_f64(&host.dom_get_value("set-pos-x"), 0.0).clamp(-bed_w * 0.5, bed_w * 0.5);
+        let pos_y = parse_f64(&host.dom_get_value("set-pos-y"), 0.0).clamp(-bed_d * 0.5, bed_d * 0.5);
+        let opts = self.mesh_load_opts(&self.mesh_name.clone(), 20.0);
+        if let Ok(stats) = self
+            .runtime
+            .transform_mesh(rot_x, rot_y, rot_z, pos_x, pos_y, &opts)
+        {
+            self.upload_loaded_mesh(
+                host,
+                &stats.name,
+                stats.triangle_count,
+                &stats.bounds.min,
+                &stats.bounds.max,
+            );
+        }
     }
 
     /// Forwards pointer/wheel events into the 3D viewport.
@@ -1463,13 +1517,7 @@ impl FrontendApp {
                 }
 
                 if self.mesh_loaded {
-                    let opts = self.mesh_load_opts(&self.mesh_name.clone(), 20.0);
-                    if self.runtime.recenter_mesh(&opts).is_ok() {
-                        if let Some(mesh) = &self.runtime.mesh {
-                            let floats = mesh.to_vertex_normal_buffer();
-                            self.viewport.set_mesh_floats(host, &floats);
-                        }
-                    }
+                    self.apply_mesh_transform(host);
                 }
             }
             Err(err) => {
@@ -1636,6 +1684,8 @@ impl FrontendApp {
         });
 
         host.dom_set_disabled("btn-demo-cube", self.slicing);
+        host.dom_set_disabled("btn-tilt-45", !self.mesh_loaded || self.slicing);
+        host.dom_set_disabled("btn-reset-pose", !self.mesh_loaded || self.slicing);
         host.dom_set_disabled("btn-slice", !self.mesh_loaded || self.slicing);
         host.dom_set_disabled("btn-download", self.sliced_layers == 0 || self.slicing);
 
@@ -1698,7 +1748,7 @@ impl FrontendApp {
         let support_placement =
             SupportPlacement::from_str_lossy(&host.dom_get_value("set-support-placement"));
         let support_overhang_angle =
-            parse_f64(&host.dom_get_value("set-support-angle"), 45.0).clamp(15.0, 80.0);
+            parse_f64(&host.dom_get_value("set-support-angle"), 45.0).clamp(5.0, 85.0);
 
         SliceSettings {
             layer_height,
@@ -1970,6 +2020,36 @@ mod tests {
             .toolpaths
             .iter()
             .any(|tp| tp.kind == gslicer_core::MoveKind::SolidInfill));
+
+        // Exercise 45 deg X+Y tilt, manual X/Y placement, auto-flooring, and reset pose.
+        app.on_click(&mut host, "btn-tilt-45");
+        assert_eq!(host.values.get("set-rot-x").map(String::as_str), Some("45"));
+        assert_eq!(host.values.get("set-rot-y").map(String::as_str), Some("45"));
+        let tilted_bounds = app.runtime.mesh.as_ref().unwrap().bounds();
+        assert!(tilted_bounds.min.z.abs() < 1.0e-6);
+        assert!(tilted_bounds.size().z > 25.0);
+
+        host.values.insert("set-pos-x".into(), "10".into());
+        host.values.insert("set-pos-y".into(), "-6".into());
+        app.on_input(&mut host, "set-pos-x");
+        let moved_bounds = app.runtime.mesh.as_ref().unwrap().bounds();
+        assert!((moved_bounds.center().x - 10.0).abs() < 1.0e-6);
+        assert!((moved_bounds.center().y - (-6.0)).abs() < 1.0e-6);
+        assert!(moved_bounds.min.z.abs() < 1.0e-6);
+
+        app.on_click(&mut host, "btn-slice");
+        while app.slicing {
+            host.now += 20.0;
+            app.on_frame(&mut host);
+        }
+        assert!(app.sliced_layers > 55);
+        assert!((app.runtime.layers[3].z - 2.2).abs() < 1.0e-6);
+
+        app.on_click(&mut host, "btn-reset-pose");
+        assert_eq!(host.values.get("set-rot-x").map(String::as_str), Some("0"));
+        assert_eq!(host.values.get("set-pos-x").map(String::as_str), Some("0"));
+        let reset_bounds = app.runtime.mesh.as_ref().unwrap().bounds();
+        assert!((reset_bounds.size().z - 20.0).abs() < 1.0e-6);
     }
 
     #[test]

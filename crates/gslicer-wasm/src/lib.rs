@@ -141,6 +141,7 @@ pub struct SessionCreateRequest {
 /// ```
 pub struct WasmRuntime {
     pub registry: DriverRegistry,
+    pub base_mesh: Option<Mesh>,
     pub mesh: Option<Mesh>,
     pub slice_job: Option<SliceJob>,
     pub layers: Vec<SliceLayer>,
@@ -163,6 +164,7 @@ impl WasmRuntime {
     pub fn new() -> Self {
         Self {
             registry: DriverRegistry::with_builtin_drivers(),
+            base_mesh: None,
             mesh: None,
             slice_job: None,
             layers: Vec::new(),
@@ -192,6 +194,7 @@ impl WasmRuntime {
     pub fn load_stl(&mut self, stl_bytes: &[u8], opts: &MeshLoadOpts) -> Result<MeshStats, String> {
         let mut mesh = StlParser::parse_bytes(stl_bytes, &opts.name).map_err(|e| e.to_string())?;
         mesh.center_on_bed_with_origin(opts.bed_width, opts.bed_depth, opts.center_origin);
+        self.base_mesh = Some(mesh.clone());
         self.store_mesh_and_buffers(mesh)
     }
 
@@ -202,16 +205,41 @@ impl WasmRuntime {
             mesh.name = opts.name.clone();
         }
         mesh.center_on_bed_with_origin(opts.bed_width, opts.bed_depth, opts.center_origin);
+        self.base_mesh = Some(mesh.clone());
         self.store_mesh_and_buffers(mesh).unwrap()
     }
 
-    pub fn recenter_mesh(&mut self, opts: &MeshLoadOpts) -> Result<MeshStats, String> {
+    /// Rotates the loaded base mesh by `(rot_x_deg, rot_y_deg, rot_z_deg)`, auto-floors `Z min = 0`,
+    /// and places it at `(offset_x, offset_y)` relative to the bed center.
+    pub fn transform_mesh(
+        &mut self,
+        rot_x_deg: f64,
+        rot_y_deg: f64,
+        rot_z_deg: f64,
+        offset_x: f64,
+        offset_y: f64,
+        opts: &MeshLoadOpts,
+    ) -> Result<MeshStats, String> {
         let mut mesh = self
-            .mesh
-            .take()
+            .base_mesh
+            .clone()
+            .or_else(|| self.mesh.take())
             .ok_or_else(|| "No mesh loaded".to_string())?;
-        mesh.center_on_bed_with_origin(opts.bed_width, opts.bed_depth, opts.center_origin);
+        if rot_x_deg.abs() > 1.0e-6 || rot_y_deg.abs() > 1.0e-6 || rot_z_deg.abs() > 1.0e-6 {
+            mesh.rotate_euler_deg(rot_x_deg, rot_y_deg, rot_z_deg);
+        }
+        mesh.place_on_bed(
+            opts.bed_width,
+            opts.bed_depth,
+            opts.center_origin,
+            offset_x,
+            offset_y,
+        );
         self.store_mesh_and_buffers(mesh)
+    }
+
+    pub fn recenter_mesh(&mut self, opts: &MeshLoadOpts) -> Result<MeshStats, String> {
+        self.transform_mesh(0.0, 0.0, 0.0, 0.0, 0.0, opts)
     }
 
     pub fn slice_begin(&mut self, settings: &SliceSettings) -> Result<usize, String> {

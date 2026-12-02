@@ -230,6 +230,44 @@ impl Vec3 {
             && (self.y - other.y).abs() <= eps
             && (self.z - other.z).abs() <= eps
     }
+
+    /// Rotates this vector around X, then Y, then Z by `(rot_x_deg, rot_y_deg, rot_z_deg)` degrees.
+    ///
+    /// ```
+    /// use gslicer_core::Vec3;
+    /// let r = Vec3::new(0.0, 1.0, 0.0).rotate_euler_xyz(90.0, 0.0, 0.0);
+    /// assert!(r.approx_eq(Vec3::new(0.0, 0.0, 1.0), 1.0e-6));
+    /// let ry = Vec3::new(1.0, 0.0, 0.0).rotate_euler_xyz(0.0, -90.0, 0.0);
+    /// assert!(ry.approx_eq(Vec3::new(0.0, 0.0, 1.0), 1.0e-6));
+    /// ```
+    pub fn rotate_euler_xyz(self, rot_x_deg: f64, rot_y_deg: f64, rot_z_deg: f64) -> Self {
+        let mut x = self.x;
+        let mut y = self.y;
+        let mut z = self.z;
+
+        if rot_x_deg.abs() > 1.0e-9 {
+            let (sx, cx) = rot_x_deg.to_radians().sin_cos();
+            let ny = y * cx - z * sx;
+            let nz = y * sx + z * cx;
+            y = ny;
+            z = nz;
+        }
+        if rot_y_deg.abs() > 1.0e-9 {
+            let (sy, cy) = rot_y_deg.to_radians().sin_cos();
+            let nx = x * cy + z * sy;
+            let nz = -x * sy + z * cy;
+            x = nx;
+            z = nz;
+        }
+        if rot_z_deg.abs() > 1.0e-9 {
+            let (sz, cz) = rot_z_deg.to_radians().sin_cos();
+            let nx = x * cz - y * sz;
+            let ny = x * sz + y * cz;
+            x = nx;
+            y = ny;
+        }
+        Self::new(x, y, z)
+    }
 }
 
 /// Axis-aligned 3D bounding box.
@@ -500,6 +538,89 @@ impl Mesh {
         }
     }
 
+    /// Lowers or raises the mesh so its lowest vertex (`min.z`) rests at `Z = 0.0`.
+    ///
+    /// ```
+    /// use gslicer_core::{Mesh, Triangle, Vec3};
+    /// let mut mesh = Mesh::default();
+    /// mesh.add_triangle(Triangle::new(
+    ///     Vec3::new(0.0, 0.0, 5.0),
+    ///     Vec3::new(2.0, 0.0, 5.0),
+    ///     Vec3::new(0.0, 2.0, 9.0),
+    /// ));
+    /// mesh.drop_to_bed();
+    /// assert!(mesh.bounds().min.z.abs() < 1.0e-6);
+    /// assert!((mesh.bounds().max.z - 4.0).abs() < 1.0e-6);
+    /// ```
+    pub fn drop_to_bed(&mut self) {
+        let b = self.bounds();
+        if b.valid && b.min.z.abs() > 1.0e-9 {
+            self.translate(Vec3::new(0.0, 0.0, -b.min.z));
+        }
+    }
+
+    /// Rotates the mesh around its bounding-box center by `(rot_x_deg, rot_y_deg, rot_z_deg)` and floors `min.z` at `0.0`.
+    ///
+    /// Recomputes triangle normals so overhang detection stays accurate after tilting.
+    ///
+    /// ```
+    /// use gslicer_core::{SliceSettings, StlParser};
+    /// let mut cube = StlParser::build_unit_cube(20.0);
+    /// cube.rotate_euler_deg(45.0, 45.0, 0.0);
+    /// let b = cube.bounds();
+    /// assert!(b.min.z.abs() < 1.0e-6);
+    /// assert!(b.size().z > 25.0);
+    /// ```
+    pub fn rotate_euler_deg(&mut self, rot_x_deg: f64, rot_y_deg: f64, rot_z_deg: f64) {
+        if self.triangles.is_empty() {
+            return;
+        }
+        let b = self.bounds();
+        if !b.valid {
+            return;
+        }
+        let c = b.center();
+        for tri in &mut self.triangles {
+            tri.v0 = tri.v0.sub(c).rotate_euler_xyz(rot_x_deg, rot_y_deg, rot_z_deg).add(c);
+            tri.v1 = tri.v1.sub(c).rotate_euler_xyz(rot_x_deg, rot_y_deg, rot_z_deg).add(c);
+            tri.v2 = tri.v2.sub(c).rotate_euler_xyz(rot_x_deg, rot_y_deg, rot_z_deg).add(c);
+            tri.normal = tri.compute_normal();
+        }
+        self.drop_to_bed();
+    }
+
+    /// Places the mesh at `(offset_x, offset_y)` relative to the bed center and rests `min.z` at `0.0`.
+    ///
+    /// ```
+    /// use gslicer_core::StlParser;
+    /// let mut cube = StlParser::build_unit_cube(10.0);
+    /// cube.place_on_bed(150.0, 150.0, true, 15.0, -10.0);
+    /// let b = cube.bounds();
+    /// assert!((b.center().x - 15.0).abs() < 1.0e-6);
+    /// assert!((b.center().y - (-10.0)).abs() < 1.0e-6);
+    /// assert!(b.min.z.abs() < 1.0e-6);
+    /// ```
+    pub fn place_on_bed(
+        &mut self,
+        bed_width: f64,
+        bed_depth: f64,
+        center_origin: bool,
+        offset_x: f64,
+        offset_y: f64,
+    ) {
+        if self.triangles.is_empty() {
+            return;
+        }
+        let b = self.bounds();
+        if !b.valid {
+            return;
+        }
+        let c = b.center();
+        let target_x = (if center_origin { 0.0 } else { bed_width * 0.5 }) + offset_x;
+        let target_y = (if center_origin { 0.0 } else { bed_depth * 0.5 }) + offset_y;
+        self.translate(Vec3::new(target_x - c.x, target_y - c.y, -b.min.z));
+    }
+
     /// Centers the mesh horizontally on a corner-origin print bed and rests Z min at 0.
     ///
     /// ```
@@ -542,17 +663,7 @@ impl Mesh {
         bed_depth: f64,
         center_origin: bool,
     ) {
-        if self.triangles.is_empty() {
-            return;
-        }
-        let b = self.bounds();
-        if !b.valid {
-            return;
-        }
-        let c = b.center();
-        let target_x = if center_origin { 0.0 } else { bed_width * 0.5 };
-        let target_y = if center_origin { 0.0 } else { bed_depth * 0.5 };
-        self.translate(Vec3::new(target_x - c.x, target_y - c.y, -b.min.z));
+        self.place_on_bed(bed_width, bed_depth, center_origin, 0.0, 0.0);
     }
 
     /// Exports interleaved vertex positions and normals `(px, py, pz, nx, ny, nz)` as 18 floats per triangle.
