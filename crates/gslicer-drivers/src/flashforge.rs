@@ -75,11 +75,14 @@ impl FlashForge {
     /// assert!(p.uses_center_origin());
     /// assert!(p.use_g1_for_travel);
     /// assert!(p.binary_fan);
+    /// assert!((p.default_retract_length - 5.0).abs() < 1.0e-9);
     /// assert_eq!(p.dialect, "flashforge-gx");
     /// assert_eq!(p.output_format, "gx");
     /// assert_eq!(p.transport, "flashforge-tcp");
     /// assert!(p.has_network());
     /// assert!(p.start_gcode.contains("M132 X Y Z A B"));
+    /// assert!(p.format_start_gcode_with_bounds_and_exhaust(10.0, 10.0, 10.0, 0).contains("M652"));
+    /// assert!(p.format_start_gcode_with_bounds_and_exhaust(10.0, 10.0, 10.0, 255).contains("M651"));
     /// assert!(p.validate());
     /// ```
     pub fn adventurer_3_lite_profile(
@@ -108,6 +111,7 @@ impl FlashForge {
         p.use_g1_for_travel = true;
         p.relative_extrusion = false;
         p.binary_fan = true;
+        p.default_retract_length = 5.0;
         p.dialect = "flashforge-gx".into();
         p.output_format = "gx".into();
         p.transport = "flashforge-tcp".into();
@@ -133,7 +137,7 @@ impl FlashForge {
             "G161 X Y F3300\n",
             "M7 T0\n",
             "M6 T0\n",
-            "M651\n",
+            "{exhaust_fan_gcode}\n",
             "M108 T0\n",
             "G92 E0\n",
         )

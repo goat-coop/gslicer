@@ -1,7 +1,7 @@
 use gslicer_core::{
-    GCodeEmitter, MaterialPreset, Mesh, MoveKind, OriginMode, Polyline2D, PrinterProfile,
-    SliceJob, SliceLayer, SliceSettings, Slicer, StlParser, SupportType, ToolpathSegment,
-    Triangle, Vec2, Vec3,
+    AdhesionType, GCodeEmitter, MaterialPreset, Mesh, MoveKind, OriginMode, Polyline2D,
+    PrinterProfile, SliceJob, SliceLayer, SliceSettings, Slicer, StlParser, SupportType,
+    ToolpathSegment, Triangle, Vec2, Vec3,
 };
 
 fn add_box(mesh: &mut Mesh, min: Vec3, max: Vec3) {
@@ -276,7 +276,10 @@ fn interior_hole_contour_offsets_outward_into_solid() {
     let layers = Slicer::slice_mesh(&tube, &settings);
     assert_eq!(layers.len(), 4);
     for tp in &layers[1].toolpaths {
-        if tp.kind == MoveKind::Perimeter || tp.kind == MoveKind::Infill {
+        if tp.kind == MoveKind::Perimeter
+            || tp.kind == MoveKind::OuterPerimeter
+            || tp.kind == MoveKind::Infill
+        {
             let mx = (tp.start.x + tp.end.x) * 0.5;
             let my = (tp.start.y + tp.end.y) * 0.5;
             assert!(
@@ -295,15 +298,17 @@ fn first_layer_speed_fan_delay_and_material_presets() {
     settings.layer_height = 1.0;
     settings.first_layer_height = 1.0;
 
-    // Apply PET-G preset on PWM RepRap profile: 240C / 80C / 30% fan / 45 mm/s / 5 mm/s first layer.
+    // Apply PET-G preset on PWM RepRap profile: 240C / 80C / 30% fan / 35 mm/s (22 outer) / 5 mm/s first layer / 80 mm/s travel.
     MaterialPreset::find("petg")
         .unwrap()
         .apply_to(&mut settings, &mut profile);
     assert_eq!(profile.hotend_temp, 240);
     assert_eq!(profile.bed_temp, 80);
     assert_eq!(settings.fan_speed_percent, 30);
-    assert_eq!(settings.print_speed, 45.0);
+    assert_eq!(settings.print_speed, 35.0);
+    assert_eq!(settings.outer_perimeter_speed, 22.0);
     assert_eq!(settings.first_layer_speed, 5.0);
+    assert_eq!(settings.travel_speed, 80.0);
 
     let layers = Slicer::slice_mesh(&cube, &settings);
     assert_eq!(layers.len(), 10);
@@ -318,9 +323,13 @@ fn first_layer_speed_fan_delay_and_material_presets() {
     let first_perim_idx = layers[0]
         .toolpaths
         .iter()
-        .position(|tp| tp.kind == MoveKind::Perimeter)
+        .position(|tp| tp.kind == MoveKind::OuterPerimeter || tp.kind == MoveKind::Perimeter)
         .expect("Layer 0 should contain perimeter moves");
     assert!(first_skirt_idx < first_perim_idx);
+    assert!(layers[0]
+        .toolpaths
+        .iter()
+        .any(|tp| tp.kind == MoveKind::OuterPerimeter));
     assert!(!layers[1].toolpaths.iter().any(|tp| tp.kind == MoveKind::Skirt));
 
     let gcode = GCodeEmitter::emit(&layers, &profile, &settings);
@@ -328,15 +337,16 @@ fn first_layer_speed_fan_delay_and_material_presets() {
     let layer0_pos = gcode.find(";LAYER:0").expect("Missing ;LAYER:0");
     assert!(purge_pos < layer0_pos);
 
-    // Layer 0 uses M107 and F300 (5 mm/s) for BOTH print and travel moves (no F7200).
+    // Layer 0 uses M107 and F300 (5 mm/s) for BOTH print and travel moves (no F4800 / F7200).
     let l0 = gcode.split(";LAYER:0").nth(1).unwrap().split(";LAYER:1").next().unwrap();
     assert!(l0.contains("\nM107\n"));
     assert!(l0.contains("F300"));
+    assert!(!l0.contains("F4800"));
     assert!(!l0.contains("F7200"));
     assert!(!l0.contains("M106"));
 
-    // Layers 1..=3 keep fan off and smoothly ramp speed toward 45 mm/s print / 120 mm/s travel.
-    let expected_f = ["F1100", "F1900", "F2700"];
+    // Layers 1..=3 keep fan off and smoothly ramp speed toward 35 mm/s print (22 outer) / 80 mm/s travel.
+    let expected_f = ["F900", "F1500", "F1320"];
     for (idx, exp_f) in (1..=3).zip(expected_f) {
         let marker = format!(";LAYER:{idx}");
         let next_marker = format!(";LAYER:{}", idx + 1);
@@ -358,7 +368,7 @@ fn first_layer_speed_fan_delay_and_material_presets() {
     let l4 = gcode.split(";LAYER:4").nth(1).unwrap().split(";LAYER:5").next().unwrap();
     assert!(l4.contains("\nM106 S77\n"));
 
-    // Binary-fan profile suppresses PET-G cooling (0%, no M106) while allowing 100% PLA cooling.
+    // Binary-fan profile suppresses PET-G cooling (0%, no M106) while allowing bare M106 for PLA.
     profile.binary_fan = true;
     MaterialPreset::find("petg")
         .unwrap()
@@ -373,7 +383,8 @@ fn first_layer_speed_fan_delay_and_material_presets() {
         .apply_to(&mut settings, &mut profile);
     assert_eq!(settings.fan_speed_percent, 100);
     let gcode_bin_pla = GCodeEmitter::emit(&layers, &profile, &settings);
-    assert!(gcode_bin_pla.contains("\nM106 S255\n"));
+    assert!(gcode_bin_pla.contains("\nM106\n"));
+    assert!(!gcode_bin_pla.contains("M106 S"));
 
     // ABS preset (0% fan) never emits M106.
     MaterialPreset::find("abs")
@@ -582,7 +593,7 @@ fn tree_supports_clean_base_and_skirt_encloses_supports() {
     let first_perim = l0
         .toolpaths
         .iter()
-        .position(|tp| tp.kind == MoveKind::Perimeter)
+        .position(|tp| tp.kind == MoveKind::Perimeter || tp.kind == MoveKind::OuterPerimeter)
         .unwrap();
     let first_support = l0
         .toolpaths
@@ -675,4 +686,71 @@ fn intermediate_roof_and_overhang_underside_get_solid_skins() {
             "Overhang underside layer {idx} ({overhang_count}) should be solid vs sparse ({sparse_mid})"
         );
     }
+}
+
+#[test]
+fn bowden_retraction_standalone_zhop_exhaust_and_brim() {
+    let mut profile = PrinterProfile::default();
+    profile.origin_mode = OriginMode::Center;
+    profile.use_g1_for_travel = true;
+    profile.binary_fan = true;
+    profile.default_retract_length = 5.0;
+    profile.dialect = "flashforge-gx".into();
+    profile.start_gcode = concat!(
+        "M118 X{bound_x} Y{bound_y} Z{bound_z} T0\n",
+        "M140 S{bed_temp} T0\n",
+        "M104 S{hotend_temp} T0\n",
+        "M107\n",
+        "G90\n",
+        "M82\n",
+        "G28\n",
+        "M132 X Y Z A B\n",
+        "{exhaust_fan_gcode}\n",
+        "G92 E0\n",
+    )
+    .into();
+
+    let mut settings = SliceSettings::default();
+    settings.layer_height = 1.0;
+    settings.first_layer_height = 1.0;
+    settings.adhesion_type = AdhesionType::Brim;
+    settings.brim_width = 2.0;
+    MaterialPreset::find("petg")
+        .unwrap()
+        .apply_to(&mut settings, &mut profile);
+    assert!((settings.retract_length - 5.0).abs() < 1.0e-9);
+    assert_eq!(settings.exhaust_fan_speed, 0);
+
+    let mut cube = StlParser::build_unit_cube(14.0);
+    cube.center_on_bed_with_origin(profile.bed_width, profile.bed_depth, true);
+    let layers = Slicer::slice_mesh(&cube, &settings);
+
+    // Brim emits multiple concentric outward rings on layer 0 directly adjacent to outer wall.
+    assert_eq!(layers[0].skirt.len(), 5);
+    let min_x = layers[0].skirt[0]
+        .points
+        .iter()
+        .map(|p| p.x)
+        .fold(f64::INFINITY, f64::min);
+    assert!(min_x < -8.5 && min_x > -10.0);
+
+    let gcode = GCodeEmitter::emit(&layers, &profile, &settings);
+    assert!(!gcode.contains("G0 "));
+    assert!(gcode.contains("\nM652\n"));
+    assert!(!gcode.contains("M651"));
+    assert!(!gcode.contains("M106"));
+    assert!(gcode.contains("G1 E-5.00000 F2100"));
+    assert!(gcode.contains("G1 Z1.350 F1200"));
+    for line in gcode.lines().filter(|l| l.starts_with("G1 ") && l.contains(" Z")) {
+        assert!(!line.contains(" X") && !line.contains(" Y"), "Z-hop must stay standalone: {line}");
+    }
+
+    // AdhesionType::None omits all skirt/brim loops.
+    settings.adhesion_type = AdhesionType::None;
+    let no_adh_layers = Slicer::slice_mesh(&cube, &settings);
+    assert!(no_adh_layers[0].skirt.is_empty());
+    assert!(!no_adh_layers[0]
+        .toolpaths
+        .iter()
+        .any(|tp| tp.kind == MoveKind::Skirt));
 }

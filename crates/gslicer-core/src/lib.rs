@@ -14,7 +14,9 @@ pub use driver::{
 };
 pub use gcode::GCodeEmitter;
 pub use geometry::{Bounds3, CameraState, Mesh, Triangle, Vec2, Vec3};
-pub use settings::{MaterialPreset, OriginMode, PrinterProfile, SliceSettings, SupportType};
+pub use settings::{
+    AdhesionType, MaterialPreset, OriginMode, PrinterProfile, SliceSettings, SupportType,
+};
 pub use slicer::{MoveKind, Polyline2D, Segment2D, SliceJob, SliceLayer, Slicer, ToolpathSegment};
 pub use stl::{StlError, StlParser};
 pub use support::SupportPlan;

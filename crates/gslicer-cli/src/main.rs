@@ -6,7 +6,8 @@ use std::path::Path;
 use std::process;
 
 use gslicer_core::{
-    GCodeEmitter, MaterialPreset, PrinterProfile, SliceSettings, Slicer, StlParser, SupportType,
+    AdhesionType, GCodeEmitter, MaterialPreset, PrinterProfile, SliceSettings, Slicer, StlParser,
+    SupportType,
 };
 use gslicer_drivers::DriverRegistry;
 
@@ -27,6 +28,8 @@ fn print_usage() {
     println!("  --infill <pct>             Infill percent 0-100 (default: 20)");
     println!("  --perimeters <n>           Perimeter count >= 1 (default: 2)");
     println!("  --support <mode>           Support mode: none, normal, tree (default: none)");
+    println!("  --adhesion <mode>          Bed adhesion: none, skirt, brim (default: skirt)");
+    println!("  --z-hop <mm>               Travel Z-hop lift in mm (default: 0.35)");
     println!("  --material <preset>        Material preset: petg, pla, tpu, abs, asa");
     println!("  --fan <pct>                Fan speed percent 0-100 after layer 4 (default: 50)");
     println!("  --first-layer-speed <mm/s> First layer print & travel speed in mm/s (default: 5)");
@@ -46,6 +49,8 @@ fn run(args: &[String]) -> Result<(), String> {
     let mut material_name: Option<String> = None;
     let mut fan_override: Option<u32> = None;
     let mut first_layer_speed_override: Option<f64> = None;
+    let mut adhesion_override: Option<AdhesionType> = None;
+    let mut z_hop_override: Option<f64> = None;
     let mut list_drivers = false;
 
     let mut i = 1;
@@ -110,6 +115,26 @@ fn run(args: &[String]) -> Result<(), String> {
                 i += 1;
                 material_name = Some(args.get(i).ok_or("Missing value for --material")?.clone());
             }
+            "--adhesion" => {
+                i += 1;
+                let raw = args.get(i).ok_or("Missing value for --adhesion")?;
+                let mode = match raw.trim().to_ascii_lowercase().as_str() {
+                    "none" => AdhesionType::None,
+                    "skirt" => AdhesionType::Skirt,
+                    "brim" => AdhesionType::Brim,
+                    _ => {
+                        return Err(format!(
+                            "Invalid adhesion mode '{raw}': expected none, skirt, or brim"
+                        ))
+                    }
+                };
+                adhesion_override = Some(mode);
+            }
+            "--z-hop" => {
+                i += 1;
+                let raw = args.get(i).ok_or("Missing value for --z-hop")?;
+                z_hop_override = Some(raw.parse().map_err(|_| format!("Invalid Z-hop: {raw}"))?);
+            }
             "--fan" => {
                 i += 1;
                 let raw = args.get(i).ok_or("Missing value for --fan")?;
@@ -159,6 +184,12 @@ fn run(args: &[String]) -> Result<(), String> {
     }
     if let Some(fls) = first_layer_speed_override {
         settings.first_layer_speed = fls;
+    }
+    if let Some(adh) = adhesion_override {
+        settings.adhesion_type = adh;
+    }
+    if let Some(zh) = z_hop_override {
+        settings.z_hop = zh;
     }
 
     if !settings.validate() {

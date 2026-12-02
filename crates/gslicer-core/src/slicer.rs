@@ -3,7 +3,7 @@
 use std::f64::consts::PI;
 
 use crate::geometry::{Mesh, Triangle, Vec2, Vec3};
-use crate::settings::{SliceSettings, SupportType};
+use crate::settings::{AdhesionType, SliceSettings, SupportType};
 use crate::support::{point_in_contour, SupportPlan};
 
 /// Two-dimensional line segment defined by endpoints `a` and `b`.
@@ -109,9 +109,10 @@ impl Polyline2D {
 /// ```
 /// use gslicer_core::MoveKind;
 /// assert_ne!(MoveKind::Perimeter, MoveKind::Travel);
+/// assert_ne!(MoveKind::OuterPerimeter, MoveKind::Perimeter);
 /// assert_ne!(MoveKind::Perimeter, MoveKind::Infill);
 /// assert_ne!(MoveKind::Support, MoveKind::Infill);
-/// assert_ne!(MoveKind::Skirt, MoveKind::Perimeter);
+/// assert_ne!(MoveKind::Skirt, MoveKind::OuterPerimeter);
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MoveKind {
@@ -119,6 +120,7 @@ pub enum MoveKind {
     Travel,
     Skirt,
     Perimeter,
+    OuterPerimeter,
     Infill,
     Support,
 }
@@ -229,6 +231,7 @@ impl SliceLayer {
             let (r, g, b) = match tp.kind {
                 MoveKind::Skirt => (0.98f32, 0.80f32, 0.15f32),
                 MoveKind::Perimeter => (1.0f32, 0.55f32, 0.1f32),
+                MoveKind::OuterPerimeter => (1.0f32, 0.48f32, 0.08f32),
                 MoveKind::Infill => (0.2f32, 0.85f32, 0.95f32),
                 MoveKind::Support => (0.35f32, 0.92f32, 0.45f32),
                 MoveKind::Travel => (0.45f32, 0.45f32, 0.55f32),
@@ -651,6 +654,52 @@ impl Slicer {
         out
     }
 
+    /// Generates `brim_width` worth of concentric brim rings expanding outward from `outer_contours`.
+    ///
+    /// Returns loops in outermost-to-innermost order so printing anchors from the outside edge in.
+    ///
+    /// ```
+    /// use gslicer_core::{Polyline2D, Slicer, Vec2};
+    /// let mut sq = Polyline2D::new();
+    /// sq.closed = true;
+    /// sq.points = vec![
+    ///     Vec2::new(0.0, 0.0),
+    ///     Vec2::new(10.0, 0.0),
+    ///     Vec2::new(10.0, 10.0),
+    ///     Vec2::new(0.0, 10.0),
+    /// ];
+    /// let brim = Slicer::generate_brim(&[sq], 1.2, 0.4);
+    /// assert_eq!(brim.len(), 3);
+    /// assert!(brim[0].signed_area() > brim[1].signed_area() && brim[1].signed_area() > brim[2].signed_area());
+    /// assert!(Slicer::generate_brim(&[], 5.0, 0.42).is_empty());
+    /// ```
+    pub fn generate_brim(
+        outer_contours: &[Polyline2D],
+        brim_width: f64,
+        extrusion_width: f64,
+    ) -> Vec<Polyline2D> {
+        if outer_contours.is_empty() || brim_width <= 0.0 || extrusion_width <= 0.0 {
+            return Vec::new();
+        }
+        let loops = (brim_width / extrusion_width).ceil().max(1.0) as u32;
+        let mut out = Vec::with_capacity((loops as usize) * outer_contours.len());
+        for contour in outer_contours {
+            if !contour.closed || contour.points.len() < 3 {
+                continue;
+            }
+            let hull = Self::convex_hull_2d(&contour.points);
+            for k in (0..loops).rev() {
+                let d = (k as f64 + 0.5) * extrusion_width;
+                if let Some(ring) = Self::offset_contour_outward(contour, d)
+                    .or_else(|| hull.as_ref().and_then(|h| offset_convex_ccw_rounded(h, d)))
+                {
+                    out.push(ring);
+                }
+            }
+        }
+        out
+    }
+
     /// Generates parallel rectilinear infill segments across closed contours at `angle_deg`.
     ///
     /// ```
@@ -991,6 +1040,7 @@ impl Slicer {
             .collect();
 
         let mut infill_bounds = Vec::new();
+        let mut is_outer_perim = Vec::new();
         for (idx_c, contour) in layer.contours.iter().enumerate() {
             let hole = is_hole[idx_c];
             let offset_fn = if hole {
@@ -1001,6 +1051,7 @@ impl Slicer {
             let current = offset_fn(contour, 0.5 * settings.extrusion_width)
                 .unwrap_or_else(|| contour.clone());
             layer.perimeters.push(current.clone());
+            is_outer_perim.push(true);
 
             let mut last_valid = current;
             for _ in 1..settings.perimeters {
@@ -1009,6 +1060,7 @@ impl Slicer {
                 };
                 last_valid = next_p.clone();
                 layer.perimeters.push(next_p);
+                is_outer_perim.push(false);
             }
             infill_bounds.push(last_valid);
         }
@@ -1045,17 +1097,30 @@ impl Slicer {
             layer.supports = plan.layer_segments(index, &layer.contours, 0.55);
         }
 
-        if index == 0 && settings.skirt_loops > 0 {
-            layer.skirt = Self::generate_skirt(
-                &layer.contours,
-                &layer.supports,
-                settings.skirt_loops,
-                settings.skirt_distance,
-                settings.extrusion_width,
-            );
+        if index == 0 {
+            layer.skirt = match settings.adhesion_type {
+                AdhesionType::None => Vec::new(),
+                AdhesionType::Skirt if settings.skirt_loops > 0 => Self::generate_skirt(
+                    &layer.contours,
+                    &layer.supports,
+                    settings.skirt_loops,
+                    settings.skirt_distance,
+                    settings.extrusion_width,
+                ),
+                AdhesionType::Skirt => Vec::new(),
+                AdhesionType::Brim => {
+                    let outer_contours: Vec<Polyline2D> = layer
+                        .contours
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, c)| (!is_hole[i]).then_some(c.clone()))
+                        .collect();
+                    Self::generate_brim(&outer_contours, settings.brim_width, settings.extrusion_width)
+                }
+            };
         }
 
-        build_layer_toolpaths(&mut layer);
+        build_layer_toolpaths(&mut layer, &is_outer_perim);
         layer
     }
 }
@@ -1653,16 +1718,27 @@ fn offset_convex_ccw_rounded(hull: &Polyline2D, radius: f64) -> Option<Polyline2
     })
 }
 
-fn build_layer_toolpaths(layer: &mut SliceLayer) {
+fn build_layer_toolpaths(layer: &mut SliceLayer, is_outer_perim: &[bool]) {
     let mut cur_pos: Option<Vec2> = None;
 
-    append_polylines(&mut layer.toolpaths, &layer.skirt, MoveKind::Skirt, &mut cur_pos);
-    append_polylines(
-        &mut layer.toolpaths,
-        &layer.perimeters,
-        MoveKind::Perimeter,
-        &mut cur_pos,
-    );
+    for poly in &layer.skirt {
+        append_polyline(&mut layer.toolpaths, poly, MoveKind::Skirt, &mut cur_pos);
+    }
+    for (idx, poly) in layer.perimeters.iter().enumerate() {
+        if !is_outer_perim.get(idx).copied().unwrap_or(false) {
+            append_polyline(&mut layer.toolpaths, poly, MoveKind::Perimeter, &mut cur_pos);
+        }
+    }
+    for (idx, poly) in layer.perimeters.iter().enumerate() {
+        if is_outer_perim.get(idx).copied().unwrap_or(true) {
+            append_polyline(
+                &mut layer.toolpaths,
+                poly,
+                MoveKind::OuterPerimeter,
+                &mut cur_pos,
+            );
+        }
+    }
     append_segments_serpentine(&mut layer.toolpaths, &layer.infill, MoveKind::Infill, &mut cur_pos);
     append_segments_serpentine(
         &mut layer.toolpaths,
@@ -1672,32 +1748,30 @@ fn build_layer_toolpaths(layer: &mut SliceLayer) {
     );
 }
 
-fn append_polylines(
+fn append_polyline(
     toolpaths: &mut Vec<ToolpathSegment>,
-    polys: &[Polyline2D],
+    poly: &Polyline2D,
     kind: MoveKind,
     cur_pos: &mut Option<Vec2>,
 ) {
-    for poly in polys {
-        if poly.points.len() < 2 {
-            continue;
+    if poly.points.len() < 2 {
+        return;
+    }
+    let p0 = poly.points[0];
+    if let Some(pos) = *cur_pos {
+        if pos.distance_to(p0) > 1.0e-4 {
+            toolpaths.push(ToolpathSegment::new(pos, p0, MoveKind::Travel));
         }
-        let p0 = poly.points[0];
-        if let Some(pos) = *cur_pos {
-            if pos.distance_to(p0) > 1.0e-4 {
-                toolpaths.push(ToolpathSegment::new(pos, p0, MoveKind::Travel));
-            }
-        }
-        for w in poly.points.windows(2) {
-            toolpaths.push(ToolpathSegment::new(w[0], w[1], kind));
-        }
-        if poly.closed {
-            let last_p = *poly.points.last().unwrap();
-            toolpaths.push(ToolpathSegment::new(last_p, p0, kind));
-            *cur_pos = Some(p0);
-        } else {
-            *cur_pos = poly.points.last().copied();
-        }
+    }
+    for w in poly.points.windows(2) {
+        toolpaths.push(ToolpathSegment::new(w[0], w[1], kind));
+    }
+    if poly.closed {
+        let last_p = *poly.points.last().unwrap();
+        toolpaths.push(ToolpathSegment::new(last_p, p0, kind));
+        *cur_pos = Some(p0);
+    } else {
+        *cur_pos = poly.points.last().copied();
     }
 }
 

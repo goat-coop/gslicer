@@ -86,6 +86,48 @@ impl SupportType {
     }
 }
 
+/// First-layer build-plate adhesion strategy.
+///
+/// ```
+/// use gslicer_core::AdhesionType;
+/// assert_eq!(AdhesionType::default(), AdhesionType::Skirt);
+/// assert_eq!(AdhesionType::Brim.as_str(), "brim");
+/// assert_eq!(AdhesionType::from_str_lossy("BRIM"), AdhesionType::Brim);
+/// assert_eq!(AdhesionType::from_str_lossy("none"), AdhesionType::None);
+/// assert_eq!(AdhesionType::from_str_lossy("unknown"), AdhesionType::Skirt);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AdhesionType {
+    None,
+    #[default]
+    Skirt,
+    Brim,
+}
+
+impl AdhesionType {
+    /// Serializes `AdhesionType` to `"none"`, `"skirt"`, or `"brim"`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Skirt => "skirt",
+            Self::Brim => "brim",
+        }
+    }
+
+    /// Parses `AdhesionType` from a string, defaulting to `Skirt`.
+    pub fn from_str_lossy(raw: &str) -> Self {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("none") {
+            Self::None
+        } else if trimmed.eq_ignore_ascii_case("brim") {
+            Self::Brim
+        } else {
+            Self::Skirt
+        }
+    }
+}
+
 /// Printer hardware profile and start/end G-code templates.
 ///
 /// Dialect, output format, and transport identifiers are open strings so
@@ -103,6 +145,7 @@ impl SupportType {
 /// assert!(!p.use_g1_for_travel);
 /// assert!(!p.relative_extrusion);
 /// assert!(!p.binary_fan);
+/// assert!((p.default_retract_length - 0.8).abs() < 1.0e-9);
 /// assert!(p.validate());
 /// ```
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -119,6 +162,7 @@ pub struct PrinterProfile {
     pub use_g1_for_travel: bool,
     pub relative_extrusion: bool,
     pub binary_fan: bool,
+    pub default_retract_length: f64,
     pub dialect: String,
     pub output_format: String,
     pub transport: String,
@@ -148,6 +192,7 @@ impl Default for PrinterProfile {
             use_g1_for_travel: false,
             relative_extrusion: false,
             binary_fan: false,
+            default_retract_length: 0.8,
             dialect: "reprap".into(),
             output_format: "gcode".into(),
             transport: "none".into(),
@@ -183,6 +228,9 @@ impl PrinterProfile {
             return false;
         }
         if self.nozzle_diameter <= 0.0 || self.filament_diameter <= 0.0 {
+            return false;
+        }
+        if !self.default_retract_length.is_finite() || self.default_retract_length < 0.0 {
             return false;
         }
         if self.max_hotend_temp < 0 || self.max_bed_temp < 0 {
@@ -284,10 +332,36 @@ impl PrinterProfile {
         bound_y: f64,
         bound_z: f64,
     ) -> String {
+        self.format_start_gcode_with_bounds_and_exhaust(bound_x, bound_y, bound_z, 0)
+    }
+
+    /// Formats `start_gcode` substituting bed, temperature, bounding-box, and exhaust fan placeholders.
+    ///
+    /// ```
+    /// use gslicer_core::PrinterProfile;
+    /// let mut p = PrinterProfile::default();
+    /// p.start_gcode = "{exhaust_fan_gcode}".into();
+    /// assert_eq!(p.format_start_gcode_with_bounds_and_exhaust(1.0, 2.0, 3.0, 0), "M652");
+    /// assert_eq!(p.format_start_gcode_with_bounds_and_exhaust(1.0, 2.0, 3.0, 255), "M651");
+    /// assert_eq!(p.format_start_gcode_with_bounds_and_exhaust(1.0, 2.0, 3.0, 128), "M651 S128");
+    /// ```
+    pub fn format_start_gcode_with_bounds_and_exhaust(
+        &self,
+        bound_x: f64,
+        bound_y: f64,
+        bound_z: f64,
+        exhaust_fan_speed: u8,
+    ) -> String {
+        let exhaust_cmd = match exhaust_fan_speed {
+            0 => "M652".to_string(),
+            255 => "M651".to_string(),
+            s => format!("M651 S{s}"),
+        };
         self.format_template(&self.start_gcode)
             .replace("{bound_x}", &format!("{bound_x:.2}"))
             .replace("{bound_y}", &format!("{bound_y:.2}"))
             .replace("{bound_z}", &format!("{bound_z:.2}"))
+            .replace("{exhaust_fan_gcode}", &exhaust_cmd)
     }
 
     /// Formats `end_gcode` by substituting bed and temperature placeholders.
@@ -312,22 +386,30 @@ impl PrinterProfile {
     }
 }
 
-/// Slicing parameters controlling layer height, perimeters, infill, speed, fan, retraction, skirt, purge line, and supports.
+/// Slicing parameters controlling layer height, perimeters, infill, speed, fan, retraction, Z-hop, adhesion, purge line, and supports.
 ///
 /// ```
-/// use gslicer_core::{SliceSettings, SupportType};
+/// use gslicer_core::{AdhesionType, SliceSettings, SupportType};
 /// let s = SliceSettings::default();
 /// assert_eq!(s.layer_height, 0.2);
 /// assert_eq!(s.perimeters, 2);
 /// assert_eq!(s.infill_percent, 20);
 /// assert_eq!(s.bottom_solid_layers, 3);
 /// assert_eq!(s.top_solid_layers, 3);
+/// assert_eq!(s.print_speed, 35.0);
+/// assert_eq!(s.outer_perimeter_speed, 22.0);
 /// assert_eq!(s.first_layer_speed, 5.0);
+/// assert_eq!(s.travel_speed, 80.0);
+/// assert!((s.retract_min_travel - 1.5).abs() < 1.0e-9);
+/// assert!((s.z_hop - 0.35).abs() < 1.0e-9);
+/// assert_eq!(s.exhaust_fan_speed, 0);
 /// assert_eq!(s.fan_speed_percent, 50);
 /// assert_eq!(s.fan_disable_layers, 4);
 /// assert!(s.purge_line);
+/// assert_eq!(s.adhesion_type, AdhesionType::Skirt);
 /// assert_eq!(s.skirt_loops, 2);
 /// assert_eq!(s.skirt_distance, 3.0);
+/// assert_eq!(s.brim_width, 5.0);
 /// assert_eq!(s.support_type, SupportType::None);
 /// assert!(s.validate());
 /// ```
@@ -341,16 +423,22 @@ pub struct SliceSettings {
     pub bottom_solid_layers: usize,
     pub top_solid_layers: usize,
     pub print_speed: f64,
+    pub outer_perimeter_speed: f64,
     pub first_layer_speed: f64,
     pub travel_speed: f64,
     pub fan_speed_percent: u32,
     pub fan_disable_layers: usize,
+    pub exhaust_fan_speed: u8,
     pub extrusion_width: f64,
     pub retract_length: f64,
     pub retract_speed: f64,
+    pub retract_min_travel: f64,
+    pub z_hop: f64,
     pub purge_line: bool,
+    pub adhesion_type: AdhesionType,
     pub skirt_loops: u32,
     pub skirt_distance: f64,
+    pub brim_width: f64,
     pub support_type: SupportType,
     pub support_overhang_angle: f64,
     pub support_density: u32,
@@ -366,17 +454,23 @@ impl Default for SliceSettings {
             infill_percent: 20,
             bottom_solid_layers: 3,
             top_solid_layers: 3,
-            print_speed: 50.0,
+            print_speed: 35.0,
+            outer_perimeter_speed: 22.0,
             first_layer_speed: 5.0,
-            travel_speed: 120.0,
+            travel_speed: 80.0,
             fan_speed_percent: 50,
             fan_disable_layers: 4,
+            exhaust_fan_speed: 0,
             extrusion_width: 0.42,
             retract_length: 0.8,
             retract_speed: 35.0,
+            retract_min_travel: 1.5,
+            z_hop: 0.35,
             purge_line: true,
+            adhesion_type: AdhesionType::Skirt,
             skirt_loops: 2,
             skirt_distance: 3.0,
+            brim_width: 5.0,
             support_type: SupportType::None,
             support_overhang_angle: 45.0,
             support_density: 15,
@@ -401,6 +495,9 @@ impl SliceSettings {
     /// s.first_layer_speed = 0.0;
     /// assert!(!s.validate());
     /// s.first_layer_speed = 5.0;
+    /// s.z_hop = -0.1;
+    /// assert!(!s.validate());
+    /// s.z_hop = 0.35;
     /// s.fan_speed_percent = 101;
     /// assert!(!s.validate());
     /// s.fan_speed_percent = 50;
@@ -421,8 +518,11 @@ impl SliceSettings {
             return false;
         }
         if self.print_speed <= 0.0
+            || !self.outer_perimeter_speed.is_finite()
+            || self.outer_perimeter_speed <= 0.0
             || !self.first_layer_speed.is_finite()
             || self.first_layer_speed <= 0.0
+            || !self.travel_speed.is_finite()
             || self.travel_speed <= 0.0
         {
             return false;
@@ -430,10 +530,22 @@ impl SliceSettings {
         if self.fan_speed_percent > 100 {
             return false;
         }
-        if self.extrusion_width <= 0.0 || self.retract_length < 0.0 || self.retract_speed <= 0.0 {
+        if self.extrusion_width <= 0.0
+            || !self.retract_length.is_finite()
+            || self.retract_length < 0.0
+            || self.retract_speed <= 0.0
+            || !self.retract_min_travel.is_finite()
+            || self.retract_min_travel < 0.0
+            || !self.z_hop.is_finite()
+            || self.z_hop < 0.0
+        {
             return false;
         }
-        if !self.skirt_distance.is_finite() || self.skirt_distance < 0.0 {
+        if !self.skirt_distance.is_finite()
+            || self.skirt_distance < 0.0
+            || !self.brim_width.is_finite()
+            || self.brim_width < 0.0
+        {
             return false;
         }
         if !self.support_overhang_angle.is_finite()
@@ -532,7 +644,12 @@ impl SliceSettings {
 /// assert_eq!(petg.hotend_temp, 240);
 /// assert_eq!(petg.bed_temp, 80);
 /// assert_eq!(petg.fan_speed_percent, 30);
+/// assert_eq!(petg.exhaust_fan_speed, 0);
+/// assert_eq!(petg.print_speed, 35.0);
+/// assert_eq!(petg.outer_perimeter_speed, 22.0);
 /// assert_eq!(petg.first_layer_speed, 5.0);
+/// assert_eq!(petg.travel_speed, 80.0);
+/// assert!((petg.z_hop - 0.35).abs() < 1.0e-9);
 ///
 /// let mut settings = SliceSettings::default();
 /// let mut profile = PrinterProfile::default();
@@ -540,16 +657,20 @@ impl SliceSettings {
 /// assert_eq!(profile.hotend_temp, 225);
 /// assert_eq!(profile.bed_temp, 50);
 /// assert_eq!(settings.fan_speed_percent, 30);
-/// assert_eq!(settings.print_speed, 25.0);
+/// assert_eq!(settings.print_speed, 22.0);
 /// assert_eq!(settings.retract_length, 0.4);
 /// assert_eq!(settings.fan_disable_layers, 4);
 ///
-/// // Binary-fan printers suppress partial (<= 50%) fan requests so cooling stays off for PET-G.
+/// // Bowden profiles (5.0 mm default retract) and binary-fan cooling adapt automatically.
 /// profile.binary_fan = true;
+/// profile.default_retract_length = 5.0;
 /// petg.apply_to(&mut settings, &mut profile);
 /// assert_eq!(settings.fan_speed_percent, 0);
+/// assert_eq!(settings.exhaust_fan_speed, 0);
+/// assert!((settings.retract_length - 5.0).abs() < 1.0e-9);
 /// MaterialPreset::find("pla").unwrap().apply_to(&mut settings, &mut profile);
 /// assert_eq!(settings.fan_speed_percent, 100);
+/// assert_eq!(settings.exhaust_fan_speed, 255);
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct MaterialPreset {
@@ -558,9 +679,14 @@ pub struct MaterialPreset {
     pub hotend_temp: i32,
     pub bed_temp: i32,
     pub fan_speed_percent: u32,
+    pub exhaust_fan_speed: u8,
     pub print_speed: f64,
+    pub outer_perimeter_speed: f64,
     pub first_layer_speed: f64,
+    pub travel_speed: f64,
+    pub z_hop: f64,
     pub retract_length: f64,
+    pub retract_scale: f64,
 }
 
 const BUILTIN_MATERIALS: &[MaterialPreset] = &[
@@ -570,9 +696,14 @@ const BUILTIN_MATERIALS: &[MaterialPreset] = &[
         hotend_temp: 240,
         bed_temp: 80,
         fan_speed_percent: 30,
-        print_speed: 45.0,
+        exhaust_fan_speed: 0,
+        print_speed: 35.0,
+        outer_perimeter_speed: 22.0,
         first_layer_speed: 5.0,
+        travel_speed: 80.0,
+        z_hop: 0.35,
         retract_length: 0.8,
+        retract_scale: 1.0,
     },
     MaterialPreset {
         id: "pla",
@@ -580,9 +711,14 @@ const BUILTIN_MATERIALS: &[MaterialPreset] = &[
         hotend_temp: 205,
         bed_temp: 60,
         fan_speed_percent: 100,
-        print_speed: 50.0,
+        exhaust_fan_speed: 255,
+        print_speed: 45.0,
+        outer_perimeter_speed: 30.0,
         first_layer_speed: 5.0,
+        travel_speed: 90.0,
+        z_hop: 0.2,
         retract_length: 0.8,
+        retract_scale: 1.0,
     },
     MaterialPreset {
         id: "tpu",
@@ -590,9 +726,14 @@ const BUILTIN_MATERIALS: &[MaterialPreset] = &[
         hotend_temp: 225,
         bed_temp: 50,
         fan_speed_percent: 30,
-        print_speed: 25.0,
+        exhaust_fan_speed: 0,
+        print_speed: 22.0,
+        outer_perimeter_speed: 18.0,
         first_layer_speed: 5.0,
+        travel_speed: 70.0,
+        z_hop: 0.2,
         retract_length: 0.4,
+        retract_scale: 0.5,
     },
     MaterialPreset {
         id: "abs",
@@ -600,9 +741,14 @@ const BUILTIN_MATERIALS: &[MaterialPreset] = &[
         hotend_temp: 240,
         bed_temp: 100,
         fan_speed_percent: 0,
-        print_speed: 45.0,
+        exhaust_fan_speed: 0,
+        print_speed: 35.0,
+        outer_perimeter_speed: 22.0,
         first_layer_speed: 5.0,
+        travel_speed: 80.0,
+        z_hop: 0.35,
         retract_length: 0.8,
+        retract_scale: 1.0,
     },
     MaterialPreset {
         id: "asa",
@@ -610,9 +756,14 @@ const BUILTIN_MATERIALS: &[MaterialPreset] = &[
         hotend_temp: 240,
         bed_temp: 100,
         fan_speed_percent: 10,
-        print_speed: 45.0,
+        exhaust_fan_speed: 0,
+        print_speed: 35.0,
+        outer_perimeter_speed: 22.0,
         first_layer_speed: 5.0,
+        travel_speed: 80.0,
+        z_hop: 0.35,
         retract_length: 0.8,
+        retract_scale: 1.0,
     },
 ];
 
@@ -639,14 +790,23 @@ impl MaterialPreset {
         }
     }
 
-    /// Applies this preset's temperatures, speeds, retraction, and cooling settings.
+    /// Computes retraction distance scaled from the printer profile's baseline (`0.8 mm` direct drive or `5.0 mm` Bowden).
+    pub fn effective_retract_length(&self, profile_default_retract: f64) -> f64 {
+        (profile_default_retract.max(0.0) * self.retract_scale).max(0.0)
+    }
+
+    /// Applies this preset's temperatures, speeds, Z-hop, retraction, and cooling settings.
     pub fn apply_to(&self, settings: &mut SliceSettings, profile: &mut PrinterProfile) {
         profile.hotend_temp = self.hotend_temp.clamp(0, profile.max_hotend_temp.max(0));
         profile.bed_temp = self.bed_temp.clamp(0, profile.max_bed_temp.max(0));
         settings.fan_speed_percent = self.effective_fan_percent(profile.binary_fan);
         settings.fan_disable_layers = 4;
+        settings.exhaust_fan_speed = self.exhaust_fan_speed;
         settings.print_speed = self.print_speed;
+        settings.outer_perimeter_speed = self.outer_perimeter_speed;
         settings.first_layer_speed = self.first_layer_speed;
-        settings.retract_length = self.retract_length;
+        settings.travel_speed = self.travel_speed;
+        settings.z_hop = self.z_hop;
+        settings.retract_length = self.effective_retract_length(profile.default_retract_length);
     }
 }

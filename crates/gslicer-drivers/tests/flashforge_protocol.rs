@@ -27,7 +27,10 @@ fn package_gx_from_sliced_cube() {
     let meta = FlashForge::parse_gx_header(&gx).unwrap();
     assert_eq!(meta.bed_temp, 60);
     assert_eq!(meta.right_temp, 205);
-    assert!(FlashForge::extract_gx_gcode(&gx).unwrap().contains("M132 X Y Z A B"));
+    let extracted = FlashForge::extract_gx_gcode(&gx).unwrap();
+    assert!(extracted.contains("M132 X Y Z A B"));
+    assert!(extracted.contains("\nM652\n"));
+    assert!(!extracted.contains("G0 "));
 }
 
 #[test]

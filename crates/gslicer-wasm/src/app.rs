@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use gslicer_core::{
-    DriverAction, GCodeEmitter, MaterialPreset, PrinterModelInfo, PrinterProfile, PrinterStatus,
-    SliceLayer, SliceSettings, SupportType,
+    AdhesionType, DriverAction, GCodeEmitter, MaterialPreset, PrinterModelInfo, PrinterProfile,
+    PrinterStatus, SliceLayer, SliceSettings, SupportType,
 };
 use gslicer_drivers::{FlashForgeOp, FlashForgeSession};
 use serde::{Deserialize, Serialize};
@@ -212,6 +212,8 @@ pub struct FrontendApp {
     show_mesh_pref: bool,
     show_travel_pref: bool,
     selected_retract_length: f64,
+    selected_outer_perimeter_speed: f64,
+    selected_exhaust_fan_speed: u8,
 }
 
 impl Default for FrontendApp {
@@ -249,6 +251,8 @@ impl FrontendApp {
             show_mesh_pref: true,
             show_travel_pref: false,
             selected_retract_length: 0.8,
+            selected_outer_perimeter_speed: 22.0,
+            selected_exhaust_fan_speed: 0,
         }
     }
 
@@ -338,7 +342,7 @@ impl FrontendApp {
                 self.apply_material_preset(host, &mat_id);
             }
             "set-hotend-temp" | "set-bed-temp" | "set-print-speed"
-            | "set-first-layer-speed" | "set-fan-speed" => {
+            | "set-first-layer-speed" | "set-travel-speed" | "set-fan-speed" | "set-z-hop" => {
                 self.sync_material_dropdown(host);
             }
             _ => {}
@@ -1327,8 +1331,16 @@ impl FrontendApp {
             "set-first-layer-speed",
             &preset.first_layer_speed.to_string(),
         );
+        host.dom_set_value("set-travel-speed", &preset.travel_speed.to_string());
         host.dom_set_value("set-fan-speed", &self.effective_preset_fan(preset).to_string());
-        self.selected_retract_length = preset.retract_length;
+        host.dom_set_value("set-z-hop", &preset.z_hop.to_string());
+        let default_retract = self
+            .active_profile
+            .as_ref()
+            .map_or(0.8, |p| p.default_retract_length);
+        self.selected_retract_length = preset.effective_retract_length(default_retract);
+        self.selected_outer_perimeter_speed = preset.outer_perimeter_speed;
+        self.selected_exhaust_fan_speed = preset.exhaust_fan_speed;
     }
 
     fn sync_material_dropdown(&self, host: &mut impl FrontendHost) {
@@ -1340,13 +1352,17 @@ impl FrontendApp {
         let bed = parse_f64(&host.dom_get_value("set-bed-temp"), -1.0).round() as i32;
         let print_speed = parse_f64(&host.dom_get_value("set-print-speed"), -1.0);
         let first_speed = parse_f64(&host.dom_get_value("set-first-layer-speed"), -1.0);
+        let travel_speed = parse_f64(&host.dom_get_value("set-travel-speed"), -1.0);
         let fan = parse_f64(&host.dom_get_value("set-fan-speed"), -1.0).round() as i32;
+        let z_hop = parse_f64(&host.dom_get_value("set-z-hop"), -1.0);
 
         let matches = hotend == preset.hotend_temp
             && bed == preset.bed_temp
             && (print_speed - preset.print_speed).abs() < 1.0e-3
             && (first_speed - preset.first_layer_speed).abs() < 1.0e-3
-            && fan == self.effective_preset_fan(preset) as i32;
+            && (travel_speed - preset.travel_speed).abs() < 1.0e-3
+            && fan == self.effective_preset_fan(preset) as i32
+            && (z_hop - preset.z_hop).abs() < 1.0e-3;
         if !matches {
             host.dom_set_value("set-material", "custom");
         }
@@ -1669,13 +1685,15 @@ impl FrontendApp {
             .max(1) as u32;
         let infill_percent = (parse_f64(&host.dom_get_value("set-infill"), 20.0).round() as i64)
             .clamp(0, 100) as u32;
-        let print_speed = parse_f64(&host.dom_get_value("set-print-speed"), 45.0).max(5.0);
+        let print_speed = parse_f64(&host.dom_get_value("set-print-speed"), 35.0).max(5.0);
         let first_layer_speed =
             parse_f64(&host.dom_get_value("set-first-layer-speed"), 5.0).max(1.0);
-        let travel_speed = parse_f64(&host.dom_get_value("set-travel-speed"), 120.0).max(10.0);
-        let fan_speed_percent = (parse_f64(&host.dom_get_value("set-fan-speed"), 50.0).round()
+        let travel_speed = parse_f64(&host.dom_get_value("set-travel-speed"), 80.0).max(10.0);
+        let fan_speed_percent = (parse_f64(&host.dom_get_value("set-fan-speed"), 0.0).round()
             as i64)
             .clamp(0, 100) as u32;
+        let adhesion_type = AdhesionType::from_str_lossy(&host.dom_get_value("set-adhesion"));
+        let z_hop = parse_f64(&host.dom_get_value("set-z-hop"), 0.35).clamp(0.0, 5.0);
         let support_type = SupportType::from_str_lossy(&host.dom_get_value("set-support-type"));
         let support_overhang_angle =
             parse_f64(&host.dom_get_value("set-support-angle"), 45.0).clamp(15.0, 80.0);
@@ -1688,16 +1706,22 @@ impl FrontendApp {
             bottom_solid_layers: 3,
             top_solid_layers: 3,
             print_speed,
+            outer_perimeter_speed: self.selected_outer_perimeter_speed.clamp(1.0, print_speed),
             first_layer_speed,
             travel_speed,
             fan_speed_percent,
             fan_disable_layers: 4,
+            exhaust_fan_speed: self.selected_exhaust_fan_speed,
             extrusion_width: 0.42,
             retract_length: self.selected_retract_length.max(0.0),
             retract_speed: 35.0,
+            retract_min_travel: 1.5,
+            z_hop,
             purge_line: true,
+            adhesion_type,
             skirt_loops: 2,
             skirt_distance: 3.0,
+            brim_width: 5.0,
             support_type,
             support_overhang_angle,
             support_density: 15,
@@ -1842,8 +1866,11 @@ mod tests {
         assert_eq!(host.values.get("set-material").map(String::as_str), Some("petg"));
         assert_eq!(host.values.get("set-hotend-temp").map(String::as_str), Some("240"));
         assert_eq!(host.values.get("set-bed-temp").map(String::as_str), Some("80"));
+        assert_eq!(host.values.get("set-print-speed").map(String::as_str), Some("35"));
+        assert_eq!(host.values.get("set-travel-speed").map(String::as_str), Some("80"));
         assert_eq!(host.values.get("set-fan-speed").map(String::as_str), Some("0"));
         assert_eq!(host.values.get("set-first-layer-speed").map(String::as_str), Some("5"));
+        assert_eq!(host.values.get("set-z-hop").map(String::as_str), Some("0.35"));
 
         app.on_click(&mut host, "btn-demo-cube");
         assert!(app.mesh_loaded);
@@ -1877,8 +1904,8 @@ mod tests {
         assert_eq!(host.disabled.get("btn-download"), Some(&false));
         assert_eq!(host.values.get("layer-slider").map(String::as_str), Some("40"));
 
-        // Verify packaged .gx G-code includes 3-row purge line, first-layer F300 (no F7200),
-        // layer 1 speed ramp (F1100/F2600), skirt on layer 0, M107, and no M106 for PET-G on binary fan.
+        // Verify packaged .gx G-code includes 3-row purge line, 5.0 mm Bowden retraction, standalone Z-hop,
+        // M652 exhaust off, first-layer F300, layer 1 speed ramp (F900/F1800), skirt on layer 0, M107, and no M106.
         assert!(app.runtime.layers[0]
             .toolpaths
             .iter()
@@ -1886,14 +1913,22 @@ mod tests {
         let (_, pkg_bytes) = app.runtime.last_package.as_ref().unwrap();
         let gx_text = String::from_utf8_lossy(pkg_bytes);
         assert!(gx_text.contains(";PURGE_LINE"));
+        assert!(gx_text.contains("\nM652\n"));
+        assert!(!gx_text.contains("M651"));
+        assert!(gx_text.contains("G1 E-5.00000 F2100"));
+        assert!(gx_text.contains("G1 Z0.850 F1200"));
+        for line in gx_text.lines().filter(|l| l.starts_with("G1 ") && l.contains(" Z")) {
+            assert!(!line.contains(" X") && !line.contains(" Y"), "Z-hop must stay standalone: {line}");
+        }
         let l0 = gx_text.split(";LAYER:0").nth(1).unwrap().split(";LAYER:1").next().unwrap();
         assert!(l0.contains("\nM107\n"));
         assert!(l0.contains("F300"));
+        assert!(!l0.contains("F4800"));
         assert!(!l0.contains("F7200"));
         let l1 = gx_text.split(";LAYER:1").nth(1).unwrap().split(";LAYER:2").next().unwrap();
-        assert!(l1.contains("F1100"));
-        assert!(!l1.contains("F7200"));
-        assert!(!gx_text.contains("\nM106 "));
+        assert!(l1.contains("F900"));
+        assert!(!l1.contains("F4800"));
+        assert!(!gx_text.contains("\nM106"));
 
         // Scrub to layer 10 and toggle travel preview.
         host.values.insert("layer-slider".into(), "10".into());
@@ -1920,13 +1955,17 @@ mod tests {
         app.on_input(&mut host, "set-material");
         assert_eq!(host.values.get("set-hotend-temp").map(String::as_str), Some("225"));
         assert_eq!(host.values.get("set-bed-temp").map(String::as_str), Some("50"));
-        assert_eq!(host.values.get("set-print-speed").map(String::as_str), Some("25"));
+        assert_eq!(host.values.get("set-print-speed").map(String::as_str), Some("22"));
+        assert_eq!(host.values.get("set-travel-speed").map(String::as_str), Some("70"));
         assert_eq!(host.values.get("set-fan-speed").map(String::as_str), Some("0"));
+        assert!((app.selected_retract_length - 2.5).abs() < 1.0e-9);
 
         host.values.insert("set-material".into(), "pla".into());
         app.on_input(&mut host, "set-material");
         assert_eq!(host.values.get("set-hotend-temp").map(String::as_str), Some("205"));
         assert_eq!(host.values.get("set-bed-temp").map(String::as_str), Some("60"));
+        assert_eq!(host.values.get("set-print-speed").map(String::as_str), Some("45"));
+        assert_eq!(host.values.get("set-travel-speed").map(String::as_str), Some("90"));
         assert_eq!(host.values.get("set-fan-speed").map(String::as_str), Some("100"));
 
         host.values.insert("set-material".into(), "abs".into());

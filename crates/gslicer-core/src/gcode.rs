@@ -57,18 +57,37 @@ impl GCodeEmitter {
         } else {
             120.0
         };
-        match layer_index {
-            0 => (first_v, first_v),
-            1 => (
-                first_v + (print_v - first_v) / 3.0,
-                first_v + (travel_v - first_v) / 3.0,
-            ),
-            2 => (
-                first_v + (print_v - first_v) * (2.0 / 3.0),
-                first_v + (travel_v - first_v) * (2.0 / 3.0),
-            ),
-            _ => (print_v, travel_v),
-        }
+        (
+            ramp_speed(layer_index, first_v, print_v),
+            ramp_speed(layer_index, first_v, travel_v),
+        )
+    }
+
+    /// Returns the ramped outer-perimeter print speed (`mm/s`) for `layer_index`.
+    ///
+    /// ```
+    /// use gslicer_core::{GCodeEmitter, SliceSettings};
+    /// let s = SliceSettings::default();
+    /// assert_eq!(GCodeEmitter::layer_outer_perimeter_speed(0, &s), 5.0);
+    /// assert_eq!(GCodeEmitter::layer_outer_perimeter_speed(3, &s), 22.0);
+    /// ```
+    pub fn layer_outer_perimeter_speed(layer_index: usize, settings: &SliceSettings) -> f64 {
+        let print_v = if settings.print_speed > 0.0 {
+            settings.print_speed
+        } else {
+            50.0
+        };
+        let first_v = if settings.first_layer_speed > 0.0 {
+            settings.first_layer_speed
+        } else {
+            print_v
+        };
+        let outer_v = if settings.outer_perimeter_speed > 0.0 {
+            settings.outer_perimeter_speed.min(print_v)
+        } else {
+            print_v
+        };
+        ramp_speed(layer_index, first_v, outer_v)
     }
 
     /// Computes a collision-free three-row bed-edge purge line for layer 0, if enabled and space allows.
@@ -250,8 +269,12 @@ impl GCodeEmitter {
     /// let ff_gcode = GCodeEmitter::emit(&[layer], &ff, &settings);
     /// assert!(!ff_gcode.contains("G0 "));
     /// assert!(ff_gcode.contains("G1 Z0.200 F1200"));
+    /// assert!(ff_gcode.contains("G1 Z0.550 F1200"));
     /// assert!(ff_gcode.contains("G1 X10.000 Y10.000 F300"));
     /// assert!(ff_gcode.contains("M118 X20.00 Y20.00 Z0.20 T0"));
+    /// for line in ff_gcode.lines().filter(|l| l.starts_with("G1 ") && l.contains(" Z")) {
+    ///     assert!(!line.contains(" X") && !line.contains(" Y"), "Z-hop must stay standalone: {line}");
+    /// }
     /// ```
     pub fn emit(layers: &[SliceLayer], profile: &PrinterProfile, settings: &SliceSettings) -> String {
         let mut out = String::new();
@@ -306,7 +329,12 @@ impl GCodeEmitter {
             }
         }
 
-        let start_gcode = profile.format_start_gcode_with_bounds(max_abs_x, max_abs_y, max_z);
+        let start_gcode = profile.format_start_gcode_with_bounds_and_exhaust(
+            max_abs_x,
+            max_abs_y,
+            max_z,
+            settings.exhaust_fan_speed,
+        );
         out.push_str(&start_gcode);
         if !start_gcode.is_empty() && !start_gcode.ends_with('\n') {
             out.push('\n');
@@ -329,6 +357,13 @@ impl GCodeEmitter {
         let mut e_pos = 0.0_f64;
         let mut e_residual = 0.0_f64;
         let mut retracted = false;
+        let mut z_hopped = false;
+        let z_hop = if settings.z_hop.is_finite() && settings.z_hop > 0.0 {
+            settings.z_hop
+        } else {
+            0.0
+        };
+        let min_retract_travel = settings.retract_min_travel.max(0.0);
         let (first_layer_speed, _) = Self::layer_speeds(0, settings);
         let first_layer_f = (first_layer_speed * 60.0).round() as i32;
         let (_, full_travel_speed) = Self::layer_speeds(3, settings);
@@ -345,6 +380,7 @@ impl GCodeEmitter {
             // Travel to bed edge at safe Z before lowering to first-layer height.
             emit_travel(&mut out, pts[0], travel_f, travel_cmd, &mut purge_last_f);
             let _ = writeln!(out, "{travel_cmd} Z{:.3} F1200", layer0.z);
+            purge_last_f = Some(1200);
             let e_per_mm_purge =
                 settings.extrusion_per_mm(layer0.height, profile.filament_diameter) * 1.5;
             for w in pts.windows(2) {
@@ -372,16 +408,21 @@ impl GCodeEmitter {
                     emit_retract(&mut out, e_pos, retract_f, &mut purge_last_f);
                 }
                 retracted = true;
+                if z_hop > 0.0 {
+                    let _ = writeln!(out, "{travel_cmd} Z{:.3} F1200", layer0.z + z_hop);
+                    z_hopped = true;
+                }
             }
             cur_x = pts[5].x;
             cur_y = pts[5].y;
         }
 
         for layer in layers {
+            let target_z = if z_hopped { layer.z + z_hop } else { layer.z };
             let _ = writeln!(
                 out,
                 ";LAYER:{}\n;Z:{:.3}\n{} Z{:.3} F1200",
-                layer.index, layer.z, travel_cmd, layer.z
+                layer.index, layer.z, travel_cmd, target_z
             );
             if !profile.relative_extrusion && layer.index > 0 {
                 if retracted {
@@ -397,19 +438,25 @@ impl GCodeEmitter {
             if layer.index == 0 && (settings.fan_disable_layers > 0 || !fan_enabled) {
                 let _ = writeln!(out, "M107");
             } else if layer.index == settings.fan_disable_layers && fan_enabled {
-                let _ = writeln!(out, "M106 S{fan_pwm}");
+                if profile.binary_fan {
+                    let _ = writeln!(out, "M106");
+                } else {
+                    let _ = writeln!(out, "M106 S{fan_pwm}");
+                }
             }
 
             let (layer_print_v, layer_travel_v) = Self::layer_speeds(layer.index, settings);
+            let layer_outer_v = Self::layer_outer_perimeter_speed(layer.index, settings);
             let layer_print_f = (layer_print_v * 60.0).round() as i32;
+            let layer_outer_f = (layer_outer_v * 60.0).round() as i32;
             let layer_travel_f = (layer_travel_v * 60.0).round() as i32;
-            let mut last_f: Option<i32> = None;
+            let mut last_f: Option<i32> = Some(1200);
             let e_per_mm = settings.extrusion_per_mm(layer.height, profile.filament_diameter);
 
             for s in &layer.toolpaths {
                 if s.kind == MoveKind::Travel {
                     let d = s.start.distance_to(s.end);
-                    if !retracted && settings.retract_length > 0.0 && d > 1.0 {
+                    if !retracted && settings.retract_length > 0.0 && d >= min_retract_travel {
                         if profile.relative_extrusion {
                             emit_retract(
                                 &mut out,
@@ -422,6 +469,11 @@ impl GCodeEmitter {
                             emit_retract(&mut out, e_pos, retract_f, &mut last_f);
                         }
                         retracted = true;
+                        if z_hop > 0.0 && !z_hopped {
+                            let _ = writeln!(out, "{travel_cmd} Z{:.3} F1200", layer.z + z_hop);
+                            last_f = Some(1200);
+                            z_hopped = true;
+                        }
                     }
                     emit_travel(&mut out, s.end, layer_travel_f, travel_cmd, &mut last_f);
                     cur_x = s.end.x;
@@ -431,6 +483,11 @@ impl GCodeEmitter {
                         emit_travel(&mut out, s.start, layer_travel_f, travel_cmd, &mut last_f);
                         cur_x = s.start.x;
                         cur_y = s.start.y;
+                    }
+                    if z_hopped {
+                        let _ = writeln!(out, "{travel_cmd} Z{:.3} F1200", layer.z);
+                        last_f = Some(1200);
+                        z_hopped = false;
                     }
                     if retracted && settings.retract_length > 0.0 {
                         if profile.relative_extrusion {
@@ -447,12 +504,17 @@ impl GCodeEmitter {
                         retracted = false;
                     }
                     if s.start.distance_to(s.end) > 1.0e-6 {
+                        let seg_f = if s.kind == MoveKind::OuterPerimeter {
+                            layer_outer_f
+                        } else {
+                            layer_print_f
+                        };
                         emit_extrude_move(
                             &mut out,
                             s.start,
                             s.end,
                             e_per_mm,
-                            layer_print_f,
+                            seg_f,
                             profile.relative_extrusion,
                             &mut e_pos,
                             &mut e_residual,
@@ -487,12 +549,13 @@ impl GCodeEmitter {
         for layer in layers {
             total_sec += 0.5;
             let (layer_v, layer_travel_v) = Self::layer_speeds(layer.index, settings);
+            let layer_outer_v = Self::layer_outer_perimeter_speed(layer.index, settings);
             for seg in &layer.toolpaths {
                 let dist = seg.start.distance_to(seg.end);
-                if seg.kind == MoveKind::Travel {
-                    total_sec += dist / layer_travel_v;
-                } else {
-                    total_sec += dist / layer_v;
+                match seg.kind {
+                    MoveKind::Travel => total_sec += dist / layer_travel_v,
+                    MoveKind::OuterPerimeter => total_sec += dist / layer_outer_v,
+                    _ => total_sec += dist / layer_v,
                 }
             }
         }
@@ -569,6 +632,15 @@ impl GCodeEmitter {
             }
         }
         total
+    }
+}
+
+fn ramp_speed(layer_index: usize, first_v: f64, target_v: f64) -> f64 {
+    match layer_index {
+        0 => first_v,
+        1 => first_v + (target_v - first_v) / 3.0,
+        2 => first_v + (target_v - first_v) * (2.0 / 3.0),
+        _ => target_v,
     }
 }
 
