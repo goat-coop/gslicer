@@ -204,3 +204,33 @@ fn calibration_pattern_packages_to_valid_gx() {
     assert!(extracted.contains("F3000"));
     assert!(!extracted.contains("E-"));
 }
+
+#[test]
+fn extruder_diagnostic_packages_to_valid_gx() {
+    let reg = DriverRegistry::with_builtin_drivers();
+    let profile = reg
+        .create_profile(
+            "flashforge-adventurer-3-lite",
+            "ff-lab",
+            "Lab Adv3",
+            "192.168.1.50",
+            8899,
+        )
+        .unwrap();
+    let settings = SliceSettings::default();
+    let layers = CalibrationPattern::generate_extruder_diagnostic_layers(&profile, &settings);
+    let gcode = CalibrationPattern::emit_extruder_diagnostic(&profile, &settings);
+    let mut diag_settings = settings;
+    diag_settings.adhesion_type = AdhesionType::None;
+    let gx = reg
+        .package_payload(&layers, &gcode, &profile, &diag_settings, None)
+        .unwrap();
+    assert!(gx.len() > FlashForge::GX_GCODE_OFFSET);
+    assert_eq!(&gx[..12], b"xgcode 1.0\n\0");
+    let extracted = FlashForge::extract_gx_gcode(&gx).unwrap();
+    assert!(!extracted.contains("G0 "));
+    assert!(!extracted.contains("E-"));
+    assert!(extracted.contains("F1200 E"));
+    assert!(extracted.contains("; Strip 1:"));
+    assert!(extracted.contains("; Strip 6:"));
+}

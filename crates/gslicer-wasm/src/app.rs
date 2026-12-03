@@ -283,6 +283,7 @@ impl FrontendApp {
         match id {
             "btn-demo-cube" => self.load_demo_cube(host),
             "btn-calib-test" => self.load_calibration_test(host),
+            "btn-extruder-test" => self.load_extruder_test(host),
             "btn-slice" => self.start_slice(host),
             "btn-download" => self.download_job(host),
             "btn-upload-print" => self.start_upload(host, true),
@@ -532,6 +533,69 @@ impl FrontendApp {
             }
             Err(err) => {
                 self.show_toast(host, &format!("Calibration generation error: {err}"), true, 3500);
+            }
+        }
+    }
+
+    /// Generates and displays the 6-strip zero-retraction extruder motor diagnostic test.
+    pub fn load_extruder_test(&mut self, host: &mut impl FrontendHost) {
+        if self.slicing {
+            return;
+        }
+        self.reset_pose_inputs(host);
+        let profile = self.build_packaging_profile(host);
+        let settings = self.read_slice_settings(host);
+        match self.runtime.load_extruder_test(&profile, &settings) {
+            Ok(pkg) => {
+                self.mesh_loaded = false;
+                self.mesh_name = "extruder_test".into();
+                self.viewport.set_mesh_floats(host, &[]);
+                self.viewport.set_ghost_mesh(host, false);
+                host.dom_set_text(
+                    "hud-model",
+                    "Extruder Diagnostic · 6 strips · 0 retractions · ~65s",
+                );
+                host.dom_toggle_class("hud-model", "muted", false);
+
+                let total = self.runtime.layers.len();
+                self.sliced_layers = total;
+                let mut diag_settings = settings;
+                diag_settings.adhesion_type = AdhesionType::None;
+                diag_settings.purge_line = false;
+                self.sliced_settings = Some(diag_settings);
+
+                self.slice_include_travel = host.dom_get_checked("chk-show-travel");
+                let mut floats = Vec::new();
+                for layer in &self.runtime.layers {
+                    layer.append_to_line_buffer_filtered(&mut floats, self.slice_include_travel);
+                }
+                self.viewport.set_toolpath_floats(host, &floats);
+
+                host.dom_set_attr("layer-slider", "min", "1");
+                host.dom_set_attr("layer-slider", "max", &total.max(1).to_string());
+                host.dom_set_value("layer-slider", &total.max(1).to_string());
+                host.dom_set_disabled("layer-slider", total == 0);
+                host.dom_set_text("layer-label", &format!("{total} / {total}"));
+                host.dom_set_text("hud-layers", &format!("Layers: {}", pkg.layers));
+                host.dom_set_text(
+                    "hud-filament",
+                    &format!("Filament: {:.1} mm", pkg.filament_mm),
+                );
+                host.dom_set_text(
+                    "hud-time",
+                    &format!("Est. Time: {}", format_duration(pkg.print_time_sec)),
+                );
+                self.sync_controls(host);
+                self.viewport.render_if_needed(host);
+                self.show_toast(
+                    host,
+                    "Extruder Test ready: 1=G1 E only, 2=FlashPrint F+E 2x, 3/4=E+F F1200/F300, 5=M83, 6=F300 5x",
+                    false,
+                    5000,
+                );
+            }
+            Err(err) => {
+                self.show_toast(host, &format!("Extruder diagnostic error: {err}"), true, 3500);
             }
         }
     }
@@ -1767,6 +1831,7 @@ impl FrontendApp {
 
         host.dom_set_disabled("btn-demo-cube", self.slicing);
         host.dom_set_disabled("btn-calib-test", self.slicing);
+        host.dom_set_disabled("btn-extruder-test", self.slicing);
         host.dom_set_disabled("btn-tilt-45", !self.mesh_loaded || self.slicing);
         host.dom_set_disabled("btn-reset-pose", !self.mesh_loaded || self.slicing);
         host.dom_set_disabled("btn-slice", !self.mesh_loaded || self.slicing);
@@ -2065,7 +2130,7 @@ mod tests {
         assert!(gx_text.contains(";PURGE_LINE"));
         assert!(gx_text.contains("\nM652\n"));
         assert!(!gx_text.contains("M651"));
-        // Continuous monotonic M82 extrusion: 2.0 mm retract at F1200 with zero mid-print G92 resets or negative E.
+        // FlashPrint-style M82 extrusion: 2.0 mm retract at F1200, G92 E0 resets after de-retract/layer, F before E, and no negative E.
         let body = gx_text.split(";PURGE_LINE").nth(1).unwrap();
         let retract_line = body
             .lines()
@@ -2073,7 +2138,8 @@ mod tests {
             .unwrap();
         assert!(retract_line.contains("F1200"), "Expected F1200 retract, got {retract_line}");
         assert!(!gx_text.contains("E-"));
-        assert_eq!(gx_text.matches("G92 ").count(), 2); // Only the initial setup G92 E0 lines, zero mid-print resets.
+        assert!(body.matches("G92 E0").count() >= 39);
+        assert!(body.contains("F900 E"));
         assert!(gx_text.contains("G1 Z0.850 F1200"));
         for line in gx_text.lines().filter(|l| l.starts_with("G1 ") && l.contains(" Z")) {
             assert!(!line.contains(" X") && !line.contains(" Y"), "Z-hop must stay standalone: {line}");
@@ -2161,6 +2227,19 @@ mod tests {
         let (calib_name, calib_bytes) = app.runtime.last_package.as_ref().unwrap();
         assert!(calib_name.ends_with(".gx"));
         assert_eq!(&calib_bytes[..12], b"xgcode 1.0\n\0");
+
+        // Exercise 6-strip zero-retraction Extruder Test button flow.
+        app.on_click(&mut host, "btn-extruder-test");
+        assert_eq!(app.sliced_layers, 1);
+        assert_eq!(host.texts.get("hud-layers").map(String::as_str), Some("Layers: 1"));
+        assert_eq!(host.disabled.get("btn-download"), Some(&false));
+        let (diag_name, diag_bytes) = app.runtime.last_package.as_ref().unwrap();
+        assert!(diag_name.ends_with(".gx"));
+        assert_eq!(&diag_bytes[..12], b"xgcode 1.0\n\0");
+        let diag_text = String::from_utf8_lossy(&diag_bytes[14512..]);
+        assert!(diag_text.contains("; Strip 1:"));
+        assert!(diag_text.contains("; Strip 6:"));
+        assert!(!diag_text.contains("E-"));
     }
 
     #[test]

@@ -467,8 +467,8 @@ fn absolute_extrusion_m82_monotonic_retract_and_layer_reset() {
     let g92_pos = gcode[m82_pos..].find("G92 E0").unwrap() + m82_pos;
     assert!(g90_pos < m82_pos && m82_pos < g92_pos);
 
-    // Verify continuous monotonic M82 E across purge + all layers with zero mid-print G92 resets.
-    let mut g92_count = 0usize;
+    // Verify FlashPrint-style M82 G92 E0 resets across purge + all layers with non-negative E.
+    let mut g92_e0_count = 0usize;
     let mut cur_e = 0.0_f64;
     let mut retracted = false;
     let mut pre_retract_e = 0.0_f64;
@@ -483,7 +483,12 @@ fn absolute_extrusion_m82_monotonic_retract_and_layer_reset() {
             continue;
         }
         if line.starts_with("G92 ") {
-            g92_count += 1;
+            if let Some(e_tok) = line.split_whitespace().find(|t| t.starts_with('E')) {
+                cur_e = e_tok[1..].parse::<f64>().unwrap();
+                if cur_e == 0.0 {
+                    g92_e0_count += 1;
+                }
+            }
             continue;
         }
         if line.starts_with("G1 ") {
@@ -493,6 +498,10 @@ fn absolute_extrusion_m82_monotonic_retract_and_layer_reset() {
                 let next_e = e_tok[1..].parse::<f64>().unwrap();
                 assert!(next_e >= 0.0, "Negative E in M82 mode: {raw}");
                 if !has_xy {
+                    assert!(
+                        parts.iter().any(|t| t.starts_with('F')),
+                        "Standalone G1 E must include explicit F: {raw}"
+                    );
                     if !retracted {
                         assert!(
                             (next_e - (cur_e - settings.retract_length)).abs() < 1.0e-4,
@@ -511,18 +520,21 @@ fn absolute_extrusion_m82_monotonic_retract_and_layer_reset() {
                     assert!(!retracted, "Extrusion move while retracted");
                     assert!(
                         next_e > cur_e,
-                        "M82 extrusion E must advance monotonically: prev={cur_e}, next={next_e}"
+                        "M82 extrusion E must advance monotonically between G92 resets: prev={cur_e}, next={next_e}"
                     );
                 }
                 cur_e = next_e;
             }
         }
     }
-    assert_eq!(g92_count, 0, "Expected zero mid-print G92 resets in continuous M82 mode");
+    assert!(
+        g92_e0_count >= 19,
+        "Expected per-layer/post-retract G92 E0 resets, got {g92_e0_count}"
+    );
 
     // Compare total extruded filament across M82 and M83 modes.
     let est_m82 = GCodeEmitter::estimate_filament_mm(&gcode);
-    let mut rel_prof = profile;
+    let mut rel_prof = profile.clone();
     rel_prof.relative_extrusion = true;
     let gcode_m83 = GCodeEmitter::emit(&layers, &rel_prof, &settings);
     let est_m83 = GCodeEmitter::estimate_filament_mm(&gcode_m83);
@@ -531,6 +543,22 @@ fn absolute_extrusion_m82_monotonic_retract_and_layer_reset() {
         (est_m82 - est_m83).abs() < 0.05,
         "M82 ({est_m82}) and M83 ({est_m83}) filament totals diverged"
     );
+
+    // Verify flashforge-gx dialect emits F before E on every extrude move and explicit F on travel/retract.
+    let mut ff_prof = profile;
+    ff_prof.dialect = "flashforge-gx".into();
+    ff_prof.use_g1_for_travel = true;
+    let ff_gcode = GCodeEmitter::emit(&layers, &ff_prof, &settings);
+    let ff_body = ff_gcode.split(";PURGE_LINE").nth(1).unwrap();
+    for raw in ff_body.lines() {
+        let line = raw.split(';').next().unwrap_or("").trim();
+        if line.starts_with("G1 ") && (line.contains(" X") || line.contains(" Y")) {
+            assert!(line.contains(" F"), "flashforge-gx G1 must emit explicit F: {line}");
+            if let (Some(f_pos), Some(e_pos)) = (line.find(" F"), line.find(" E")) {
+                assert!(f_pos < e_pos, "flashforge-gx must emit F before E: {line}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -740,15 +768,19 @@ fn bowden_retraction_standalone_zhop_exhaust_and_brim() {
     assert!(gcode.contains("\nM652\n"));
     assert!(!gcode.contains("M651"));
     assert!(!gcode.contains("M106"));
-    // Continuous monotonic M82 retract at F1200 (20 mm/s), zero mid-print G92 resets, and no negative E.
+    // FlashPrint-style M82 retract at F1200 (20 mm/s), G92 E0 resets after de-retract, and no negative E.
     let body = gcode.split(";PURGE_LINE").nth(1).unwrap();
-    assert!(!body.contains("G92 "), "Unexpected mid-print G92 in M82 mode");
+    assert!(body.contains("G92 E0"), "Expected FlashPrint-style G92 E0 reset in M82 body");
     let mut prev_e = 0.0_f64;
     let mut saw_2mm_retract = false;
-    for line in body.lines().filter(|l| l.starts_with("G1 ")) {
+    for line in body.lines().filter(|l| l.starts_with("G1 ") || l.starts_with("G92 ")) {
         if let Some(tok) = line.split_whitespace().find(|t| t.starts_with('E')) {
             let e: f64 = tok[1..].parse().unwrap();
-            if !line.contains(" X") && !line.contains(" Y") && (e - (prev_e - 2.0)).abs() < 1.0e-4 {
+            if line.starts_with("G1 ")
+                && !line.contains(" X")
+                && !line.contains(" Y")
+                && (e - (prev_e - 2.0)).abs() < 1.0e-4
+            {
                 assert!(line.contains("F1200"));
                 saw_2mm_retract = true;
             }
@@ -1572,7 +1604,7 @@ fn calibration_pattern_emits_all_five_speeds_without_negative_e() {
     }
     assert!(!gcode.contains("E-"), "Calibration G-code must never emit negative E");
     let body = gcode.split(";PURGE_LINE").nth(1).unwrap();
-    assert!(!body.contains("G92 "), "Calibration G-code must keep continuous M82 E without mid-print G92");
+    assert!(body.contains("G92 E0"), "Calibration G-code should emit FlashPrint G92 E0 resets");
     // Serpentine Zone A & Zone B eliminate intra-zone retractions (< 35 retracts on L0).
     let l0 = gcode.split(";LAYER:0").nth(1).unwrap().split(";LAYER:1").next().unwrap();
     let l0_retracts = l0
@@ -1584,4 +1616,65 @@ fn calibration_pattern_emits_all_five_speeds_without_negative_e() {
         l0_retracts <= 35,
         "Expected reduced L0 retractions (<= 35) with serpentine zones, got {l0_retracts}"
     );
+}
+
+#[test]
+fn extruder_diagnostic_has_six_strips_and_zero_retractions() {
+    let mut profile = PrinterProfile::default();
+    profile.origin_mode = OriginMode::Center;
+    profile.dialect = "flashforge-gx".into();
+    profile.use_g1_for_travel = true;
+    profile.bed_width = 150.0;
+    profile.bed_depth = 150.0;
+    let settings = SliceSettings::default();
+
+    let layers = CalibrationPattern::generate_extruder_diagnostic_layers(&profile, &settings);
+    assert_eq!(layers.len(), 1);
+    for tp in &layers[0].toolpaths {
+        assert!(tp.start.x.abs() <= 70.0 && tp.start.y.abs() <= 70.0);
+        assert!(tp.end.x.abs() <= 70.0 && tp.end.y.abs() <= 70.0);
+    }
+
+    let gcode = CalibrationPattern::emit_extruder_diagnostic(&profile, &settings);
+    for idx in 1..=6 {
+        assert!(
+            gcode.contains(&format!("; Strip {idx}:")),
+            "Missing Strip {idx} marker"
+        );
+    }
+    assert!(!gcode.contains("G0 "));
+    assert!(!gcode.contains(";PURGE_LINE"));
+    assert!(!gcode.contains("E-"), "Diagnostic must contain zero negative E");
+    assert!(gcode.contains("G1 E3.0000 F300"));
+    assert!(gcode.contains("F1200 E"));
+    assert!(gcode.contains("F300 E"));
+    assert!(gcode.contains("M83"));
+    assert!(gcode.contains("M82"));
+
+    // Verify no backward E moves (0 retractions) anywhere in the diagnostic body.
+    let mut cur_e = 0.0_f64;
+    let mut relative = false;
+    for raw in gcode.lines() {
+        let line = raw.split(';').next().unwrap_or("").trim();
+        if line == "M83" {
+            relative = true;
+        } else if line == "M82" {
+            relative = false;
+        } else if let Some(tok) = line.strip_prefix("G92 ").and_then(|s| s.split_whitespace().find(|t| t.starts_with('E'))) {
+            cur_e = tok[1..].parse::<f64>().unwrap();
+        } else if line.starts_with("G1 ") {
+            if let Some(tok) = line.split_whitespace().find(|t| t.starts_with('E')) {
+                let e = tok[1..].parse::<f64>().unwrap();
+                if relative {
+                    assert!(e >= 0.0, "Backward relative E in diagnostic: {line}");
+                } else {
+                    assert!(e >= cur_e - 1.0e-9, "Backward absolute E in diagnostic: {cur_e} -> {e} ({line})");
+                    cur_e = e;
+                }
+            }
+        }
+    }
+
+    let total_e = GCodeEmitter::estimate_filament_mm(&gcode);
+    assert!(total_e > 35.0, "Expected > 35 mm total filament in diagnostic, got {total_e}");
 }

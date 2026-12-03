@@ -16,6 +16,7 @@ fn print_usage() {
     println!("Usage:");
     println!("  gslicer-cli --list-drivers");
     println!("  gslicer-cli --calibration-test [-o <output.gcode|output.gx>] [options]");
+    println!("  gslicer-cli --extruder-test [-o <output.gcode|output.gx>] [options]");
     println!("  gslicer-cli --slice <input.stl> [-o <output.gcode|output.gx>] [options]");
     println!();
     println!("Options:");
@@ -23,6 +24,7 @@ fn print_usage() {
     println!("  -V, --version                Show version");
     println!("  --list-drivers               List built-in printer drivers and models");
     println!("  --calibration-test           Generate 4-layer speed/E-step/retract/raft test");
+    println!("  --extruder-test              Generate 1-layer 6-strip zero-retract extruder diagnostic");
     println!("  --slice <input.stl>          Slice STL file");
     println!("  -o <output>                  Output path");
     println!("  --printer <model>            Printer model ID (default: reprap-generic)");
@@ -77,6 +79,7 @@ fn run(args: &[String]) -> Result<(), String> {
     let mut offset_y_mm: f64 = 0.0;
     let mut list_drivers = false;
     let mut calibration_test = false;
+    let mut extruder_test = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -94,6 +97,9 @@ fn run(args: &[String]) -> Result<(), String> {
             }
             "--calibration-test" => {
                 calibration_test = true;
+            }
+            "--extruder-test" => {
+                extruder_test = true;
             }
             "--slice" => {
                 i += 1;
@@ -273,7 +279,7 @@ fn run(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
 
-    if !calibration_test && slice_input.is_none() {
+    if !calibration_test && !extruder_test && slice_input.is_none() {
         print_usage();
         return Ok(());
     }
@@ -317,6 +323,25 @@ fn run(args: &[String]) -> Result<(), String> {
 
     if !settings.validate() {
         return Err("Invalid slice settings".into());
+    }
+
+    if extruder_test {
+        let layers = CalibrationPattern::generate_extruder_diagnostic_layers(&profile, &settings);
+        let gcode = CalibrationPattern::emit_extruder_diagnostic(&profile, &settings);
+        let mut diag_settings = settings.clone();
+        diag_settings.adhesion_type = AdhesionType::None;
+        let payload = registry
+            .package_payload(&layers, &gcode, &profile, &diag_settings, None)
+            .map_err(|e| e.to_string())?;
+        let out = output_path.unwrap_or_else(|| format!("extruder_test{}", profile.file_extension()));
+        fs::write(&out, &payload).map_err(|e| format!("Failed to write '{out}': {e}"))?;
+        println!(
+            "Generated 6-strip extruder diagnostic -> {} ({} bytes, {:.1} mm E)",
+            out,
+            payload.len(),
+            GCodeEmitter::estimate_filament_mm(&gcode)
+        );
+        return Ok(());
     }
 
     if calibration_test {

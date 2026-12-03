@@ -4,6 +4,8 @@
 //! continuous vs. `0.10 mm` micro-segmented extrusion, Bowden retract-and-resume recovery, and
 //! `0.10 mm` vs. `0.20 mm` raft peel separation gaps.
 
+use std::fmt::Write;
+
 use crate::gcode::GCodeEmitter;
 use crate::geometry::Vec2;
 use crate::settings::{AdhesionType, PrinterProfile, SliceSettings};
@@ -20,12 +22,21 @@ use crate::slicer::{MoveKind, SliceLayer, ToolpathSegment};
 /// let gcode = CalibrationPattern::emit_gcode(&profile, &settings);
 /// assert!(gcode.contains("F300"));
 /// assert!(gcode.contains("F3000"));
+///
+/// let diag_layers = CalibrationPattern::generate_extruder_diagnostic_layers(&profile, &settings);
+/// assert_eq!(diag_layers.len(), 1);
+/// let diag = CalibrationPattern::emit_extruder_diagnostic(&profile, &settings);
+/// assert!(diag.contains("; Strip 1:"));
+/// assert!(diag.contains("; Strip 6:"));
+/// assert!(!diag.contains("E-"));
 /// ```
 pub struct CalibrationPattern;
 
 const LANE_SPEEDS: [f64; 5] = [5.0, 10.0, 20.0, 35.0, 50.0];
 const LANE_LABELS: [&str; 5] = ["5", "10", "20", "35", "50"];
 const LANE_YS: [f64; 5] = [23.5, 13.0, 2.5, -8.0, -18.5];
+const DIAG_STRIP_YS: [f64; 6] = [25.0, 15.0, 5.0, -5.0, -15.0, -25.0];
+const DIAG_STRIP_LABELS: [&str; 6] = ["1", "2", "3", "4", "5", "6"];
 
 impl CalibrationPattern {
     /// Generates 4 diagnostic `SliceLayer`s centered on `profile`'s build plate.
@@ -246,6 +257,232 @@ impl CalibrationPattern {
         calib_settings.fan_speed_percent = 0;
         GCodeEmitter::emit(&layers, profile, &calib_settings)
     }
+
+    /// Generates a 1-layer preview of the 6-strip zero-retraction extruder diagnostic pattern.
+    ///
+    /// ```
+    /// use gslicer_core::{CalibrationPattern, OriginMode, PrinterProfile, SliceSettings};
+    /// let mut profile = PrinterProfile::default();
+    /// profile.origin_mode = OriginMode::Center;
+    /// let layers = CalibrationPattern::generate_extruder_diagnostic_layers(&profile, &SliceSettings::default());
+    /// assert_eq!(layers.len(), 1);
+    /// assert!(!layers[0].toolpaths.is_empty());
+    /// ```
+    pub fn generate_extruder_diagnostic_layers(
+        profile: &PrinterProfile,
+        settings: &SliceSettings,
+    ) -> Vec<SliceLayer> {
+        let first_h = if settings.first_layer_height > 0.0 {
+            settings.first_layer_height
+        } else {
+            0.2
+        };
+        let (pt, _) = diagnostic_transform(profile);
+        let mut layer = SliceLayer::new(0, first_h, first_h);
+        let mut cur: Option<Vec2> = None;
+
+        for (idx, (&yc, &label)) in DIAG_STRIP_YS.iter().zip(DIAG_STRIP_LABELS.iter()).enumerate() {
+            append_label_numerals(
+                &mut layer.toolpaths,
+                label,
+                Vec2::new(-38.0, yc - 2.4),
+                3.0,
+                4.8,
+                &pt,
+                10.0,
+                &mut cur,
+            );
+            let pts = diagnostic_strip_points(yc, &pt);
+            let kind = match idx {
+                0 => MoveKind::Skirt,
+                1 => MoveKind::OuterPerimeter,
+                2 | 3 => MoveKind::Perimeter,
+                4 => MoveKind::SolidInfill,
+                _ => MoveKind::Infill,
+            };
+            let speed = if idx == 3 || idx == 5 { 5.0 } else { 20.0 };
+            append_poly_path(&mut layer.toolpaths, &pts, kind, speed, &mut cur);
+        }
+
+        vec![layer]
+    }
+
+    /// Emits self-contained, zero-retraction G-code for the 6-strip extruder motor diagnostic test.
+    ///
+    /// Strips isolate standalone `G1 E`, FlashPrint `F`-before-`E` (`%.4f`, explicit `F` on every line),
+    /// modal-`F` (`F1200` and `F300`), `M83` relative extrusion, and high-rate `5x` `F300` flow so hardware
+    /// step-response vs. G-code syntax bugs can be separated in a ~65s print.
+    ///
+    /// ```
+    /// use gslicer_core::{CalibrationPattern, OriginMode, PrinterProfile, SliceSettings};
+    /// let mut profile = PrinterProfile::default();
+    /// profile.origin_mode = OriginMode::Center;
+    /// profile.dialect = "flashforge-gx".into();
+    /// profile.use_g1_for_travel = true;
+    /// let gcode = CalibrationPattern::emit_extruder_diagnostic(&profile, &SliceSettings::default());
+    /// assert!(gcode.contains("G1 E3.0000 F300"));
+    /// assert!(gcode.contains("F1200 E"));
+    /// assert!(gcode.contains("M83"));
+    /// assert!(gcode.contains("M82"));
+    /// assert!(!gcode.contains("E-"));
+    /// ```
+    pub fn emit_extruder_diagnostic(profile: &PrinterProfile, settings: &SliceSettings) -> String {
+        let first_h = if settings.first_layer_height > 0.0 {
+            settings.first_layer_height
+        } else {
+            0.2
+        };
+        let (pt, _) = diagnostic_transform(profile);
+        let travel_z = first_h + 1.0;
+        let use_g1_travel =
+            profile.use_g1_for_travel || profile.dialect.eq_ignore_ascii_case("flashforge-gx");
+        let travel_cmd = if use_g1_travel { "G1" } else { "G0" };
+
+        let mut max_abs_x = 0.0_f64;
+        let mut max_abs_y = 0.0_f64;
+        for &yc in &DIAG_STRIP_YS {
+            for p in diagnostic_strip_points(yc, &pt) {
+                max_abs_x = max_abs_x.max(p.x.abs());
+                max_abs_y = max_abs_y.max(p.y.abs());
+            }
+        }
+
+        let mut out = String::new();
+        let _ = writeln!(out, "; Generated by GSlicer (Extruder Diagnostic Test)");
+        let _ = writeln!(out, "; Layers: 1");
+        let _ = writeln!(out, "; Layer height: {:.3} mm", first_h);
+        let _ = writeln!(out, "; Extruder diagnostic: 6 strips, 0 retractions, no purge line");
+
+        let start_gcode = profile.format_start_gcode_with_bounds_and_exhaust(
+            max_abs_x,
+            max_abs_y,
+            first_h,
+            settings.exhaust_fan_speed,
+        );
+        out.push_str(&start_gcode);
+        if !start_gcode.is_empty() && !start_gcode.ends_with('\n') {
+            out.push('\n');
+        }
+
+        let _ = writeln!(out, "M82");
+        let _ = writeln!(out, "G92 E0");
+        let _ = writeln!(out, ";LAYER:0");
+        let _ = writeln!(out, ";Z:{first_h:.3}");
+        let _ = writeln!(out, "{travel_cmd} Z{travel_z:.3} F1200");
+        let _ = writeln!(out, "M107");
+
+        let e_per_mm = settings.extrusion_per_mm(first_h, profile.filament_diameter);
+
+        // Strip 1 (Y = +25): Control (standalone G1 E only, NO coordinated XY+E moves).
+        let _ = writeln!(out, "; Strip 1: Control (standalone G1 E only, no XY+E)");
+        let s1_pts = diagnostic_strip_points(DIAG_STRIP_YS[0], &pt);
+        emit_diag_approach(&mut out, s1_pts[0], first_h, travel_z, travel_cmd);
+        let _ = writeln!(out, "G92 E0");
+        let _ = writeln!(out, "G1 E3.0000 F300");
+        let mut s1_e = 3.0_f64;
+        for step in 1..=12 {
+            let t = (step as f64) / 12.0;
+            let xi = s1_pts[0].x + t * (s1_pts[1].x - s1_pts[0].x);
+            s1_e += 0.25;
+            let _ = writeln!(out, "{travel_cmd} X{xi:.3} Y{:.3} F600", s1_pts[0].y);
+            let _ = writeln!(out, "G1 E{s1_e:.4} F600");
+        }
+
+        // Strip 2 (Y = +15): FlashPrint exact syntax (F before E, F every line, 4-dec E, G92 E0, F1200, 2x flow).
+        let _ = writeln!(out, "; Strip 2: FlashPrint syntax (F before E, F every line, 4-dec E, G92 E0, F1200, 2x)");
+        let s2_pts = diagnostic_strip_points(DIAG_STRIP_YS[1], &pt);
+        emit_diag_approach(&mut out, s2_pts[0], first_h, travel_z, travel_cmd);
+        let _ = writeln!(out, "G92 E0");
+        emit_diag_serpentine_flashprint(&mut out, &s2_pts, e_per_mm * 2.0, 1200);
+
+        // Strip 3 (Y = +5): Legacy GSlicer syntax at F1200 (E before F, modal F, 5-dec E, G92 E0, 1x flow).
+        let _ = writeln!(out, "; Strip 3: Legacy GSlicer at F1200 (E before F, modal F, 5-dec E, G92 E0, 1x)");
+        let s3_pts = diagnostic_strip_points(DIAG_STRIP_YS[2], &pt);
+        emit_diag_approach(&mut out, s3_pts[0], first_h, travel_z, travel_cmd);
+        let _ = writeln!(out, "G92 E0");
+        emit_diag_serpentine_modal(&mut out, &s3_pts, e_per_mm, 1200);
+
+        // Strip 4 (Y = -5): Legacy GSlicer syntax at F300 (5 mm/s, E before F, modal F, 5-dec E, G92 E0, 1x flow).
+        let _ = writeln!(out, "; Strip 4: Legacy GSlicer at F300 (5mm/s, E before F, modal F, 5-dec E, G92 E0, 1x)");
+        let s4_pts = diagnostic_strip_points(DIAG_STRIP_YS[3], &pt);
+        emit_diag_approach(&mut out, s4_pts[0], first_h, travel_z, travel_cmd);
+        let _ = writeln!(out, "G92 E0");
+        emit_diag_serpentine_modal(&mut out, &s4_pts, e_per_mm, 300);
+
+        // Strip 5 (Y = -15): M83 relative extrusion at F1200 (F before E, F every line, 4-dec E, 1x flow).
+        let _ = writeln!(out, "; Strip 5: M83 relative extrusion at F1200 (F before E, F every line, 4-dec E, 1x)");
+        let s5_pts = diagnostic_strip_points(DIAG_STRIP_YS[4], &pt);
+        emit_diag_approach(&mut out, s5_pts[0], first_h, travel_z, travel_cmd);
+        let _ = writeln!(out, "M83");
+        for w in s5_pts.windows(2) {
+            let de = w[0].distance_to(w[1]) * e_per_mm;
+            let _ = writeln!(out, "G1 X{:.3} Y{:.3} F1200 E{de:.4}", w[1].x, w[1].y);
+        }
+        let _ = writeln!(out, "M82");
+        let _ = writeln!(out, "G92 E0");
+
+        // Strip 6 (Y = -25): High-rate F300 (5 mm/s, 5x flow, G92 E0, F before E, F every line, 4-dec E).
+        let _ = writeln!(out, "; Strip 6: High-rate F300 (5mm/s, 5x flow, G92 E0, F before E, F every line)");
+        let s6_pts = diagnostic_strip_points(DIAG_STRIP_YS[5], &pt);
+        emit_diag_approach(&mut out, s6_pts[0], first_h, travel_z, travel_cmd);
+        let _ = writeln!(out, "G92 E0");
+        emit_diag_serpentine_flashprint(&mut out, &s6_pts, e_per_mm * 5.0, 300);
+
+        let _ = writeln!(out, "{travel_cmd} Z{travel_z:.3} F1200");
+        out.push_str(&profile.format_end_gcode());
+        out
+    }
+}
+
+fn diagnostic_transform(profile: &PrinterProfile) -> (impl Fn(f64, f64) -> Vec2, f64) {
+    let center = if profile.uses_center_origin() {
+        Vec2::new(0.0, 0.0)
+    } else {
+        Vec2::new(profile.bed_width * 0.5, profile.bed_depth * 0.5)
+    };
+    let scale = ((profile.bed_width - 8.0) / 80.0)
+        .min((profile.bed_depth - 8.0) / 60.0)
+        .min(1.0)
+        .max(0.25);
+    (
+        move |lx: f64, ly: f64| Vec2::new(center.x + lx * scale, center.y + ly * scale),
+        scale,
+    )
+}
+
+fn diagnostic_strip_points(yc: f64, pt: &impl Fn(f64, f64) -> Vec2) -> [Vec2; 4] {
+    [
+        pt(-30.0, yc),
+        pt(30.0, yc),
+        pt(30.0, yc - 0.8),
+        pt(-30.0, yc - 0.8),
+    ]
+}
+
+fn emit_diag_approach(out: &mut String, start: Vec2, first_h: f64, travel_z: f64, travel_cmd: &str) {
+    let _ = writeln!(out, "{travel_cmd} Z{travel_z:.3} F1200");
+    let _ = writeln!(out, "{travel_cmd} X{:.3} Y{:.3} F1800", start.x, start.y);
+    let _ = writeln!(out, "{travel_cmd} Z{first_h:.3} F1200");
+}
+
+fn emit_diag_serpentine_flashprint(out: &mut String, pts: &[Vec2; 4], rate: f64, f: i32) {
+    let mut e = 0.0_f64;
+    for w in pts.windows(2) {
+        e += w[0].distance_to(w[1]) * rate;
+        let _ = writeln!(out, "G1 X{:.3} Y{:.3} F{f} E{e:.4}", w[1].x, w[1].y);
+    }
+}
+
+fn emit_diag_serpentine_modal(out: &mut String, pts: &[Vec2; 4], rate: f64, f: i32) {
+    let mut e = 0.0_f64;
+    for (i, w) in pts.windows(2).enumerate() {
+        e += w[0].distance_to(w[1]) * rate;
+        if i == 0 {
+            let _ = writeln!(out, "G1 X{:.3} Y{:.3} E{e:.5} F{f}", w[1].x, w[1].y);
+        } else {
+            let _ = writeln!(out, "G1 X{:.3} Y{:.3} E{e:.5}", w[1].x, w[1].y);
+        }
+    }
 }
 
 fn travel_if_needed(toolpaths: &mut Vec<ToolpathSegment>, cur: &mut Option<Vec2>, to: Vec2) {
@@ -387,7 +624,19 @@ fn append_label_numerals(
                 &[(0.0, 1.0), (1.0, 1.0), (1.0, 0.0), (0.0, 0.0)],
                 &[(0.0, 0.5), (1.0, 0.5)],
             ],
+            '4' => &[
+                &[(0.0, 1.0), (0.0, 0.5), (1.0, 0.5)],
+                &[(1.0, 1.0), (1.0, 0.0)],
+            ],
             '5' => &[&[(1.0, 1.0), (0.0, 1.0), (0.0, 0.5), (1.0, 0.5), (1.0, 0.0), (0.0, 0.0)]],
+            '6' => &[&[
+                (1.0, 1.0),
+                (0.0, 1.0),
+                (0.0, 0.0),
+                (1.0, 0.0),
+                (1.0, 0.5),
+                (0.0, 0.5),
+            ]],
             _ => &[],
         };
         for stroke in strokes {

@@ -244,14 +244,15 @@ impl GCodeEmitter {
     /// assert!(l0.contains("F300"));
     /// assert!(!l0.contains("F7200"));
     ///
-    /// // Verify exact model filament accounting, non-negative M82 bases, and bounds without purge.
+    /// // Verify exact model filament accounting, FlashPrint-style G92 E0 resets, and non-negative M82 E.
     /// settings.purge_line = false;
     /// let no_purge = GCodeEmitter::emit(&[layer.clone()], &profile, &settings);
     /// assert!(!no_purge.contains(";PURGE_LINE"));
-    /// let e_base = settings.retract_length;
     /// let e10 = 10.0 * settings.extrusion_per_mm(0.2, profile.filament_diameter);
-    /// assert!(no_purge.contains(&format!("E{:.5}", e_base + e10)));
-    /// assert!(no_purge.contains(&format!("E{e10:.5} F1200")));
+    /// assert!(no_purge.contains(&format!("E{e10:.5}")));
+    /// assert!(no_purge.contains(&format!("E{:.5} F1200", settings.retract_length)));
+    /// assert!(no_purge.contains("G92 E0"));
+    /// assert!(!no_purge.contains("E-"));
     /// let expected_e = 30.0 * settings.extrusion_per_mm(0.2, profile.filament_diameter);
     /// assert!((GCodeEmitter::estimate_filament_mm(&no_purge) - expected_e).abs() < 1.0e-3);
     ///
@@ -260,11 +261,12 @@ impl GCodeEmitter {
     /// let rel_gcode = GCodeEmitter::emit(&[layer.clone()], &rel_prof, &settings);
     /// assert!(rel_gcode.contains("M83"));
     /// assert!(rel_gcode.contains("G1 E-0.80000 F1200"));
-    /// assert!(rel_gcode.contains("G1 E0.80000"));
+    /// assert!(rel_gcode.contains("G1 E0.80000 F1200"));
     /// assert!((GCodeEmitter::estimate_filament_mm(&rel_gcode) - expected_e).abs() < 1.0e-3);
     ///
     /// let mut ff = PrinterProfile::default();
     /// ff.use_g1_for_travel = true;
+    /// ff.dialect = "flashforge-gx".into();
     /// ff.start_gcode = "M118 X{bound_x} Y{bound_y} Z{bound_z} T0\nM104 S{hotend_temp} T0\n".into();
     /// ff.end_gcode = "M104 S0 T0\n".into();
     /// let ff_gcode = GCodeEmitter::emit(&[layer], &ff, &settings);
@@ -272,6 +274,7 @@ impl GCodeEmitter {
     /// assert!(ff_gcode.contains("G1 Z0.200 F1200"));
     /// assert!(ff_gcode.contains("G1 Z0.550 F1200"));
     /// assert!(ff_gcode.contains("G1 X10.000 Y10.000 F300"));
+    /// assert!(ff_gcode.contains("G1 X20.000 Y10.000 F300 E0."));
     /// assert!(ff_gcode.contains("M118 X20.00 Y20.00 Z0.20 T0"));
     /// for line in ff_gcode.lines().filter(|l| l.starts_with("G1 ") && l.contains(" Z")) {
     ///     assert!(!line.contains(" X") && !line.contains(" Y"), "Z-hop must stay standalone: {line}");
@@ -349,29 +352,19 @@ impl GCodeEmitter {
         if !start_gcode.is_empty() && !start_gcode.ends_with('\n') {
             out.push('\n');
         }
+        let is_flashforge = profile.dialect.eq_ignore_ascii_case("flashforge-gx");
         // Explicitly assert extruder mode after start_gcode so any G90 in custom start G-code
         // never leaves the printer in absolute E mode when relative_extrusion is enabled (or vice versa).
-        // Continuous monotonic E (no mid-print G92 resets) avoids firmware coordinate-reset quirks.
-        let e_safe_base = if profile.relative_extrusion {
-            0.0
-        } else {
-            settings.retract_length.max(0.0)
-        };
+        // FlashPrint resets E with G92 E0 at every layer change and retraction cycle in M82 mode.
         let mut e_pos = 0.0_f64;
         if profile.relative_extrusion {
             let _ = writeln!(out, "M83");
         } else {
             let _ = writeln!(out, "M82");
-            if purge_pts.is_some() || e_safe_base <= 1.0e-9 {
-                let _ = writeln!(out, "G92 E0");
-            } else {
-                e_pos = e_safe_base;
-                let _ = writeln!(out, "G92 E{e_safe_base:.5}");
-            }
+            let _ = writeln!(out, "G92 E0");
         }
 
-        let use_g1_travel =
-            profile.use_g1_for_travel || profile.dialect.eq_ignore_ascii_case("flashforge-gx");
+        let use_g1_travel = profile.use_g1_for_travel || is_flashforge;
         let travel_cmd = if use_g1_travel { "G1" } else { "G0" };
 
         let mut cur_x = 0.0_f64;
@@ -407,7 +400,7 @@ impl GCodeEmitter {
             }
             let mut purge_last_f: Option<i32> = None;
             // Travel to bed edge at safe Z before lowering to first-layer height.
-            emit_travel(&mut out, pts[0], travel_f, travel_cmd, &mut purge_last_f);
+            emit_travel(&mut out, pts[0], travel_f, travel_cmd, is_flashforge, &mut purge_last_f);
             let _ = writeln!(out, "{travel_cmd} Z{:.3} F1200", layer0.z);
             purge_last_f = Some(1200);
             let e_per_mm_purge =
@@ -420,6 +413,7 @@ impl GCodeEmitter {
                     e_per_mm_purge,
                     first_layer_f,
                     profile.relative_extrusion,
+                    is_flashforge,
                     min_e_step,
                     &mut e_pos,
                     &mut e_residual,
@@ -429,14 +423,22 @@ impl GCodeEmitter {
             }
             if settings.retract_length > 0.0 {
                 if profile.relative_extrusion {
-                    emit_retract(&mut out, -settings.retract_length, retract_f, &mut purge_last_f);
+                    emit_retract(
+                        &mut out,
+                        -settings.retract_length,
+                        retract_f,
+                        is_flashforge,
+                        &mut purge_last_f,
+                    );
                 } else {
-                    if e_pos < settings.retract_length {
-                        e_pos = settings.retract_length;
-                        let _ = writeln!(out, "G92 E{e_pos:.5}");
-                    }
-                    e_pos -= settings.retract_length;
-                    emit_retract(&mut out, e_pos, retract_f, &mut purge_last_f);
+                    emit_m82_retract(
+                        &mut out,
+                        &mut e_pos,
+                        settings.retract_length,
+                        retract_f,
+                        is_flashforge,
+                        &mut purge_last_f,
+                    );
                 }
                 retracted = true;
                 e_since_retract = 0.0;
@@ -444,6 +446,9 @@ impl GCodeEmitter {
                     let _ = writeln!(out, "{travel_cmd} Z{:.3} F1200", layer0.z + z_hop);
                     z_hopped = true;
                 }
+            } else if !profile.relative_extrusion && e_pos > 1.0e-9 {
+                e_pos = 0.0;
+                let _ = writeln!(out, "G92 E0");
             }
             cur_x = pts[5].x;
             cur_y = pts[5].y;
@@ -456,6 +461,10 @@ impl GCodeEmitter {
                 ";LAYER:{}\n;Z:{:.3}\n{} Z{:.3} F1200",
                 layer.index, layer.z, travel_cmd, target_z
             );
+            if !profile.relative_extrusion && layer.index > 0 && !retracted && e_pos > 1.0e-9 {
+                e_pos = 0.0;
+                let _ = writeln!(out, "G92 E0");
+            }
             // Note: FlashForge Adventurer 3 Lite treats M106 as binary ON/OFF; M107 keeps the fan
             // off during the first `fan_disable_layers` layers for bed adhesion and when `fan_enabled` is false.
             if layer.index == 0 && (settings.fan_disable_layers > 0 || !fan_enabled) {
@@ -494,11 +503,18 @@ impl GCodeEmitter {
                                 &mut out,
                                 -settings.retract_length,
                                 retract_f,
+                                is_flashforge,
                                 &mut last_f,
                             );
                         } else {
-                            e_pos -= settings.retract_length;
-                            emit_retract(&mut out, e_pos, retract_f, &mut last_f);
+                            emit_m82_retract(
+                                &mut out,
+                                &mut e_pos,
+                                settings.retract_length,
+                                retract_f,
+                                is_flashforge,
+                                &mut last_f,
+                            );
                         }
                         retracted = true;
                         e_since_retract = 0.0;
@@ -508,12 +524,12 @@ impl GCodeEmitter {
                             z_hopped = true;
                         }
                     }
-                    emit_travel(&mut out, s.end, layer_travel_f, travel_cmd, &mut last_f);
+                    emit_travel(&mut out, s.end, layer_travel_f, travel_cmd, is_flashforge, &mut last_f);
                     cur_x = s.end.x;
                     cur_y = s.end.y;
                 } else {
                     if (cur_x - s.start.x).abs() > 1.0e-4 || (cur_y - s.start.y).abs() > 1.0e-4 {
-                        emit_travel(&mut out, s.start, layer_travel_f, travel_cmd, &mut last_f);
+                        emit_travel(&mut out, s.start, layer_travel_f, travel_cmd, is_flashforge, &mut last_f);
                         cur_x = s.start.x;
                         cur_y = s.start.y;
                     }
@@ -528,11 +544,14 @@ impl GCodeEmitter {
                                 &mut out,
                                 settings.retract_length,
                                 retract_f,
+                                is_flashforge,
                                 &mut last_f,
                             );
                         } else {
                             e_pos += settings.retract_length;
-                            emit_retract(&mut out, e_pos, retract_f, &mut last_f);
+                            emit_retract(&mut out, e_pos, retract_f, is_flashforge, &mut last_f);
+                            e_pos = 0.0;
+                            let _ = writeln!(out, "G92 E0");
                         }
                         retracted = false;
                     }
@@ -549,6 +568,7 @@ impl GCodeEmitter {
                             e_per_mm,
                             seg_f,
                             profile.relative_extrusion,
+                            is_flashforge,
                             min_e_step,
                             &mut e_pos,
                             &mut e_residual,
@@ -714,9 +734,10 @@ fn emit_travel(
     pt: Vec2,
     feedrate: i32,
     travel_cmd: &str,
+    is_flashforge: bool,
     last_f: &mut Option<i32>,
 ) {
-    if *last_f != Some(feedrate) {
+    if is_flashforge || *last_f != Some(feedrate) {
         let _ = writeln!(out, "{travel_cmd} X{:.3} Y{:.3} F{feedrate}", pt.x, pt.y);
         *last_f = Some(feedrate);
     } else {
@@ -732,6 +753,7 @@ fn emit_extrude_move(
     e_per_mm: f64,
     feedrate: i32,
     relative_extrusion: bool,
+    is_flashforge: bool,
     min_e_step: f64,
     e_pos: &mut f64,
     e_residual: &mut f64,
@@ -747,21 +769,21 @@ fn emit_extrude_move(
     let raw = delta_e + *e_residual;
     if min_e_step > 0.0 && raw < min_e_step {
         *e_residual = raw;
-        emit_travel(out, to, feedrate, "G1", last_f);
+        emit_travel(out, to, feedrate, "G1", is_flashforge, last_f);
         return;
     }
     if relative_extrusion {
         let quant = (raw * 100_000.0).round() / 100_000.0;
         *e_residual = raw - quant;
         if quant > 0.0 {
-            emit_extrude(out, to, quant, feedrate, last_f);
+            emit_extrude(out, to, quant, feedrate, is_flashforge, last_f);
         } else {
-            emit_travel(out, to, feedrate, "G1", last_f);
+            emit_travel(out, to, feedrate, "G1", is_flashforge, last_f);
         }
     } else {
         *e_pos += raw;
         *e_residual = 0.0;
-        emit_extrude(out, to, *e_pos, feedrate, last_f);
+        emit_extrude(out, to, *e_pos, feedrate, is_flashforge, last_f);
     }
 }
 
@@ -770,25 +792,51 @@ fn emit_extrude(
     pt: Vec2,
     e_val: f64,
     feedrate: i32,
+    is_flashforge: bool,
     last_f: &mut Option<i32>,
 ) {
-    if *last_f != Some(feedrate) {
-        let _ = writeln!(
-            out,
-            "G1 X{:.3} Y{:.3} E{e_val:.5} F{feedrate}",
-            pt.x, pt.y
-        );
+    if is_flashforge {
+        let _ = writeln!(out, "G1 X{:.3} Y{:.3} F{feedrate} E{e_val:.4}", pt.x, pt.y);
+        *last_f = Some(feedrate);
+    } else if *last_f != Some(feedrate) {
+        let _ = writeln!(out, "G1 X{:.3} Y{:.3} E{e_val:.5} F{feedrate}", pt.x, pt.y);
         *last_f = Some(feedrate);
     } else {
         let _ = writeln!(out, "G1 X{:.3} Y{:.3} E{e_val:.5}", pt.x, pt.y);
     }
 }
 
-fn emit_retract(out: &mut String, delta_e: f64, feedrate: i32, last_f: &mut Option<i32>) {
-    if *last_f != Some(feedrate) {
-        let _ = writeln!(out, "G1 E{delta_e:.5} F{feedrate}");
-        *last_f = Some(feedrate);
+fn emit_retract(
+    out: &mut String,
+    e_val: f64,
+    feedrate: i32,
+    is_flashforge: bool,
+    last_f: &mut Option<i32>,
+) {
+    if is_flashforge {
+        let _ = writeln!(out, "G1 E{e_val:.4} F{feedrate}");
     } else {
-        let _ = writeln!(out, "G1 E{delta_e:.5}");
+        let _ = writeln!(out, "G1 E{e_val:.5} F{feedrate}");
     }
+    *last_f = Some(feedrate);
+}
+
+fn emit_m82_retract(
+    out: &mut String,
+    e_pos: &mut f64,
+    retract_len: f64,
+    retract_f: i32,
+    is_flashforge: bool,
+    last_f: &mut Option<i32>,
+) {
+    if *e_pos < retract_len {
+        *e_pos = retract_len;
+        if is_flashforge {
+            let _ = writeln!(out, "G92 E{retract_len:.4}");
+        } else {
+            let _ = writeln!(out, "G92 E{retract_len:.5}");
+        }
+    }
+    *e_pos -= retract_len;
+    emit_retract(out, *e_pos, retract_f, is_flashforge, last_f);
 }

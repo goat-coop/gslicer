@@ -231,6 +231,51 @@ impl WasmRuntime {
         })
     }
 
+    /// Generates and packages the 6-strip zero-retraction extruder diagnostic test directly.
+    pub fn load_extruder_test(
+        &mut self,
+        profile: &PrinterProfile,
+        settings: &SliceSettings,
+    ) -> Result<PackageJobResult, String> {
+        let layers = CalibrationPattern::generate_extruder_diagnostic_layers(profile, settings);
+        let gcode = CalibrationPattern::emit_extruder_diagnostic(profile, settings);
+        self.base_mesh = None;
+        self.mesh = None;
+        self.slice_job = None;
+        self.layers = layers;
+
+        let mut diag_settings = settings.clone();
+        diag_settings.adhesion_type = AdhesionType::None;
+        diag_settings.fan_disable_layers = 0;
+        diag_settings.fan_speed_percent = 0;
+
+        let filament_mm = GCodeEmitter::estimate_filament_mm(&gcode);
+        let print_time_sec = 65;
+        let payload = self
+            .registry
+            .package_payload(&self.layers, &gcode, profile, &diag_settings, None)
+            .map_err(|e| e.to_string())?;
+        let filename = if let Some(drv) = self.registry.find_driver_for_profile(profile) {
+            drv.sanitize_remote_filename("extruder_test", profile)
+        } else {
+            format!("extruder_test{}", profile.file_extension())
+        };
+        let byte_length = payload.len();
+        self.last_binary = payload.clone();
+        self.last_package = Some((filename.clone(), payload));
+
+        let res = PackageJobResult {
+            filename,
+            format: profile.output_format.clone(),
+            byte_length,
+            layers: self.layers.len(),
+            filament_mm,
+            print_time_sec,
+        };
+        self.set_json_result(&res)?;
+        Ok(res)
+    }
+
     /// Rotates the loaded base mesh by `(rot_x_deg, rot_y_deg, rot_z_deg)`, auto-floors `Z min = 0`,
     /// and places it at `(offset_x, offset_y)` relative to the bed center.
     pub fn transform_mesh(
