@@ -75,7 +75,7 @@ impl FlashForge {
     /// assert!(p.uses_center_origin());
     /// assert!(p.use_g1_for_travel);
     /// assert!(p.binary_fan);
-    /// assert!((p.default_retract_length - 6.5).abs() < 1.0e-9);
+    /// assert!((p.default_retract_length - 5.0).abs() < 1.0e-9);
     /// assert!((p.min_extrusion_step - 0.01).abs() < 1.0e-9);
     /// assert_eq!(p.dialect, "flashforge-gx");
     /// assert_eq!(p.output_format, "gx");
@@ -112,7 +112,7 @@ impl FlashForge {
         p.use_g1_for_travel = true;
         p.relative_extrusion = false;
         p.binary_fan = true;
-        p.default_retract_length = 6.5;
+        p.default_retract_length = 5.0;
         p.min_extrusion_step = 0.01;
         p.dialect = "flashforge-gx".into();
         p.output_format = "gx".into();

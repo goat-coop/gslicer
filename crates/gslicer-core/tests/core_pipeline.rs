@@ -747,7 +747,8 @@ fn bowden_retraction_standalone_zhop_exhaust_and_brim() {
         .unwrap()
         .apply_to(&mut settings, &mut profile);
     assert!((settings.retract_length - 2.0).abs() < 1.0e-9);
-    assert!((settings.retract_speed - 60.0).abs() < 1.0e-9);
+    assert!((settings.retract_speed - 75.0).abs() < 1.0e-9);
+    assert!((settings.flow_multiplier - 1.35).abs() < 1.0e-9);
     assert_eq!(settings.exhaust_fan_speed, 0);
 
     let mut cube = StlParser::build_unit_cube(14.0);
@@ -768,10 +769,10 @@ fn bowden_retraction_standalone_zhop_exhaust_and_brim() {
     assert!(gcode.contains("\nM652\n"));
     assert!(!gcode.contains("M651"));
     assert!(!gcode.contains("M106"));
-    // FlashPrint-style M82 retract at F3600 (60 mm/s), G4 P150 pre-move pause, G92 E0 resets after de-retract, and no negative E.
+    // FlashPrint-style M82 retract at F4500 (75 mm/s), G4 P200 pre-move pause, G92 E0 resets after de-retract, and no negative E.
     let body = gcode.split(";PURGE_LINE").nth(1).unwrap();
     assert!(body.contains("G92 E0"), "Expected FlashPrint-style G92 E0 reset in M82 body");
-    assert!(body.contains("F3600\nG4 P150\nG1 Z"), "Expected G4 P150 pre-move pause after retract before Z-hop");
+    assert!(body.contains("F4500\nG4 P200\nG1 Z"), "Expected G4 P200 pre-move pause after retract before Z-hop");
     let mut prev_e = 0.0_f64;
     let mut saw_2mm_retract = false;
     for line in body.lines().filter(|l| l.starts_with("G1 ") || l.starts_with("G92 ")) {
@@ -782,13 +783,13 @@ fn bowden_retraction_standalone_zhop_exhaust_and_brim() {
                 && !line.contains(" Y")
                 && (e - (prev_e - 2.0)).abs() < 1.0e-4
             {
-                assert!(line.contains("F3600"));
+                assert!(line.contains("F4500"));
                 saw_2mm_retract = true;
             }
             prev_e = e;
         }
     }
-    assert!(saw_2mm_retract, "Expected 2.0 mm retract move at F3600");
+    assert!(saw_2mm_retract, "Expected 2.0 mm retract move at F4500");
     assert!(!gcode.contains("E-"));
     assert!(gcode.contains("G1 Z1.350 F1200"));
     for line in gcode.lines().filter(|l| l.starts_with("G1 ") && l.contains(" Z")) {
@@ -1706,24 +1707,47 @@ fn retract_resume_dwell_emits_g4_after_deretract() {
     let mut settings = SliceSettings::default();
     settings.purge_line = false;
     settings.retract_length = 2.0;
-    settings.retract_speed = 60.0;
+    settings.retract_speed = 75.0;
     settings.retract_pause_ms = 0;
     settings.retract_resume_dwell_ms = 0;
 
     let no_dwell = GCodeEmitter::emit(&[layer.clone()], &profile, &settings);
     assert!(!no_dwell.contains("G4 "), "Dwells disabled should omit G4");
 
-    settings.retract_pause_ms = 150;
+    settings.retract_pause_ms = 200;
     settings.retract_resume_dwell_ms = 250;
     let with_dwell = GCodeEmitter::emit(&[layer], &profile, &settings);
     assert!(
-        with_dwell.contains("G1 E0.0000 F3600\nG4 P150\nG1 Z0.550"),
-        "Expected G4 P150 right after retract and before Z-hop:\n{with_dwell}"
+        with_dwell.contains("G1 E0.0000 F4500\nG4 P200\nG1 Z0.550"),
+        "Expected G4 P200 right after retract and before Z-hop:\n{with_dwell}"
     );
     assert!(
-        with_dwell.contains("G1 E2.0000 F3600\nG92 E0\nG4 P250\nG1 X50.000"),
+        with_dwell.contains("G1 E2.0000 F4500\nG92 E0\nG4 P250\nG1 X50.000"),
         "Expected G4 P250 right after de-retract G92 E0 and before resuming extrusion:\n{with_dwell}"
     );
+}
+
+#[test]
+fn flow_multiplier_scales_extrusion_volume_in_gcode() {
+    let mut layer = SliceLayer::new(0, 0.2, 0.2);
+    layer.toolpaths.push(ToolpathSegment::new(
+        Vec2::new(0.0, 0.0),
+        Vec2::new(40.0, 0.0),
+        MoveKind::Perimeter,
+    ));
+    let profile = PrinterProfile::default();
+    let mut base = SliceSettings::default();
+    base.purge_line = false;
+    base.flow_multiplier = 1.0;
+    let base_gcode = GCodeEmitter::emit(&[layer.clone()], &profile, &base);
+    let base_e = GCodeEmitter::estimate_filament_mm(&base_gcode);
+
+    let mut boosted = base;
+    boosted.flow_multiplier = 1.35;
+    let boosted_gcode = GCodeEmitter::emit(&[layer], &profile, &boosted);
+    let boosted_e = GCodeEmitter::estimate_filament_mm(&boosted_gcode);
+    assert!(boosted_gcode.contains("; Flow: 135%"));
+    assert!(((boosted_e / base_e) - 1.35).abs() < 1.0e-3);
 }
 
 #[test]
@@ -1736,8 +1760,10 @@ fn retract_dwell_test_sweeps_five_delays_with_quick_retract_and_no_negative_e() 
     profile.bed_depth = 150.0;
 
     let mut settings = SliceSettings::default();
-    settings.retract_length = 6.5;
-    settings.retract_speed = 60.0;
+    settings.retract_length = 5.0;
+    settings.retract_speed = 75.0;
+    settings.retract_pause_ms = 200;
+    settings.retract_resume_dwell_ms = 200;
 
     let layers = CalibrationPattern::generate_retract_dwell_layers(&profile, &settings);
     assert_eq!(layers.len(), 1);
@@ -1747,23 +1773,24 @@ fn retract_dwell_test_sweeps_five_delays_with_quick_retract_and_no_negative_e() 
     }
 
     let gcode = CalibrationPattern::emit_retract_dwell_test(&profile, &settings);
-    for label in ["0", "100", "250", "500", "1000"] {
+    for label in ["0", "100", "200", "350", "500"] {
         assert!(
             gcode.contains(&format!("; Row: label={label} dwell={label}ms")),
             "Missing dwell row {label}"
         );
     }
-    for dwell in ["G4 P100", "G4 P150", "G4 P250", "G4 P500", "G4 P1000"] {
+    for dwell in ["G4 P100", "G4 P200", "G4 P350", "G4 P500"] {
         assert!(gcode.contains(dwell), "Missing dwell command {dwell}");
     }
     assert!(gcode.contains("Nozzle: 0.40 mm"));
+    assert!(gcode.contains("150% flow"));
     assert!(gcode.contains("Bed: 100 C"));
     assert!(gcode.contains("M140 S100"));
-    assert!(gcode.contains("F3600"), "Expected 60 mm/s (F3600) sharp retracts");
-    assert!(gcode.contains("G1 E6.5000 F3600"), "Expected 6.5 mm sharp retract/resume");
-    assert!(gcode.contains("F600 E"), "Expected FlashPrint F-before-E F600 (10 mm/s) test bars");
+    assert!(gcode.contains("F4500"), "Expected 75 mm/s (F4500) sharp retracts");
+    assert!(gcode.contains("G1 E5.0000 F4500"), "Expected 5.0 mm sharp retract/resume");
+    assert!(gcode.contains("F1500 E"), "Expected FlashPrint F-before-E F1500 (25 mm/s) test bars");
     assert!(gcode.contains("F7200"), "Expected fast 120 mm/s (F7200) travel moves");
     assert!(!gcode.contains("E-"), "Retract-dwell test must never emit negative E");
     assert!(!gcode.contains("G0 "), "FlashForge G-code must not emit G0");
-    assert!(GCodeEmitter::estimate_filament_mm(&gcode) > 20.0);
+    assert!(GCodeEmitter::estimate_filament_mm(&gcode) > 25.0);
 }

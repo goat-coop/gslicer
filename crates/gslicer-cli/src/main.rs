@@ -46,9 +46,10 @@ fn print_usage() {
     println!("  --adhesion <mode>            Bed adhesion: none, skirt, brim, raft (default: skirt)");
     println!("  --min-contact <mm2>          Min layer-0 contact area for stabilization (default: 64)");
     println!("  --retract <mm>               Retraction length in mm (default: printer/material)");
-    println!("  --retract-speed <mm/s>       Retraction speed in mm/s (default: 60)");
-    println!("  --retract-pause <ms>         Pre-move dwell after retract in ms (default: 150)");
-    println!("  --retract-dwell <ms>         Post-resume dwell delay in ms (default: 0)");
+    println!("  --retract-speed <mm/s>       Retraction speed in mm/s (default: 75)");
+    println!("  --retract-pause <ms>         Pre-move dwell after retract in ms (default: 200)");
+    println!("  --retract-dwell <ms>         Post-resume dwell delay in ms (default: 200)");
+    println!("  --flow <pct>                 Extrusion flow multiplier % (default: 100, PET-G: 135)");
     println!("  --z-hop <mm>                 Travel Z-hop lift in mm (default: 0.35)");
     println!("  --material <preset>          Material preset: petg, pla, tpu, abs, asa");
     println!("  --fan <pct>                  Fan speed percent 0-100 after layer 4 (default: 50)");
@@ -78,6 +79,7 @@ fn run(args: &[String]) -> Result<(), String> {
     let mut retract_speed_override: Option<f64> = None;
     let mut retract_pause_override: Option<u32> = None;
     let mut retract_dwell_override: Option<u32> = None;
+    let mut flow_override: Option<f64> = None;
     let mut rot_x_deg: f64 = 0.0;
     let mut rot_y_deg: f64 = 0.0;
     let mut rot_z_deg: f64 = 0.0;
@@ -270,6 +272,12 @@ fn run(args: &[String]) -> Result<(), String> {
                         .map_err(|_| format!("Invalid --retract-dwell: {raw}"))?,
                 );
             }
+            "--flow" => {
+                i += 1;
+                let raw = args.get(i).ok_or("Missing value for --flow")?;
+                let pct: f64 = raw.parse().map_err(|_| format!("Invalid --flow: {raw}"))?;
+                flow_override = Some(pct / 100.0);
+            }
             "--z-hop" => {
                 i += 1;
                 let raw = args.get(i).ok_or("Missing value for --z-hop")?;
@@ -318,6 +326,8 @@ fn run(args: &[String]) -> Result<(), String> {
         let preset = MaterialPreset::find(&mat)
             .ok_or_else(|| format!("Unknown material preset '{mat}'"))?;
         preset.apply_to(&mut settings, &mut profile);
+    } else {
+        settings.retract_length = profile.default_retract_length;
     }
     if let Some(fan) = fan_override {
         settings.fan_speed_percent = fan;
@@ -351,6 +361,9 @@ fn run(args: &[String]) -> Result<(), String> {
     }
     if let Some(rd) = retract_dwell_override {
         settings.retract_resume_dwell_ms = rd;
+    }
+    if let Some(flow) = flow_override {
+        settings.flow_multiplier = flow;
     }
 
     if !settings.validate() {

@@ -457,9 +457,10 @@ impl PrinterProfile {
 /// assert_eq!(s.outer_perimeter_speed, 22.0);
 /// assert_eq!(s.first_layer_speed, 5.0);
 /// assert_eq!(s.travel_speed, 120.0);
-/// assert_eq!(s.retract_speed, 60.0);
-/// assert_eq!(s.retract_pause_ms, 150);
-/// assert_eq!(s.retract_resume_dwell_ms, 0);
+/// assert_eq!(s.retract_speed, 75.0);
+/// assert_eq!(s.retract_pause_ms, 200);
+/// assert_eq!(s.retract_resume_dwell_ms, 200);
+/// assert!((s.flow_multiplier - 1.0).abs() < 1.0e-9);
 /// assert!((s.retract_min_travel - 1.5).abs() < 1.0e-9);
 /// assert!((s.retract_min_extrusion - 0.25).abs() < 1.0e-9);
 /// assert!((s.z_hop - 0.35).abs() < 1.0e-9);
@@ -480,6 +481,10 @@ impl PrinterProfile {
 /// assert!((s.support_max_span - 5.5).abs() < 1.0e-9);
 /// assert!(s.validate());
 /// ```
+fn default_flow_multiplier() -> f64 {
+    1.0
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SliceSettings {
@@ -497,6 +502,8 @@ pub struct SliceSettings {
     pub fan_disable_layers: usize,
     pub exhaust_fan_speed: u8,
     pub extrusion_width: f64,
+    #[serde(default = "default_flow_multiplier")]
+    pub flow_multiplier: f64,
     pub retract_length: f64,
     pub retract_speed: f64,
     pub retract_pause_ms: u32,
@@ -538,10 +545,11 @@ impl Default for SliceSettings {
             fan_disable_layers: 4,
             exhaust_fan_speed: 0,
             extrusion_width: 0.42,
+            flow_multiplier: 1.0,
             retract_length: 0.8,
-            retract_speed: 60.0,
-            retract_pause_ms: 150,
-            retract_resume_dwell_ms: 0,
+            retract_speed: 75.0,
+            retract_pause_ms: 200,
+            retract_resume_dwell_ms: 200,
             retract_min_travel: 1.5,
             retract_min_extrusion: 0.25,
             z_hop: 0.35,
@@ -611,6 +619,13 @@ impl SliceSettings {
     /// s.support_max_span = 5.5;
     /// s.support_density = 0;
     /// assert!(!s.validate());
+    /// s.support_density = 15;
+    /// s.flow_multiplier = 0.1;
+    /// assert!(!s.validate());
+    /// s.flow_multiplier = 3.5;
+    /// assert!(!s.validate());
+    /// s.flow_multiplier = 1.35;
+    /// assert!(s.validate());
     /// ```
     pub fn validate(&self) -> bool {
         if self.layer_height <= 0.0 || self.first_layer_height <= 0.0 {
@@ -633,6 +648,9 @@ impl SliceSettings {
             return false;
         }
         if self.extrusion_width <= 0.0
+            || !self.flow_multiplier.is_finite()
+            || self.flow_multiplier < 0.2
+            || self.flow_multiplier > 3.0
             || !self.retract_length.is_finite()
             || self.retract_length < 0.0
             || self.retract_speed <= 0.0
@@ -767,6 +785,7 @@ impl SliceSettings {
 /// assert_eq!(petg.outer_perimeter_speed, 22.0);
 /// assert_eq!(petg.first_layer_speed, 5.0);
 /// assert_eq!(petg.travel_speed, 120.0);
+/// assert!((petg.flow_multiplier - 1.35).abs() < 1.0e-9);
 /// assert!((petg.z_hop - 0.35).abs() < 1.0e-9);
 ///
 /// let mut settings = SliceSettings::default();
@@ -778,6 +797,7 @@ impl SliceSettings {
 /// assert_eq!(settings.print_speed, 22.0);
 /// assert_eq!(settings.retract_length, 0.4);
 /// assert_eq!(settings.fan_disable_layers, 4);
+/// assert!((settings.flow_multiplier - 1.0).abs() < 1.0e-9);
 ///
 /// // Short Bowden / PTFE-lined profiles (2.0 mm default retract) and binary-fan cooling adapt automatically.
 /// profile.binary_fan = true;
@@ -786,6 +806,7 @@ impl SliceSettings {
 /// assert_eq!(settings.fan_speed_percent, 0);
 /// assert_eq!(settings.exhaust_fan_speed, 0);
 /// assert!((settings.retract_length - 2.0).abs() < 1.0e-9);
+/// assert!((settings.flow_multiplier - 1.35).abs() < 1.0e-9);
 /// MaterialPreset::find("pla").unwrap().apply_to(&mut settings, &mut profile);
 /// assert_eq!(settings.fan_speed_percent, 100);
 /// assert_eq!(settings.exhaust_fan_speed, 255);
@@ -805,6 +826,7 @@ pub struct MaterialPreset {
     pub z_hop: f64,
     pub retract_length: f64,
     pub retract_scale: f64,
+    pub flow_multiplier: f64,
 }
 
 const BUILTIN_MATERIALS: &[MaterialPreset] = &[
@@ -822,6 +844,7 @@ const BUILTIN_MATERIALS: &[MaterialPreset] = &[
         z_hop: 0.35,
         retract_length: 0.8,
         retract_scale: 1.0,
+        flow_multiplier: 1.35,
     },
     MaterialPreset {
         id: "pla",
@@ -837,6 +860,7 @@ const BUILTIN_MATERIALS: &[MaterialPreset] = &[
         z_hop: 0.2,
         retract_length: 0.8,
         retract_scale: 1.0,
+        flow_multiplier: 1.0,
     },
     MaterialPreset {
         id: "tpu",
@@ -852,6 +876,7 @@ const BUILTIN_MATERIALS: &[MaterialPreset] = &[
         z_hop: 0.2,
         retract_length: 0.4,
         retract_scale: 0.5,
+        flow_multiplier: 1.0,
     },
     MaterialPreset {
         id: "abs",
@@ -867,6 +892,7 @@ const BUILTIN_MATERIALS: &[MaterialPreset] = &[
         z_hop: 0.35,
         retract_length: 0.8,
         retract_scale: 1.0,
+        flow_multiplier: 1.0,
     },
     MaterialPreset {
         id: "asa",
@@ -882,6 +908,7 @@ const BUILTIN_MATERIALS: &[MaterialPreset] = &[
         z_hop: 0.35,
         retract_length: 0.8,
         retract_scale: 1.0,
+        flow_multiplier: 1.0,
     },
 ];
 
@@ -926,5 +953,6 @@ impl MaterialPreset {
         settings.travel_speed = self.travel_speed;
         settings.z_hop = self.z_hop;
         settings.retract_length = self.effective_retract_length(profile.default_retract_length);
+        settings.flow_multiplier = self.flow_multiplier;
     }
 }

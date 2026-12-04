@@ -251,19 +251,23 @@
                     </label>
                     <label class="setting-field">
                         <span>Retract (mm)</span>
-                        <input id="set-retract-length" type="number" step="0.5" min="0" max="10" value="6.5" title="Filament retraction distance on travel moves (5.0-7.0 mm recommended for Adventurer 3 Bowden)">
+                        <input id="set-retract-length" type="number" step="0.5" min="0" max="10" value="5.0" title="Filament retraction distance on travel moves (5.0 mm recommended for Adventurer 3 Bowden)">
                     </label>
                     <label class="setting-field">
                         <span>Retract Speed (mm/s)</span>
-                        <input id="set-retract-speed" type="number" step="5" min="5" max="100" value="60">
+                        <input id="set-retract-speed" type="number" step="5" min="5" max="100" value="75">
                     </label>
                     <label class="setting-field">
                         <span>Retract Pause (ms)</span>
-                        <input id="set-retract-pause" type="number" step="50" min="0" max="2000" value="150" title="Pause (G4 P<ms>) immediately after retraction and before moving so stringing breaks cleanly">
+                        <input id="set-retract-pause" type="number" step="50" min="0" max="2000" value="200" title="Pause (G4 P<ms>) immediately after retraction and before moving so stringing breaks cleanly">
                     </label>
                     <label class="setting-field">
                         <span>Resume Dwell (ms)</span>
-                        <input id="set-retract-dwell" type="number" step="50" min="0" max="2000" value="0" title="Short pause (G4 P<ms>) after resuming from retraction to let melt-zone pressure rebuild">
+                        <input id="set-retract-dwell" type="number" step="50" min="0" max="2000" value="200" title="Short pause (G4 P<ms>) after resuming from retraction to let melt-zone pressure rebuild">
+                    </label>
+                    <label class="setting-field">
+                        <span>Flow (%)</span>
+                        <input id="set-flow" type="number" step="5" min="50" max="250" value="135" title="Extrusion flow multiplier percentage (100% = nominal; higher pushes more plastic for stronger bed contact)">
                     </label>
                 </div>
             </section>

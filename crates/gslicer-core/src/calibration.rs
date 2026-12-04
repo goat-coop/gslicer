@@ -37,8 +37,8 @@ const LANE_LABELS: [&str; 5] = ["5", "10", "20", "35", "50"];
 const LANE_YS: [f64; 5] = [23.5, 13.0, 2.5, -8.0, -18.5];
 const DIAG_STRIP_YS: [f64; 6] = [25.0, 15.0, 5.0, -5.0, -15.0, -25.0];
 const DIAG_STRIP_LABELS: [&str; 6] = ["1", "2", "3", "4", "5", "6"];
-const RETRACT_DWELL_MS: [u32; 5] = [0, 100, 250, 500, 1000];
-const RETRACT_DWELL_LABELS: [&str; 5] = ["0", "100", "250", "500", "1000"];
+const RETRACT_DWELL_MS: [u32; 5] = [0, 100, 200, 350, 500];
+const RETRACT_DWELL_LABELS: [&str; 5] = ["0", "100", "200", "350", "500"];
 const RETRACT_DWELL_YS: [f64; 5] = [24.0, 12.0, 0.0, -12.0, -24.0];
 
 impl CalibrationPattern {
@@ -455,7 +455,7 @@ impl CalibrationPattern {
         } else {
             0.2
         };
-        let print_v = settings.first_layer_speed.max(10.0);
+        let print_v = settings.first_layer_speed.max(25.0);
         let pt = retract_dwell_transform(profile);
         let mut layer = SliceLayer::new(0, first_h, first_h);
         let mut cur: Option<Vec2> = None;
@@ -535,12 +535,12 @@ impl CalibrationPattern {
         p
     }
 
-    /// Emits a fast 1-layer, 5-row Retraction & Resume-Dwell calibration test (`0, 100, 250, 500, 1000 ms`).
+    /// Emits a fast 1-layer, 5-row Retraction & Resume-Dwell calibration test (`0, 100, 200, 350, 500 ms`).
     ///
-    /// Targets a `0.4 mm` nozzle (`0.50 mm` first-layer squish width at `110%` flow) on a `100°C` bed,
-    /// printing every test bar at `10 mm/s` (`F600`, or `first_layer_speed.max(10.0)`), and using fast
-    /// sharp Bowden retraction (`6.5 mm` min at `60 mm/s` = `F3600` min), a pre-move `G4` pause (`150 ms`),
-    /// and fast travel (`>= 120 mm/s` = `F7200`).
+    /// Targets a `0.4 mm` nozzle (`0.50 mm` first-layer squish width at `150%` min flow) on a `100°C` bed,
+    /// printing every test bar at `25 mm/s` (`F1500`, or `first_layer_speed.max(25.0)`), and using fast
+    /// sharp Bowden retraction (`5.0 mm` fallback at `75 mm/s` = `F4500` min), a pre-move `G4` pause (`200 ms`),
+    /// `200 ms` base resume dwell for labels/lead-in bars, and fast travel (`>= 120 mm/s` = `F7200`).
     /// Each row prints a pressurized lead-in bar (`Bar A`), performs `retract -> G4 P<pause> -> Z-hop -> fast travel -> Z-drop -> resume -> G4 P<dwell>`
     /// across a `15 mm` gap into `Bar B`, then repeats across a `10 mm` gap into `Bar C`.
     ///
@@ -552,15 +552,15 @@ impl CalibrationPattern {
     /// profile.use_g1_for_travel = true;
     /// let gcode = CalibrationPattern::emit_retract_dwell_test(&profile, &SliceSettings::default());
     /// assert!(gcode.contains("Nozzle: 0.40 mm"));
+    /// assert!(gcode.contains("150% flow"));
     /// assert!(gcode.contains("Bed: 100 C"));
     /// assert!(gcode.contains("M140 S100"));
     /// assert!(gcode.contains("G4 P100"));
-    /// assert!(gcode.contains("G4 P150"));
-    /// assert!(gcode.contains("G4 P250"));
+    /// assert!(gcode.contains("G4 P200"));
+    /// assert!(gcode.contains("G4 P350"));
     /// assert!(gcode.contains("G4 P500"));
-    /// assert!(gcode.contains("G4 P1000"));
-    /// assert!(gcode.contains("F600 E"));
-    /// assert!(gcode.contains("F3600"));
+    /// assert!(gcode.contains("F1500 E"));
+    /// assert!(gcode.contains("F4500"));
     /// assert!(gcode.contains("F7200"));
     /// assert!(!gcode.contains("E-"));
     /// ```
@@ -571,18 +571,23 @@ impl CalibrationPattern {
         } else {
             0.2
         };
-        let print_v = settings.first_layer_speed.max(10.0);
+        let print_v = settings.first_layer_speed.max(25.0);
         let print_f = (print_v * 60.0).round() as i32;
-        let retract_len = if settings.retract_length > 5.0 {
+        let retract_len = if settings.retract_length > 0.0 {
             settings.retract_length
         } else {
-            6.5
+            5.0
         };
-        let retract_speed = settings.retract_speed.max(60.0);
+        let retract_speed = settings.retract_speed.max(75.0);
         let retract_pause_ms = if settings.retract_pause_ms > 0 {
             settings.retract_pause_ms
         } else {
-            150
+            200
+        };
+        let base_resume_dwell_ms = if settings.retract_resume_dwell_ms > 0 {
+            settings.retract_resume_dwell_ms
+        } else {
+            200
         };
         let z_hop = if settings.z_hop > 0.0 {
             settings.z_hop
@@ -598,10 +603,15 @@ impl CalibrationPattern {
         let relative = test_profile.relative_extrusion;
         let nozzle = test_profile.nozzle_diameter;
         let first_layer_width = (nozzle * 1.25).max(settings.extrusion_width);
+        let flow = if settings.flow_multiplier.is_finite() {
+            settings.flow_multiplier.max(1.50)
+        } else {
+            1.50
+        };
         let mut flow_settings = settings.clone();
         flow_settings.extrusion_width = first_layer_width;
         let e_per_mm =
-            flow_settings.extrusion_per_mm(first_h, test_profile.filament_diameter) * 1.10;
+            flow_settings.extrusion_per_mm(first_h, test_profile.filament_diameter) * flow;
         let pt = retract_dwell_transform(&test_profile);
 
         let mut max_abs_x = 0.0_f64;
@@ -623,13 +633,24 @@ impl CalibrationPattern {
         let _ = writeln!(out, "; Layer height: {:.3} mm", first_h);
         let _ = writeln!(
             out,
-            "; Nozzle: {:.2} mm (width {:.2} mm @ 110% flow) | Bed: {} C",
-            nozzle, first_layer_width, test_profile.bed_temp
+            "; Nozzle: {:.2} mm (width {:.2} mm @ {:.0}% flow) | Bed: {} C",
+            nozzle,
+            first_layer_width,
+            flow * 100.0,
+            test_profile.bed_temp
         );
         let _ = writeln!(
             out,
-            "; Print: {:.1} mm/s (F{}) | Retract: {:.2} mm @ {:.0} mm/s (F{}) | RetractPause: {} ms | Travel: {:.0} mm/s (F{})",
-            print_v, print_f, retract_len, retract_speed, retract_f, retract_pause_ms, travel_speed, travel_f
+            "; Print: {:.1} mm/s (F{}) | Retract: {:.2} mm @ {:.0} mm/s (F{}) | RetractPause: {} ms | BaseResumeDwell: {} ms | Travel: {:.0} mm/s (F{})",
+            print_v,
+            print_f,
+            retract_len,
+            retract_speed,
+            retract_f,
+            retract_pause_ms,
+            base_resume_dwell_ms,
+            travel_speed,
+            travel_f
         );
 
         let start_gcode = test_profile.format_start_gcode_with_bounds_and_exhaust(
@@ -692,7 +713,7 @@ impl CalibrationPattern {
                             retract_f,
                             travel_f,
                             retract_pause_ms,
-                            0,
+                            base_resume_dwell_ms,
                             travel_cmd,
                             is_flashforge,
                             relative,
@@ -726,7 +747,7 @@ impl CalibrationPattern {
                 retract_f,
                 travel_f,
                 retract_pause_ms,
-                0,
+                base_resume_dwell_ms,
                 travel_cmd,
                 is_flashforge,
                 relative,
