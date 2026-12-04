@@ -244,18 +244,23 @@ impl GCodeEmitter {
     /// assert!(l0.contains("F300"));
     /// assert!(!l0.contains("F7200"));
     ///
-    /// // Verify exact model filament accounting, FlashPrint-style G92 E0 resets, and non-negative M82 E.
+    /// // Verify exact model filament accounting, FlashPrint-style G92 E0 resets, pre-move G4 pause, and non-negative M82 E.
     /// settings.purge_line = false;
     /// let no_purge = GCodeEmitter::emit(&[layer.clone()], &profile, &settings);
     /// assert!(!no_purge.contains(";PURGE_LINE"));
     /// let e10 = 10.0 * settings.extrusion_per_mm(0.2, profile.filament_diameter);
     /// assert!(no_purge.contains(&format!("E{e10:.5}")));
-    /// assert!(no_purge.contains(&format!("E{:.5} F2100", settings.retract_length)));
+    /// assert!(no_purge.contains("G1 E0.00000 F3600\nG4 P150\n"));
+    /// assert!(no_purge.contains(&format!("E{:.5} F3600", settings.retract_length)));
     /// assert!(no_purge.contains("G92 E0"));
     /// assert!(!no_purge.contains("E-"));
-    /// assert!(!no_purge.contains("G4 "));
     /// let expected_e = 30.0 * settings.extrusion_per_mm(0.2, profile.filament_diameter);
     /// assert!((GCodeEmitter::estimate_filament_mm(&no_purge) - expected_e).abs() < 1.0e-3);
+    ///
+    /// let mut no_pauses = settings.clone();
+    /// no_pauses.retract_pause_ms = 0;
+    /// no_pauses.retract_resume_dwell_ms = 0;
+    /// assert!(!GCodeEmitter::emit(&[layer.clone()], &profile, &no_pauses).contains("G4 "));
     ///
     /// let mut dwell_settings = settings.clone();
     /// dwell_settings.retract_resume_dwell_ms = 150;
@@ -266,8 +271,8 @@ impl GCodeEmitter {
     /// rel_prof.relative_extrusion = true;
     /// let rel_gcode = GCodeEmitter::emit(&[layer.clone()], &rel_prof, &settings);
     /// assert!(rel_gcode.contains("M83"));
-    /// assert!(rel_gcode.contains("G1 E-0.80000 F2100"));
-    /// assert!(rel_gcode.contains("G1 E0.80000 F2100"));
+    /// assert!(rel_gcode.contains("G1 E-0.80000 F3600"));
+    /// assert!(rel_gcode.contains("G1 E0.80000 F3600"));
     /// assert!((GCodeEmitter::estimate_filament_mm(&rel_gcode) - expected_e).abs() < 1.0e-3);
     ///
     /// let mut ff = PrinterProfile::default();
@@ -448,6 +453,9 @@ impl GCodeEmitter {
                 }
                 retracted = true;
                 e_since_retract = 0.0;
+                if settings.retract_pause_ms > 0 {
+                    let _ = writeln!(out, "G4 P{}", settings.retract_pause_ms);
+                }
                 if z_hop > 0.0 {
                     let _ = writeln!(out, "{travel_cmd} Z{:.3} F1200", layer0.z + z_hop);
                     z_hopped = true;
@@ -524,6 +532,9 @@ impl GCodeEmitter {
                         }
                         retracted = true;
                         e_since_retract = 0.0;
+                        if settings.retract_pause_ms > 0 {
+                            let _ = writeln!(out, "G4 P{}", settings.retract_pause_ms);
+                        }
                         if z_hop > 0.0 && !z_hopped {
                             let _ = writeln!(out, "{travel_cmd} Z{:.3} F1200", layer.z + z_hop);
                             last_f = Some(1200);

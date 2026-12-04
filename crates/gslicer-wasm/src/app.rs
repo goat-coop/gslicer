@@ -575,8 +575,8 @@ impl FrontendApp {
                 pkg,
                 settings,
                 "retract_dwell_test",
-                "Retract & Dwell Test · 0.4mm · 100°C bed · 5 mm/s",
-                "Retract & Dwell Test ready: 0.4mm nozzle (0.50mm ribbon), 100°C bed, 5 mm/s, 5mm @ 45mm/s retract",
+                "Retract & Dwell Test · 0.4mm · 100°C · 10 mm/s",
+                "Retract & Dwell Test ready: 10 mm/s print, 6.5mm @ 60mm/s retract + 150ms pause, 120mm/s travel",
             ),
             Err(err) => {
                 self.show_toast(host, &format!("Retract test error: {err}"), true, 3500);
@@ -1560,7 +1560,7 @@ impl FrontendApp {
             "set-retract-length",
             &format!("{:.1}", self.selected_retract_length),
         );
-        host.dom_set_value("set-retract-speed", "35");
+        host.dom_set_value("set-retract-speed", "60");
         self.selected_outer_perimeter_speed = preset.outer_perimeter_speed;
         self.selected_exhaust_fan_speed = preset.exhaust_fan_speed;
     }
@@ -1919,7 +1919,7 @@ impl FrontendApp {
         let print_speed = parse_f64(&host.dom_get_value("set-print-speed"), 35.0).max(5.0);
         let first_layer_speed =
             parse_f64(&host.dom_get_value("set-first-layer-speed"), 5.0).max(1.0);
-        let travel_speed = parse_f64(&host.dom_get_value("set-travel-speed"), 80.0).max(10.0);
+        let travel_speed = parse_f64(&host.dom_get_value("set-travel-speed"), 120.0).max(10.0);
         let fan_speed_percent = (parse_f64(&host.dom_get_value("set-fan-speed"), 0.0).round()
             as i64)
             .clamp(0, 100) as u32;
@@ -1937,7 +1937,10 @@ impl FrontendApp {
             self.selected_retract_length,
         )
         .clamp(0.0, 10.0);
-        let retract_speed = parse_f64(&host.dom_get_value("set-retract-speed"), 35.0).clamp(5.0, 80.0);
+        let retract_speed = parse_f64(&host.dom_get_value("set-retract-speed"), 60.0).clamp(5.0, 100.0);
+        let retract_pause_ms =
+            (parse_f64(&host.dom_get_value("set-retract-pause"), 150.0).round() as i64)
+                .clamp(0, 5000) as u32;
         let retract_resume_dwell_ms =
             (parse_f64(&host.dom_get_value("set-retract-dwell"), 0.0).round() as i64)
                 .clamp(0, 5000) as u32;
@@ -1959,6 +1962,7 @@ impl FrontendApp {
             extrusion_width: 0.42,
             retract_length,
             retract_speed,
+            retract_pause_ms,
             retract_resume_dwell_ms,
             retract_min_travel: 1.5,
             retract_min_extrusion: 0.25,
@@ -2119,7 +2123,7 @@ mod tests {
         assert_eq!(host.values.get("set-hotend-temp").map(String::as_str), Some("240"));
         assert_eq!(host.values.get("set-bed-temp").map(String::as_str), Some("80"));
         assert_eq!(host.values.get("set-print-speed").map(String::as_str), Some("35"));
-        assert_eq!(host.values.get("set-travel-speed").map(String::as_str), Some("80"));
+        assert_eq!(host.values.get("set-travel-speed").map(String::as_str), Some("120"));
         assert_eq!(host.values.get("set-fan-speed").map(String::as_str), Some("0"));
         assert_eq!(host.values.get("set-first-layer-speed").map(String::as_str), Some("5"));
         assert_eq!(host.values.get("set-z-hop").map(String::as_str), Some("0.35"));
@@ -2167,13 +2171,14 @@ mod tests {
         assert!(gx_text.contains(";PURGE_LINE"));
         assert!(gx_text.contains("\nM652\n"));
         assert!(!gx_text.contains("M651"));
-        // FlashPrint-style M82 extrusion: 2.0 mm retract at F2100 (35 mm/s), G92 E0 resets after de-retract/layer, F before E, and no negative E.
+        // FlashPrint-style M82 extrusion: 6.5 mm retract at F3600 (60 mm/s), G4 P150 pre-move pause, G92 E0 resets, F before E, and no negative E.
         let body = gx_text.split(";PURGE_LINE").nth(1).unwrap();
         let retract_line = body
             .lines()
             .find(|l| l.starts_with("G1 E") && !l.contains('X') && !l.contains('Y'))
             .unwrap();
-        assert!(retract_line.contains("F2100"), "Expected F2100 retract, got {retract_line}");
+        assert!(retract_line.contains("F3600"), "Expected F3600 retract, got {retract_line}");
+        assert!(body.contains("G4 P150"));
         assert!(!gx_text.contains("E-"));
         assert!(body.matches("G92 E0").count() >= 39);
         assert!(body.contains("F900 E"));
@@ -2278,7 +2283,10 @@ mod tests {
         assert!(diag_text.contains("; Strip 6:"));
         assert!(!diag_text.contains("E-"));
 
-        // Exercise 5-row Retract & Resume-Dwell Test button + set-retract-dwell UI flow.
+        // Exercise 5-row Retract & Resume-Dwell Test button + set-retract-pause / set-retract-dwell UI flow.
+        host.values.insert("set-retract-pause".into(), "200".into());
+        assert_eq!(app.read_slice_settings(&mut host).retract_pause_ms, 200);
+        host.values.insert("set-retract-pause".into(), "150".into());
         host.values.insert("set-retract-dwell".into(), "250".into());
         assert_eq!(app.read_slice_settings(&mut host).retract_resume_dwell_ms, 250);
         app.on_click(&mut host, "btn-retract-test");
@@ -2293,9 +2301,11 @@ mod tests {
         assert!(ret_text.contains("M140 S100 T0"));
         assert!(ret_text.contains("Nozzle: 0.40 mm"));
         assert!(ret_text.contains("G4 P100"));
+        assert!(ret_text.contains("G4 P150"));
         assert!(ret_text.contains("G4 P1000"));
-        assert!(ret_text.contains("F2700"));
-        assert!(ret_text.contains("F300 E"));
+        assert!(ret_text.contains("F3600"));
+        assert!(ret_text.contains("F600 E"));
+        assert!(ret_text.contains("F7200"));
         assert!(!ret_text.contains("E-"));
     }
 
@@ -2312,15 +2322,15 @@ mod tests {
         assert_eq!(host.values.get("set-print-speed").map(String::as_str), Some("22"));
         assert_eq!(host.values.get("set-travel-speed").map(String::as_str), Some("70"));
         assert_eq!(host.values.get("set-fan-speed").map(String::as_str), Some("0"));
-        assert!((app.selected_retract_length - 1.0).abs() < 1.0e-9);
-        assert_eq!(host.values.get("set-retract-length").map(String::as_str), Some("1.0"));
+        assert!((app.selected_retract_length - 3.25).abs() < 1.0e-9);
+        assert_eq!(host.values.get("set-retract-length").map(String::as_str), Some("3.2"));
 
         host.values.insert("set-material".into(), "pla".into());
         app.on_input(&mut host, "set-material");
         assert_eq!(host.values.get("set-hotend-temp").map(String::as_str), Some("205"));
         assert_eq!(host.values.get("set-bed-temp").map(String::as_str), Some("60"));
         assert_eq!(host.values.get("set-print-speed").map(String::as_str), Some("45"));
-        assert_eq!(host.values.get("set-travel-speed").map(String::as_str), Some("90"));
+        assert_eq!(host.values.get("set-travel-speed").map(String::as_str), Some("120"));
         assert_eq!(host.values.get("set-fan-speed").map(String::as_str), Some("100"));
 
         host.values.insert("set-material".into(), "abs".into());

@@ -248,8 +248,8 @@ fn retract_dwell_test_packages_to_valid_gx() {
         )
         .unwrap();
     let mut settings = SliceSettings::default();
-    settings.retract_length = 2.0;
-    settings.retract_speed = 35.0;
+    settings.retract_length = 6.5;
+    settings.retract_speed = 60.0;
     let test_profile = CalibrationPattern::retract_dwell_profile(&profile);
     assert_eq!(test_profile.bed_temp, 100);
     let layers = CalibrationPattern::generate_retract_dwell_layers(&test_profile, &settings);
@@ -268,7 +268,9 @@ fn retract_dwell_test_packages_to_valid_gx() {
     assert!(!extracted.contains("E-"));
     assert!(extracted.contains("M140 S100 T0"));
     assert!(extracted.contains("Nozzle: 0.40 mm"));
-    assert!(extracted.contains("F2700"));
-    assert!(extracted.contains("F300 E"));
+    assert!(extracted.contains("F3600"));
+    assert!(extracted.contains("F600 E"));
+    assert!(extracted.contains("F7200"));
+    assert!(extracted.contains("G4 P150"));
     assert!(extracted.contains("G4 P1000"));
 }

@@ -257,7 +257,7 @@ impl WasmRuntime {
             &test_profile,
             settings,
             "retract_dwell_test",
-            160,
+            95,
         )
     }
 

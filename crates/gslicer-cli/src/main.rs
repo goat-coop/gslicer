@@ -46,7 +46,8 @@ fn print_usage() {
     println!("  --adhesion <mode>            Bed adhesion: none, skirt, brim, raft (default: skirt)");
     println!("  --min-contact <mm2>          Min layer-0 contact area for stabilization (default: 64)");
     println!("  --retract <mm>               Retraction length in mm (default: printer/material)");
-    println!("  --retract-speed <mm/s>       Retraction speed in mm/s (default: 35)");
+    println!("  --retract-speed <mm/s>       Retraction speed in mm/s (default: 60)");
+    println!("  --retract-pause <ms>         Pre-move dwell after retract in ms (default: 150)");
     println!("  --retract-dwell <ms>         Post-resume dwell delay in ms (default: 0)");
     println!("  --z-hop <mm>                 Travel Z-hop lift in mm (default: 0.35)");
     println!("  --material <preset>          Material preset: petg, pla, tpu, abs, asa");
@@ -75,6 +76,7 @@ fn run(args: &[String]) -> Result<(), String> {
     let mut min_contact_override: Option<f64> = None;
     let mut retract_override: Option<f64> = None;
     let mut retract_speed_override: Option<f64> = None;
+    let mut retract_pause_override: Option<u32> = None;
     let mut retract_dwell_override: Option<u32> = None;
     let mut rot_x_deg: f64 = 0.0;
     let mut rot_y_deg: f64 = 0.0;
@@ -252,6 +254,14 @@ fn run(args: &[String]) -> Result<(), String> {
                         .map_err(|_| format!("Invalid --retract-speed: {raw}"))?,
                 );
             }
+            "--retract-pause" => {
+                i += 1;
+                let raw = args.get(i).ok_or("Missing value for --retract-pause")?;
+                retract_pause_override = Some(
+                    raw.parse()
+                        .map_err(|_| format!("Invalid --retract-pause: {raw}"))?,
+                );
+            }
             "--retract-dwell" => {
                 i += 1;
                 let raw = args.get(i).ok_or("Missing value for --retract-dwell")?;
@@ -335,6 +345,9 @@ fn run(args: &[String]) -> Result<(), String> {
     }
     if let Some(rs) = retract_speed_override {
         settings.retract_speed = rs;
+    }
+    if let Some(rp) = retract_pause_override {
+        settings.retract_pause_ms = rp;
     }
     if let Some(rd) = retract_dwell_override {
         settings.retract_resume_dwell_ms = rd;

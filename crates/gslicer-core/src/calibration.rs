@@ -455,7 +455,7 @@ impl CalibrationPattern {
         } else {
             0.2
         };
-        let print_v = settings.first_layer_speed.max(1.0);
+        let print_v = settings.first_layer_speed.max(10.0);
         let pt = retract_dwell_transform(profile);
         let mut layer = SliceLayer::new(0, first_h, first_h);
         let mut cur: Option<Vec2> = None;
@@ -538,11 +538,11 @@ impl CalibrationPattern {
     /// Emits a fast 1-layer, 5-row Retraction & Resume-Dwell calibration test (`0, 100, 250, 500, 1000 ms`).
     ///
     /// Targets a `0.4 mm` nozzle (`0.50 mm` first-layer squish width at `110%` flow) on a `100°C` bed,
-    /// printing every test bar at `settings.first_layer_speed` (`5 mm/s` = `F300` by default) and using
-    /// sharp Bowden retraction (`5.0 mm` min at `45 mm/s` = `F2700` min) with fast travel (`>= 80 mm/s`).
-    /// Each row prints a pressurized lead-in bar (`Bar A`), performs a sharp retract + Z-hop + fast travel +
-    /// sharp resume + `G4 P<ms>` dwell across a `15 mm` gap into `Bar B`, then repeats across a `10 mm`
-    /// gap into `Bar C`. Look for zero stringing across the gaps paired with immediate solid `Bar B/C` starts.
+    /// printing every test bar at `10 mm/s` (`F600`, or `first_layer_speed.max(10.0)`), and using fast
+    /// sharp Bowden retraction (`6.5 mm` min at `60 mm/s` = `F3600` min), a pre-move `G4` pause (`150 ms`),
+    /// and fast travel (`>= 120 mm/s` = `F7200`).
+    /// Each row prints a pressurized lead-in bar (`Bar A`), performs `retract -> G4 P<pause> -> Z-hop -> fast travel -> Z-drop -> resume -> G4 P<dwell>`
+    /// across a `15 mm` gap into `Bar B`, then repeats across a `10 mm` gap into `Bar C`.
     ///
     /// ```
     /// use gslicer_core::{CalibrationPattern, OriginMode, PrinterProfile, SliceSettings};
@@ -555,11 +555,13 @@ impl CalibrationPattern {
     /// assert!(gcode.contains("Bed: 100 C"));
     /// assert!(gcode.contains("M140 S100"));
     /// assert!(gcode.contains("G4 P100"));
+    /// assert!(gcode.contains("G4 P150"));
     /// assert!(gcode.contains("G4 P250"));
     /// assert!(gcode.contains("G4 P500"));
     /// assert!(gcode.contains("G4 P1000"));
-    /// assert!(gcode.contains("F300 E"));
-    /// assert!(gcode.contains("F2700"));
+    /// assert!(gcode.contains("F600 E"));
+    /// assert!(gcode.contains("F3600"));
+    /// assert!(gcode.contains("F7200"));
     /// assert!(!gcode.contains("E-"));
     /// ```
     pub fn emit_retract_dwell_test(profile: &PrinterProfile, settings: &SliceSettings) -> String {
@@ -569,20 +571,25 @@ impl CalibrationPattern {
         } else {
             0.2
         };
-        let print_v = settings.first_layer_speed.max(1.0);
+        let print_v = settings.first_layer_speed.max(10.0);
         let print_f = (print_v * 60.0).round() as i32;
-        let retract_len = if settings.retract_length > 2.5 {
+        let retract_len = if settings.retract_length > 5.0 {
             settings.retract_length
         } else {
-            5.0
+            6.5
         };
-        let retract_speed = settings.retract_speed.max(45.0);
+        let retract_speed = settings.retract_speed.max(60.0);
+        let retract_pause_ms = if settings.retract_pause_ms > 0 {
+            settings.retract_pause_ms
+        } else {
+            150
+        };
         let z_hop = if settings.z_hop > 0.0 {
             settings.z_hop
         } else {
             0.35
         };
-        let travel_speed = settings.travel_speed.max(80.0);
+        let travel_speed = settings.travel_speed.max(120.0);
         let retract_f = (retract_speed * 60.0).round() as i32;
         let travel_f = (travel_speed * 60.0).round() as i32;
         let is_flashforge = test_profile.dialect.eq_ignore_ascii_case("flashforge-gx");
@@ -621,8 +628,8 @@ impl CalibrationPattern {
         );
         let _ = writeln!(
             out,
-            "; Print: {:.1} mm/s (F{}) | Retract: {:.2} mm @ {:.0} mm/s (F{}) | Travel: {:.0} mm/s (F{})",
-            print_v, print_f, retract_len, retract_speed, retract_f, travel_speed, travel_f
+            "; Print: {:.1} mm/s (F{}) | Retract: {:.2} mm @ {:.0} mm/s (F{}) | RetractPause: {} ms | Travel: {:.0} mm/s (F{})",
+            print_v, print_f, retract_len, retract_speed, retract_f, retract_pause_ms, travel_speed, travel_f
         );
 
         let start_gcode = test_profile.format_start_gcode_with_bounds_and_exhaust(
@@ -684,6 +691,7 @@ impl CalibrationPattern {
                             retract_len,
                             retract_f,
                             travel_f,
+                            retract_pause_ms,
                             0,
                             travel_cmd,
                             is_flashforge,
@@ -717,6 +725,7 @@ impl CalibrationPattern {
                 retract_len,
                 retract_f,
                 travel_f,
+                retract_pause_ms,
                 0,
                 travel_cmd,
                 is_flashforge,
@@ -742,6 +751,7 @@ impl CalibrationPattern {
                 retract_len,
                 retract_f,
                 travel_f,
+                retract_pause_ms,
                 dwell_ms,
                 travel_cmd,
                 is_flashforge,
@@ -767,6 +777,7 @@ impl CalibrationPattern {
                 retract_len,
                 retract_f,
                 travel_f,
+                retract_pause_ms,
                 dwell_ms,
                 travel_cmd,
                 is_flashforge,
@@ -785,6 +796,9 @@ impl CalibrationPattern {
         }
 
         emit_diag_retract_move(&mut out, retract_len, retract_f, is_flashforge, relative, &mut e_pos);
+        if retract_pause_ms > 0 {
+            let _ = writeln!(out, "G4 P{retract_pause_ms}");
+        }
         let _ = writeln!(out, "{travel_cmd} Z{:.3} F1200", first_h + z_hop);
         out.push_str(&test_profile.format_end_gcode());
         out
@@ -850,6 +864,7 @@ fn emit_retract_travel_resume_dwell(
     retract_len: f64,
     retract_f: i32,
     travel_f: i32,
+    retract_pause_ms: u32,
     dwell_ms: u32,
     travel_cmd: &str,
     is_flashforge: bool,
@@ -857,6 +872,9 @@ fn emit_retract_travel_resume_dwell(
     e_pos: &mut f64,
 ) {
     emit_diag_retract_move(out, retract_len, retract_f, is_flashforge, relative, e_pos);
+    if retract_pause_ms > 0 {
+        let _ = writeln!(out, "G4 P{retract_pause_ms}");
+    }
     let _ = writeln!(out, "{travel_cmd} Z{:.3} F1200", z + z_hop);
     let _ = writeln!(out, "{travel_cmd} X{:.3} Y{:.3} F{travel_f}", to.x, to.y);
     let _ = writeln!(out, "{travel_cmd} Z{z:.3} F1200");

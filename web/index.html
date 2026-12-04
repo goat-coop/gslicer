@@ -199,7 +199,7 @@
                     </label>
                     <label class="setting-field">
                         <span>Travel Speed (mm/s)</span>
-                        <input id="set-travel-speed" type="number" step="10" min="10" max="600" value="80">
+                        <input id="set-travel-speed" type="number" step="10" min="10" max="600" value="120">
                     </label>
                     <label class="setting-field">
                         <span>Fan Speed (%)</span>
@@ -251,11 +251,15 @@
                     </label>
                     <label class="setting-field">
                         <span>Retract (mm)</span>
-                        <input id="set-retract-length" type="number" step="0.2" min="0" max="8" value="2.0" title="Filament retraction distance on travel moves (1.5-2.5 mm recommended for PET-G)">
+                        <input id="set-retract-length" type="number" step="0.5" min="0" max="10" value="6.5" title="Filament retraction distance on travel moves (5.0-7.0 mm recommended for Adventurer 3 Bowden)">
                     </label>
                     <label class="setting-field">
                         <span>Retract Speed (mm/s)</span>
-                        <input id="set-retract-speed" type="number" step="5" min="5" max="80" value="35">
+                        <input id="set-retract-speed" type="number" step="5" min="5" max="100" value="60">
+                    </label>
+                    <label class="setting-field">
+                        <span>Retract Pause (ms)</span>
+                        <input id="set-retract-pause" type="number" step="50" min="0" max="2000" value="150" title="Pause (G4 P<ms>) immediately after retraction and before moving so stringing breaks cleanly">
                     </label>
                     <label class="setting-field">
                         <span>Resume Dwell (ms)</span>
