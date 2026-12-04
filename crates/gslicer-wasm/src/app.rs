@@ -575,8 +575,8 @@ impl FrontendApp {
                 pkg,
                 settings,
                 "retract_dwell_test",
-                "Retract & Dwell Test · 5 mm/s · 0/100/250/500/1000 ms",
-                "Retract & Dwell Test ready (5 mm/s print, 5mm @ 45mm/s retract): pick shortest ms with clean gaps & Bar B/C",
+                "Retract & Dwell Test · 0.4mm · 100°C bed · 5 mm/s",
+                "Retract & Dwell Test ready: 0.4mm nozzle (0.50mm ribbon), 100°C bed, 5 mm/s, 5mm @ 45mm/s retract",
             ),
             Err(err) => {
                 self.show_toast(host, &format!("Retract test error: {err}"), true, 3500);
@@ -2289,6 +2289,9 @@ mod tests {
         assert!(ret_name.ends_with(".gx"));
         assert_eq!(&ret_bytes[..12], b"xgcode 1.0\n\0");
         let ret_text = String::from_utf8_lossy(&ret_bytes[14512..]);
+        assert_eq!(i16::from_le_bytes([ret_bytes[50], ret_bytes[51]]), 100);
+        assert!(ret_text.contains("M140 S100 T0"));
+        assert!(ret_text.contains("Nozzle: 0.40 mm"));
         assert!(ret_text.contains("G4 P100"));
         assert!(ret_text.contains("G4 P1000"));
         assert!(ret_text.contains("F2700"));

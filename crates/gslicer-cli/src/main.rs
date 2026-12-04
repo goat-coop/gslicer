@@ -345,21 +345,23 @@ fn run(args: &[String]) -> Result<(), String> {
     }
 
     if retract_test {
-        let layers = CalibrationPattern::generate_retract_dwell_layers(&profile, &settings);
-        let gcode = CalibrationPattern::emit_retract_dwell_test(&profile, &settings);
+        let test_profile = CalibrationPattern::retract_dwell_profile(&profile);
+        let layers = CalibrationPattern::generate_retract_dwell_layers(&test_profile, &settings);
+        let gcode = CalibrationPattern::emit_retract_dwell_test(&test_profile, &settings);
         let mut diag_settings = settings.clone();
         diag_settings.adhesion_type = AdhesionType::None;
         let payload = registry
-            .package_payload(&layers, &gcode, &profile, &diag_settings, None)
+            .package_payload(&layers, &gcode, &test_profile, &diag_settings, None)
             .map_err(|e| e.to_string())?;
-        let out =
-            output_path.unwrap_or_else(|| format!("retract_dwell_test{}", profile.file_extension()));
+        let out = output_path
+            .unwrap_or_else(|| format!("retract_dwell_test{}", test_profile.file_extension()));
         fs::write(&out, &payload).map_err(|e| format!("Failed to write '{out}': {e}"))?;
         println!(
-            "Generated 5-row retract & dwell test -> {} ({} bytes, {:.1} mm E)",
+            "Generated 5-row retract & dwell test -> {} ({} bytes, {:.1} mm E, bed {} C)",
             out,
             payload.len(),
-            GCodeEmitter::estimate_filament_mm(&gcode)
+            GCodeEmitter::estimate_filament_mm(&gcode),
+            test_profile.bed_temp
         );
         return Ok(());
     }

@@ -250,18 +250,24 @@ fn retract_dwell_test_packages_to_valid_gx() {
     let mut settings = SliceSettings::default();
     settings.retract_length = 2.0;
     settings.retract_speed = 35.0;
-    let layers = CalibrationPattern::generate_retract_dwell_layers(&profile, &settings);
-    let gcode = CalibrationPattern::emit_retract_dwell_test(&profile, &settings);
+    let test_profile = CalibrationPattern::retract_dwell_profile(&profile);
+    assert_eq!(test_profile.bed_temp, 100);
+    let layers = CalibrationPattern::generate_retract_dwell_layers(&test_profile, &settings);
+    let gcode = CalibrationPattern::emit_retract_dwell_test(&test_profile, &settings);
     let mut diag_settings = settings;
     diag_settings.adhesion_type = AdhesionType::None;
     let gx = reg
-        .package_payload(&layers, &gcode, &profile, &diag_settings, None)
+        .package_payload(&layers, &gcode, &test_profile, &diag_settings, None)
         .unwrap();
     assert!(gx.len() > FlashForge::GX_GCODE_OFFSET);
     assert_eq!(&gx[..12], b"xgcode 1.0\n\0");
+    let meta = FlashForge::parse_gx_header(&gx).unwrap();
+    assert_eq!(meta.bed_temp, 100);
     let extracted = FlashForge::extract_gx_gcode(&gx).unwrap();
     assert!(!extracted.contains("G0 "));
     assert!(!extracted.contains("E-"));
+    assert!(extracted.contains("M140 S100 T0"));
+    assert!(extracted.contains("Nozzle: 0.40 mm"));
     assert!(extracted.contains("F2700"));
     assert!(extracted.contains("F300 E"));
     assert!(extracted.contains("G4 P1000"));

@@ -248,9 +248,17 @@ impl WasmRuntime {
         profile: &PrinterProfile,
         settings: &SliceSettings,
     ) -> Result<PackageJobResult, String> {
-        let layers = CalibrationPattern::generate_retract_dwell_layers(profile, settings);
-        let gcode = CalibrationPattern::emit_retract_dwell_test(profile, settings);
-        self.package_diagnostic_layers(layers, gcode, profile, settings, "retract_dwell_test", 160)
+        let test_profile = CalibrationPattern::retract_dwell_profile(profile);
+        let layers = CalibrationPattern::generate_retract_dwell_layers(&test_profile, settings);
+        let gcode = CalibrationPattern::emit_retract_dwell_test(&test_profile, settings);
+        self.package_diagnostic_layers(
+            layers,
+            gcode,
+            &test_profile,
+            settings,
+            "retract_dwell_test",
+            160,
+        )
     }
 
     fn package_diagnostic_layers(

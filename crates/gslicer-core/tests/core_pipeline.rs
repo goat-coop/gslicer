@@ -1749,11 +1749,14 @@ fn retract_dwell_test_sweeps_five_delays_with_quick_retract_and_no_negative_e() 
     for dwell in ["G4 P100", "G4 P250", "G4 P500", "G4 P1000"] {
         assert!(gcode.contains(dwell), "Missing dwell command {dwell}");
     }
+    assert!(gcode.contains("Nozzle: 0.40 mm"));
+    assert!(gcode.contains("Bed: 100 C"));
+    assert!(gcode.contains("M140 S100"));
     assert!(gcode.contains("F2700"), "Expected 45 mm/s (F2700) sharp retracts");
     assert!(gcode.contains("G1 E5.0000 F2700"), "Expected 5.0 mm sharp retract/resume");
     assert!(gcode.contains("F300 E"), "Expected FlashPrint F-before-E F300 (5 mm/s) test bars");
     assert!(gcode.contains("F4800"), "Expected fast >= 80 mm/s (F4800) travel moves");
     assert!(!gcode.contains("E-"), "Retract-dwell test must never emit negative E");
     assert!(!gcode.contains("G0 "), "FlashForge G-code must not emit G0");
-    assert!(GCodeEmitter::estimate_filament_mm(&gcode) > 10.0);
+    assert!(GCodeEmitter::estimate_filament_mm(&gcode) > 20.0);
 }

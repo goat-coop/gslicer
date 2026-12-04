@@ -511,9 +511,34 @@ impl CalibrationPattern {
         vec![layer]
     }
 
+    /// Returns a cloned `PrinterProfile` tuned for the `0.4 mm` nozzle / `100°C` bed Retract & Dwell test.
+    ///
+    /// Ensures `nozzle_diameter` defaults to `0.4 mm` if unset and raises `bed_temp` to `100°C`
+    /// (clamped to `max_bed_temp` when configured).
+    ///
+    /// ```
+    /// use gslicer_core::{CalibrationPattern, PrinterProfile};
+    /// let p = CalibrationPattern::retract_dwell_profile(&PrinterProfile::default());
+    /// assert!((p.nozzle_diameter - 0.4).abs() < 1.0e-9);
+    /// assert_eq!(p.bed_temp, 100);
+    /// ```
+    pub fn retract_dwell_profile(profile: &PrinterProfile) -> PrinterProfile {
+        let mut p = profile.clone();
+        if !p.nozzle_diameter.is_finite() || p.nozzle_diameter <= 0.0 {
+            p.nozzle_diameter = 0.4;
+        }
+        p.bed_temp = if p.max_bed_temp > 0 {
+            p.bed_temp.max(100).min(p.max_bed_temp)
+        } else {
+            p.bed_temp.max(100)
+        };
+        p
+    }
+
     /// Emits a fast 1-layer, 5-row Retraction & Resume-Dwell calibration test (`0, 100, 250, 500, 1000 ms`).
     ///
-    /// Prints every test bar at `settings.first_layer_speed` (`5 mm/s` = `F300` by default) and uses
+    /// Targets a `0.4 mm` nozzle (`0.50 mm` first-layer squish width at `110%` flow) on a `100°C` bed,
+    /// printing every test bar at `settings.first_layer_speed` (`5 mm/s` = `F300` by default) and using
     /// sharp Bowden retraction (`5.0 mm` min at `45 mm/s` = `F2700` min) with fast travel (`>= 80 mm/s`).
     /// Each row prints a pressurized lead-in bar (`Bar A`), performs a sharp retract + Z-hop + fast travel +
     /// sharp resume + `G4 P<ms>` dwell across a `15 mm` gap into `Bar B`, then repeats across a `10 mm`
@@ -526,6 +551,9 @@ impl CalibrationPattern {
     /// profile.dialect = "flashforge-gx".into();
     /// profile.use_g1_for_travel = true;
     /// let gcode = CalibrationPattern::emit_retract_dwell_test(&profile, &SliceSettings::default());
+    /// assert!(gcode.contains("Nozzle: 0.40 mm"));
+    /// assert!(gcode.contains("Bed: 100 C"));
+    /// assert!(gcode.contains("M140 S100"));
     /// assert!(gcode.contains("G4 P100"));
     /// assert!(gcode.contains("G4 P250"));
     /// assert!(gcode.contains("G4 P500"));
@@ -535,6 +563,7 @@ impl CalibrationPattern {
     /// assert!(!gcode.contains("E-"));
     /// ```
     pub fn emit_retract_dwell_test(profile: &PrinterProfile, settings: &SliceSettings) -> String {
+        let test_profile = Self::retract_dwell_profile(profile);
         let first_h = if settings.first_layer_height > 0.0 {
             settings.first_layer_height
         } else {
@@ -556,12 +585,17 @@ impl CalibrationPattern {
         let travel_speed = settings.travel_speed.max(80.0);
         let retract_f = (retract_speed * 60.0).round() as i32;
         let travel_f = (travel_speed * 60.0).round() as i32;
-        let is_flashforge = profile.dialect.eq_ignore_ascii_case("flashforge-gx");
-        let use_g1_travel = profile.use_g1_for_travel || is_flashforge;
+        let is_flashforge = test_profile.dialect.eq_ignore_ascii_case("flashforge-gx");
+        let use_g1_travel = test_profile.use_g1_for_travel || is_flashforge;
         let travel_cmd = if use_g1_travel { "G1" } else { "G0" };
-        let relative = profile.relative_extrusion;
-        let e_per_mm = settings.extrusion_per_mm(first_h, profile.filament_diameter);
-        let pt = retract_dwell_transform(profile);
+        let relative = test_profile.relative_extrusion;
+        let nozzle = test_profile.nozzle_diameter;
+        let first_layer_width = (nozzle * 1.25).max(settings.extrusion_width);
+        let mut flow_settings = settings.clone();
+        flow_settings.extrusion_width = first_layer_width;
+        let e_per_mm =
+            flow_settings.extrusion_per_mm(first_h, test_profile.filament_diameter) * 1.10;
+        let pt = retract_dwell_transform(&test_profile);
 
         let mut max_abs_x = 0.0_f64;
         let mut max_abs_y = 0.0_f64;
@@ -582,11 +616,16 @@ impl CalibrationPattern {
         let _ = writeln!(out, "; Layer height: {:.3} mm", first_h);
         let _ = writeln!(
             out,
+            "; Nozzle: {:.2} mm (width {:.2} mm @ 110% flow) | Bed: {} C",
+            nozzle, first_layer_width, test_profile.bed_temp
+        );
+        let _ = writeln!(
+            out,
             "; Print: {:.1} mm/s (F{}) | Retract: {:.2} mm @ {:.0} mm/s (F{}) | Travel: {:.0} mm/s (F{})",
             print_v, print_f, retract_len, retract_speed, retract_f, travel_speed, travel_f
         );
 
-        let start_gcode = profile.format_start_gcode_with_bounds_and_exhaust(
+        let start_gcode = test_profile.format_start_gcode_with_bounds_and_exhaust(
             max_abs_x,
             max_abs_y,
             first_h,
@@ -747,7 +786,7 @@ impl CalibrationPattern {
 
         emit_diag_retract_move(&mut out, retract_len, retract_f, is_flashforge, relative, &mut e_pos);
         let _ = writeln!(out, "{travel_cmd} Z{:.3} F1200", first_h + z_hop);
-        out.push_str(&profile.format_end_gcode());
+        out.push_str(&test_profile.format_end_gcode());
         out
     }
 }
