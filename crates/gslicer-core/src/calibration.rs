@@ -455,6 +455,7 @@ impl CalibrationPattern {
         } else {
             0.2
         };
+        let print_v = settings.first_layer_speed.max(1.0);
         let pt = retract_dwell_transform(profile);
         let mut layer = SliceLayer::new(0, first_h, first_h);
         let mut cur: Option<Vec2> = None;
@@ -464,7 +465,7 @@ impl CalibrationPattern {
             &mut layer.toolpaths,
             &retract_dwell_prime_points(&pt),
             MoveKind::Skirt,
-            10.0,
+            print_v,
             &mut cur,
         );
 
@@ -476,7 +477,7 @@ impl CalibrationPattern {
                 2.2,
                 4.4,
                 &pt,
-                10.0,
+                print_v,
                 &mut cur,
             );
             append_poly_path(
@@ -488,21 +489,21 @@ impl CalibrationPattern {
                     pt(-10.0, y),
                 ],
                 MoveKind::OuterPerimeter,
-                15.0,
+                print_v,
                 &mut cur,
             );
             append_poly_path(
                 &mut layer.toolpaths,
                 &[pt(5.0, y), pt(19.0, y)],
                 MoveKind::Perimeter,
-                15.0,
+                print_v,
                 &mut cur,
             );
             append_poly_path(
                 &mut layer.toolpaths,
                 &[pt(29.0, y), pt(43.0, y)],
                 MoveKind::SolidInfill,
-                15.0,
+                print_v,
                 &mut cur,
             );
         }
@@ -512,8 +513,10 @@ impl CalibrationPattern {
 
     /// Emits a fast 1-layer, 5-row Retraction & Resume-Dwell calibration test (`0, 100, 250, 500, 1000 ms`).
     ///
-    /// Each row prints a pressurized lead-in bar (`Bar A`), performs a quick retract + Z-hop + travel +
-    /// quick resume + `G4 P<ms>` dwell across a `15 mm` gap into `Bar B`, then repeats across a `10 mm`
+    /// Prints every test bar at `settings.first_layer_speed` (`5 mm/s` = `F300` by default) and uses
+    /// sharp Bowden retraction (`5.0 mm` min at `45 mm/s` = `F2700` min) with fast travel (`>= 80 mm/s`).
+    /// Each row prints a pressurized lead-in bar (`Bar A`), performs a sharp retract + Z-hop + fast travel +
+    /// sharp resume + `G4 P<ms>` dwell across a `15 mm` gap into `Bar B`, then repeats across a `10 mm`
     /// gap into `Bar C`. Look for zero stringing across the gaps paired with immediate solid `Bar B/C` starts.
     ///
     /// ```
@@ -527,7 +530,8 @@ impl CalibrationPattern {
     /// assert!(gcode.contains("G4 P250"));
     /// assert!(gcode.contains("G4 P500"));
     /// assert!(gcode.contains("G4 P1000"));
-    /// assert!(gcode.contains("F2100"));
+    /// assert!(gcode.contains("F300 E"));
+    /// assert!(gcode.contains("F2700"));
     /// assert!(!gcode.contains("E-"));
     /// ```
     pub fn emit_retract_dwell_test(profile: &PrinterProfile, settings: &SliceSettings) -> String {
@@ -536,22 +540,20 @@ impl CalibrationPattern {
         } else {
             0.2
         };
-        let retract_len = if settings.retract_length > 0.0 {
+        let print_v = settings.first_layer_speed.max(1.0);
+        let print_f = (print_v * 60.0).round() as i32;
+        let retract_len = if settings.retract_length > 2.5 {
             settings.retract_length
         } else {
-            2.5
+            5.0
         };
-        let retract_speed = if settings.retract_speed > 0.0 {
-            settings.retract_speed
-        } else {
-            35.0
-        };
+        let retract_speed = settings.retract_speed.max(45.0);
         let z_hop = if settings.z_hop > 0.0 {
             settings.z_hop
         } else {
             0.35
         };
-        let travel_speed = settings.travel_speed.max(20.0);
+        let travel_speed = settings.travel_speed.max(80.0);
         let retract_f = (retract_speed * 60.0).round() as i32;
         let travel_f = (travel_speed * 60.0).round() as i32;
         let is_flashforge = profile.dialect.eq_ignore_ascii_case("flashforge-gx");
@@ -580,8 +582,8 @@ impl CalibrationPattern {
         let _ = writeln!(out, "; Layer height: {:.3} mm", first_h);
         let _ = writeln!(
             out,
-            "; Retract: {:.2} mm @ {:.0} mm/s (F{}) | Resume dwells: 0, 100, 250, 500, 1000 ms",
-            retract_len, retract_speed, retract_f
+            "; Print: {:.1} mm/s (F{}) | Retract: {:.2} mm @ {:.0} mm/s (F{}) | Travel: {:.0} mm/s (F{})",
+            print_v, print_f, retract_len, retract_speed, retract_f, travel_speed, travel_f
         );
 
         let start_gcode = profile.format_start_gcode_with_bounds_and_exhaust(
@@ -614,7 +616,7 @@ impl CalibrationPattern {
             &mut out,
             &prime_pts,
             e_per_mm,
-            600,
+            print_f,
             is_flashforge,
             relative,
             &mut e_pos,
@@ -653,7 +655,7 @@ impl CalibrationPattern {
                             &mut out,
                             &spts,
                             e_per_mm,
-                            600,
+                            print_f,
                             is_flashforge,
                             relative,
                             &mut e_pos,
@@ -686,7 +688,7 @@ impl CalibrationPattern {
                 &mut out,
                 &bar_a,
                 e_per_mm,
-                900,
+                print_f,
                 is_flashforge,
                 relative,
                 &mut e_pos,
@@ -711,7 +713,7 @@ impl CalibrationPattern {
                 &mut out,
                 &bar_b,
                 e_per_mm,
-                900,
+                print_f,
                 is_flashforge,
                 relative,
                 &mut e_pos,
@@ -736,7 +738,7 @@ impl CalibrationPattern {
                 &mut out,
                 &bar_c,
                 e_per_mm,
-                900,
+                print_f,
                 is_flashforge,
                 relative,
                 &mut e_pos,

@@ -575,8 +575,8 @@ impl FrontendApp {
                 pkg,
                 settings,
                 "retract_dwell_test",
-                "Retract & Dwell Test · 0/100/250/500/1000 ms",
-                "Retract & Dwell Test ready: pick the shortest ms row with no gap stringing and clean Bar B/C starts",
+                "Retract & Dwell Test · 5 mm/s · 0/100/250/500/1000 ms",
+                "Retract & Dwell Test ready (5 mm/s print, 5mm @ 45mm/s retract): pick shortest ms with clean gaps & Bar B/C",
             ),
             Err(err) => {
                 self.show_toast(host, &format!("Retract test error: {err}"), true, 3500);
@@ -2291,7 +2291,8 @@ mod tests {
         let ret_text = String::from_utf8_lossy(&ret_bytes[14512..]);
         assert!(ret_text.contains("G4 P100"));
         assert!(ret_text.contains("G4 P1000"));
-        assert!(ret_text.contains("F2100"));
+        assert!(ret_text.contains("F2700"));
+        assert!(ret_text.contains("F300 E"));
         assert!(!ret_text.contains("E-"));
     }
 

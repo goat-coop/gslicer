@@ -262,6 +262,7 @@ fn retract_dwell_test_packages_to_valid_gx() {
     let extracted = FlashForge::extract_gx_gcode(&gx).unwrap();
     assert!(!extracted.contains("G0 "));
     assert!(!extracted.contains("E-"));
-    assert!(extracted.contains("F2100"));
+    assert!(extracted.contains("F2700"));
+    assert!(extracted.contains("F300 E"));
     assert!(extracted.contains("G4 P1000"));
 }

@@ -250,7 +250,7 @@ impl WasmRuntime {
     ) -> Result<PackageJobResult, String> {
         let layers = CalibrationPattern::generate_retract_dwell_layers(profile, settings);
         let gcode = CalibrationPattern::emit_retract_dwell_test(profile, settings);
-        self.package_diagnostic_layers(layers, gcode, profile, settings, "retract_dwell_test", 90)
+        self.package_diagnostic_layers(layers, gcode, profile, settings, "retract_dwell_test", 160)
     }
 
     fn package_diagnostic_layers(
