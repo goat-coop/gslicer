@@ -255,19 +255,19 @@
                     </label>
                     <label class="setting-field">
                         <span>Retract Speed (mm/s)</span>
-                        <input id="set-retract-speed" type="number" step="5" min="5" max="100" value="75">
+                        <input id="set-retract-speed" type="number" step="5" min="5" max="100" value="25" title="25-30 mm/s recommended for Adventurer 3 (M203 E30 hardware limit)">
                     </label>
                     <label class="setting-field">
                         <span>Retract Pause (ms)</span>
-                        <input id="set-retract-pause" type="number" step="50" min="0" max="2000" value="200" title="Pause (G4 P<ms>) immediately after retraction and before moving so stringing breaks cleanly">
+                        <input id="set-retract-pause" type="number" step="50" min="0" max="2000" value="0" title="Optional pause (G4 P<ms>) after retraction (0 ms recommended with wipe-on-retract)">
                     </label>
                     <label class="setting-field">
                         <span>Resume Dwell (ms)</span>
-                        <input id="set-retract-dwell" type="number" step="50" min="0" max="2000" value="200" title="Short pause (G4 P<ms>) after resuming from retraction to let melt-zone pressure rebuild">
+                        <input id="set-retract-dwell" type="number" step="50" min="0" max="2000" value="0" title="Optional pause (G4 P<ms>) after resuming from retraction (0 ms recommended)">
                     </label>
                     <label class="setting-field">
                         <span>Flow (%)</span>
-                        <input id="set-flow" type="number" step="5" min="50" max="250" value="135" title="Extrusion flow multiplier percentage (100% = nominal; higher pushes more plastic for stronger bed contact)">
+                        <input id="set-flow" type="number" step="5" min="50" max="250" value="100" title="Extrusion flow multiplier percentage (100% = nominal)">
                     </label>
                 </div>
             </section>

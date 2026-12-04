@@ -244,16 +244,16 @@ impl GCodeEmitter {
     /// assert!(l0.contains("F300"));
     /// assert!(!l0.contains("F7200"));
     ///
-    /// // Verify exact model filament accounting, FlashPrint-style G92 E0 resets, pre/post G4 pauses, flow scaling, and non-negative M82 E.
+    /// // Verify exact model filament accounting, FlashPrint-style G92 E0 resets, wipe-on-retract, optional G4 pauses, flow scaling, and non-negative M82 E.
     /// settings.purge_line = false;
     /// let no_purge = GCodeEmitter::emit(&[layer.clone()], &profile, &settings);
     /// assert!(!no_purge.contains(";PURGE_LINE"));
     /// let e10 = 10.0 * settings.extrusion_per_mm(0.2, profile.filament_diameter);
     /// assert!(no_purge.contains(&format!("E{e10:.5}")));
-    /// assert!(no_purge.contains("G1 E0.00000 F4500\nG4 P200\n"));
-    /// assert!(no_purge.contains("G92 E0\nG4 P200\n"));
-    /// assert!(no_purge.contains(&format!("E{:.5} F4500", settings.retract_length)));
+    /// assert!(no_purge.contains("G1 E0.00000 F1500\n"));
+    /// assert!(no_purge.contains(&format!("E{:.5} F1500", settings.retract_length)));
     /// assert!(no_purge.contains("G92 E0"));
+    /// assert!(!no_purge.contains("G4 "));
     /// assert!(!no_purge.contains("E-"));
     /// let expected_e = 30.0 * settings.extrusion_per_mm(0.2, profile.filament_diameter);
     /// assert!((GCodeEmitter::estimate_filament_mm(&no_purge) - expected_e).abs() < 1.0e-3);
@@ -263,22 +263,19 @@ impl GCodeEmitter {
     /// let flow_gcode = GCodeEmitter::emit(&[layer.clone()], &profile, &flow_settings);
     /// assert!((GCodeEmitter::estimate_filament_mm(&flow_gcode) - expected_e * 1.5).abs() < 1.0e-3);
     ///
-    /// let mut no_pauses = settings.clone();
-    /// no_pauses.retract_pause_ms = 0;
-    /// no_pauses.retract_resume_dwell_ms = 0;
-    /// assert!(!GCodeEmitter::emit(&[layer.clone()], &profile, &no_pauses).contains("G4 "));
-    ///
     /// let mut dwell_settings = settings.clone();
+    /// dwell_settings.retract_pause_ms = 150;
     /// dwell_settings.retract_resume_dwell_ms = 150;
     /// let dwell_gcode = GCodeEmitter::emit(&[layer.clone()], &profile, &dwell_settings);
+    /// assert!(dwell_gcode.contains("G1 E0.00000 F1500\nG4 P150\n"));
     /// assert!(dwell_gcode.contains("G92 E0\nG4 P150\n"));
     ///
     /// let mut rel_prof = profile.clone();
     /// rel_prof.relative_extrusion = true;
     /// let rel_gcode = GCodeEmitter::emit(&[layer.clone()], &rel_prof, &settings);
     /// assert!(rel_gcode.contains("M83"));
-    /// assert!(rel_gcode.contains("G1 E-0.80000 F4500"));
-    /// assert!(rel_gcode.contains("G1 E0.80000 F4500"));
+    /// assert!(rel_gcode.contains("G1 E-0.80000 F1500"));
+    /// assert!(rel_gcode.contains("G1 E0.80000 F1500"));
     /// assert!((GCodeEmitter::estimate_filament_mm(&rel_gcode) - expected_e).abs() < 1.0e-3);
     ///
     /// let mut ff = PrinterProfile::default();
@@ -392,6 +389,7 @@ impl GCodeEmitter {
 
         let mut cur_x = 0.0_f64;
         let mut cur_y = 0.0_f64;
+        let mut prev_extrude_start: Option<Vec2> = None;
         let mut e_residual = 0.0_f64;
         let mut e_since_retract = 0.0_f64;
         let mut retracted = false;
@@ -427,7 +425,7 @@ impl GCodeEmitter {
             let _ = writeln!(out, "{travel_cmd} Z{:.3} F1200", layer0.z);
             purge_last_f = Some(1200);
             let e_per_mm_purge =
-                settings.extrusion_per_mm(layer0.height, profile.filament_diameter) * 1.5 * flow;
+                settings.extrusion_per_mm(layer0.height, profile.filament_diameter) * 3.5 * flow;
             for w in pts.windows(2) {
                 emit_extrude_move(
                     &mut out,
@@ -503,6 +501,10 @@ impl GCodeEmitter {
                 }
             }
 
+            if is_flashforge {
+                let accel = if layer.index == 0 { 50 } else { 200 };
+                let _ = writeln!(out, "M204 S{accel}");
+            }
             let speed_layer_idx = if raft_offset > 0 && layer.index >= raft_offset {
                 layer.index - raft_offset
             } else {
@@ -546,6 +548,19 @@ impl GCodeEmitter {
                         e_since_retract = 0.0;
                         if settings.retract_pause_ms > 0 {
                             let _ = writeln!(out, "G4 P{}", settings.retract_pause_ms);
+                        }
+                        if let Some(prev_start) = prev_extrude_start.take() {
+                            let dx = prev_start.x - cur_x;
+                            let dy = prev_start.y - cur_y;
+                            let seg_len = (dx * dx + dy * dy).sqrt();
+                            if seg_len >= 0.5 {
+                                let wipe_len = seg_len.min(1.5);
+                                let wipe_pt = Vec2::new(
+                                    cur_x + dx * (wipe_len / seg_len),
+                                    cur_y + dy * (wipe_len / seg_len),
+                                );
+                                emit_travel(&mut out, wipe_pt, 1200, travel_cmd, is_flashforge, &mut last_f);
+                            }
                         }
                         if z_hop > 0.0 && !z_hopped {
                             let _ = writeln!(out, "{travel_cmd} Z{:.3} F1200", layer.z + z_hop);
@@ -609,6 +624,7 @@ impl GCodeEmitter {
                         );
                         cur_x = s.end.x;
                         cur_y = s.end.y;
+                        prev_extrude_start = Some(s.start);
                     }
                 }
             }

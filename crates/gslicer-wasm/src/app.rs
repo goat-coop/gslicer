@@ -562,7 +562,7 @@ impl FrontendApp {
         }
     }
 
-    /// Generates and displays the 5-row Retraction & Resume-Dwell (`0/100/200/350/500 ms`) calibration test.
+    /// Generates and displays the 5-row Retraction & Resume-Dwell (`0/250/500/1000/1500 ms`) calibration test.
     pub fn load_retract_test(&mut self, host: &mut impl FrontendHost) {
         if self.slicing {
             return;
@@ -576,8 +576,8 @@ impl FrontendApp {
                 pkg,
                 settings,
                 "retract_dwell_test",
-                "Retract & Dwell Test · 0.4mm · 100°C · 25 mm/s · 150% flow",
-                "Retract & Dwell Test ready: 25 mm/s, 150% flow, 5.0mm @ 75mm/s retract + 200ms pauses, 120mm/s travel",
+                "Retract & Dwell Test · 0.4mm · 100°C · 25 mm/s · F1500 retract",
+                "Retract & Dwell Test ready: 25 mm/s, 5.0mm @ 25mm/s (F1500) retract, 0/250/500/1000/1500ms dwell, 120mm/s travel",
             ),
             Err(err) => {
                 self.show_toast(host, &format!("Retract test error: {err}"), true, 3500);
@@ -1561,9 +1561,9 @@ impl FrontendApp {
             "set-retract-length",
             &format!("{:.1}", self.selected_retract_length),
         );
-        host.dom_set_value("set-retract-speed", "75");
-        host.dom_set_value("set-retract-pause", "200");
-        host.dom_set_value("set-retract-dwell", "200");
+        host.dom_set_value("set-retract-speed", "25");
+        host.dom_set_value("set-retract-pause", "0");
+        host.dom_set_value("set-retract-dwell", "0");
         host.dom_set_value(
             "set-flow",
             &format!("{:.0}", preset.flow_multiplier * 100.0),
@@ -1949,15 +1949,15 @@ impl FrontendApp {
             self.selected_retract_length,
         )
         .clamp(0.0, 10.0);
-        let retract_speed = parse_f64(&host.dom_get_value("set-retract-speed"), 75.0).clamp(5.0, 100.0);
+        let retract_speed = parse_f64(&host.dom_get_value("set-retract-speed"), 25.0).clamp(5.0, 100.0);
         let retract_pause_ms =
-            (parse_f64(&host.dom_get_value("set-retract-pause"), 200.0).round() as i64)
+            (parse_f64(&host.dom_get_value("set-retract-pause"), 0.0).round() as i64)
                 .clamp(0, 5000) as u32;
         let retract_resume_dwell_ms =
-            (parse_f64(&host.dom_get_value("set-retract-dwell"), 200.0).round() as i64)
+            (parse_f64(&host.dom_get_value("set-retract-dwell"), 0.0).round() as i64)
                 .clamp(0, 5000) as u32;
         let flow_multiplier =
-            (parse_f64(&host.dom_get_value("set-flow"), 135.0) / 100.0).clamp(0.2, 3.0);
+            (parse_f64(&host.dom_get_value("set-flow"), 100.0) / 100.0).clamp(0.2, 3.0);
 
         SliceSettings {
             layer_height,
@@ -2142,7 +2142,7 @@ mod tests {
         assert_eq!(host.values.get("set-fan-speed").map(String::as_str), Some("0"));
         assert_eq!(host.values.get("set-first-layer-speed").map(String::as_str), Some("5"));
         assert_eq!(host.values.get("set-z-hop").map(String::as_str), Some("0.35"));
-        assert_eq!(host.values.get("set-flow").map(String::as_str), Some("135"));
+        assert_eq!(host.values.get("set-flow").map(String::as_str), Some("100"));
 
         app.on_click(&mut host, "btn-demo-cube");
         assert!(app.mesh_loaded);
@@ -2187,15 +2187,16 @@ mod tests {
         assert!(gx_text.contains(";PURGE_LINE"));
         assert!(gx_text.contains("\nM652\n"));
         assert!(!gx_text.contains("M651"));
-        // FlashPrint-style M82 extrusion: 5.0 mm retract at F4500 (75 mm/s), G4 P200 pre/post pauses, G92 E0 resets, F before E, and no negative E.
+        // FlashPrint/Orca-style M82 extrusion: 5.0 mm retract at F1500 (25 mm/s), M203 E30, M204 S50, G92 E0 resets, F before E, and no negative E.
+        assert!(gx_text.contains("M203 X150 Y150 Z20 E30"));
+        assert!(gx_text.contains("M204 S50"));
         let body = gx_text.split(";PURGE_LINE").nth(1).unwrap();
         let retract_line = body
             .lines()
             .find(|l| l.starts_with("G1 E") && !l.contains('X') && !l.contains('Y'))
             .unwrap();
-        assert!(retract_line.contains("F4500"), "Expected F4500 retract, got {retract_line}");
-        assert!(body.contains("G4 P200"));
-        assert!(body.contains("G92 E0\nG4 P200\n"));
+        assert!(retract_line.contains("F1500"), "Expected F1500 retract, got {retract_line}");
+        assert!(!body.contains("G4 "));
         assert!(!gx_text.contains("E-"));
         assert!(body.matches("G92 E0").count() >= 39);
         assert!(body.contains("F900 E"));
@@ -2303,10 +2304,10 @@ mod tests {
         // Exercise 5-row Retract & Resume-Dwell Test button + set-retract-pause / set-retract-dwell UI flow.
         host.values.insert("set-retract-pause".into(), "250".into());
         assert_eq!(app.read_slice_settings(&mut host).retract_pause_ms, 250);
-        host.values.insert("set-retract-pause".into(), "200".into());
+        host.values.insert("set-retract-pause".into(), "0".into());
         host.values.insert("set-retract-dwell".into(), "250".into());
         assert_eq!(app.read_slice_settings(&mut host).retract_resume_dwell_ms, 250);
-        host.values.insert("set-retract-dwell".into(), "200".into());
+        host.values.insert("set-retract-dwell".into(), "0".into());
         app.on_click(&mut host, "btn-retract-test");
         assert_eq!(app.sliced_layers, 1);
         assert_eq!(host.texts.get("hud-layers").map(String::as_str), Some("Layers: 1"));
@@ -2318,13 +2319,12 @@ mod tests {
         assert_eq!(i16::from_le_bytes([ret_bytes[50], ret_bytes[51]]), 100);
         assert!(ret_text.contains("M140 S100 T0"));
         assert!(ret_text.contains("Nozzle: 0.40 mm"));
-        assert!(ret_text.contains("150% flow"));
-        assert!(ret_text.contains("G4 P100"));
-        assert!(ret_text.contains("G4 P200"));
-        assert!(ret_text.contains("G4 P350"));
+        assert!(ret_text.contains("100% flow"));
+        assert!(ret_text.contains("G4 P250"));
         assert!(ret_text.contains("G4 P500"));
-        assert!(ret_text.contains("F4500"));
-        assert!(ret_text.contains("G1 E5.0000 F4500"));
+        assert!(ret_text.contains("G4 P1000"));
+        assert!(ret_text.contains("G4 P1500"));
+        assert!(ret_text.contains("G1 E5.0000 F1500"));
         assert!(ret_text.contains("F1500 E"));
         assert!(ret_text.contains("F7200"));
         assert!(!ret_text.contains("E-"));
@@ -2336,7 +2336,7 @@ mod tests {
         let mut app = FrontendApp::new();
         app.init(&mut host);
 
-        assert_eq!(host.values.get("set-flow").map(String::as_str), Some("135"));
+        assert_eq!(host.values.get("set-flow").map(String::as_str), Some("100"));
 
         host.values.insert("set-material".into(), "tpu".into());
         app.on_input(&mut host, "set-material");

@@ -457,9 +457,9 @@ impl PrinterProfile {
 /// assert_eq!(s.outer_perimeter_speed, 22.0);
 /// assert_eq!(s.first_layer_speed, 5.0);
 /// assert_eq!(s.travel_speed, 120.0);
-/// assert_eq!(s.retract_speed, 75.0);
-/// assert_eq!(s.retract_pause_ms, 200);
-/// assert_eq!(s.retract_resume_dwell_ms, 200);
+/// assert_eq!(s.retract_speed, 25.0);
+/// assert_eq!(s.retract_pause_ms, 0);
+/// assert_eq!(s.retract_resume_dwell_ms, 0);
 /// assert!((s.flow_multiplier - 1.0).abs() < 1.0e-9);
 /// assert!((s.retract_min_travel - 1.5).abs() < 1.0e-9);
 /// assert!((s.retract_min_extrusion - 0.25).abs() < 1.0e-9);
@@ -547,9 +547,9 @@ impl Default for SliceSettings {
             extrusion_width: 0.42,
             flow_multiplier: 1.0,
             retract_length: 0.8,
-            retract_speed: 75.0,
-            retract_pause_ms: 200,
-            retract_resume_dwell_ms: 200,
+            retract_speed: 25.0,
+            retract_pause_ms: 0,
+            retract_resume_dwell_ms: 0,
             retract_min_travel: 1.5,
             retract_min_extrusion: 0.25,
             z_hop: 0.35,
@@ -785,7 +785,7 @@ impl SliceSettings {
 /// assert_eq!(petg.outer_perimeter_speed, 22.0);
 /// assert_eq!(petg.first_layer_speed, 5.0);
 /// assert_eq!(petg.travel_speed, 120.0);
-/// assert!((petg.flow_multiplier - 1.35).abs() < 1.0e-9);
+/// assert!((petg.flow_multiplier - 1.0).abs() < 1.0e-9);
 /// assert!((petg.z_hop - 0.35).abs() < 1.0e-9);
 ///
 /// let mut settings = SliceSettings::default();
@@ -806,7 +806,7 @@ impl SliceSettings {
 /// assert_eq!(settings.fan_speed_percent, 0);
 /// assert_eq!(settings.exhaust_fan_speed, 0);
 /// assert!((settings.retract_length - 2.0).abs() < 1.0e-9);
-/// assert!((settings.flow_multiplier - 1.35).abs() < 1.0e-9);
+/// assert!((settings.flow_multiplier - 1.0).abs() < 1.0e-9);
 /// MaterialPreset::find("pla").unwrap().apply_to(&mut settings, &mut profile);
 /// assert_eq!(settings.fan_speed_percent, 100);
 /// assert_eq!(settings.exhaust_fan_speed, 255);
@@ -844,7 +844,7 @@ const BUILTIN_MATERIALS: &[MaterialPreset] = &[
         z_hop: 0.35,
         retract_length: 0.8,
         retract_scale: 1.0,
-        flow_multiplier: 1.35,
+        flow_multiplier: 1.0,
     },
     MaterialPreset {
         id: "pla",

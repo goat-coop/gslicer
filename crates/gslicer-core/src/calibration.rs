@@ -37,8 +37,8 @@ const LANE_LABELS: [&str; 5] = ["5", "10", "20", "35", "50"];
 const LANE_YS: [f64; 5] = [23.5, 13.0, 2.5, -8.0, -18.5];
 const DIAG_STRIP_YS: [f64; 6] = [25.0, 15.0, 5.0, -5.0, -15.0, -25.0];
 const DIAG_STRIP_LABELS: [&str; 6] = ["1", "2", "3", "4", "5", "6"];
-const RETRACT_DWELL_MS: [u32; 5] = [0, 100, 200, 350, 500];
-const RETRACT_DWELL_LABELS: [&str; 5] = ["0", "100", "200", "350", "500"];
+const RETRACT_DWELL_MS: [u32; 5] = [0, 250, 500, 1000, 1500];
+const RETRACT_DWELL_LABELS: [&str; 5] = ["0", "250", "500", "1000", "1500"];
 const RETRACT_DWELL_YS: [f64; 5] = [24.0, 12.0, 0.0, -12.0, -24.0];
 
 impl CalibrationPattern {
@@ -535,14 +535,13 @@ impl CalibrationPattern {
         p
     }
 
-    /// Emits a fast 1-layer, 5-row Retraction & Resume-Dwell calibration test (`0, 100, 200, 350, 500 ms`).
+    /// Emits a fast 1-layer, 5-row Retraction & Resume-Dwell calibration test (`0, 250, 500, 1000, 1500 ms`).
     ///
-    /// Targets a `0.4 mm` nozzle (`0.50 mm` first-layer squish width at `150%` min flow) on a `100°C` bed,
-    /// printing every test bar at `25 mm/s` (`F1500`, or `first_layer_speed.max(25.0)`), and using fast
-    /// sharp Bowden retraction (`5.0 mm` fallback at `75 mm/s` = `F4500` min), a pre-move `G4` pause (`200 ms`),
-    /// `200 ms` base resume dwell for labels/lead-in bars, and fast travel (`>= 120 mm/s` = `F7200`).
-    /// Each row prints a pressurized lead-in bar (`Bar A`), performs `retract -> G4 P<pause> -> Z-hop -> fast travel -> Z-drop -> resume -> G4 P<dwell>`
-    /// across a `15 mm` gap into `Bar B`, then repeats across a `10 mm` gap into `Bar C`.
+    /// Targets a `0.4 mm` nozzle (`0.50 mm` first-layer squish width) on a `100°C` bed,
+    /// printing every test bar at `25 mm/s` (`F1500`, or `first_layer_speed.max(25.0)`), priming with a
+    /// `3.5x` pressurized lead-in purge, and using motor-safe Bowden retraction (`5.0 mm` fallback at
+    /// `25 mm/s` = `F1500`, capped to `30 mm/s` = `F1800` on `flashforge-gx` to match `M203 E30`) with
+    /// `0 ms` default `G4` pauses and fast travel (`>= 120 mm/s` = `F7200`).
     ///
     /// ```
     /// use gslicer_core::{CalibrationPattern, OriginMode, PrinterProfile, SliceSettings};
@@ -552,15 +551,14 @@ impl CalibrationPattern {
     /// profile.use_g1_for_travel = true;
     /// let gcode = CalibrationPattern::emit_retract_dwell_test(&profile, &SliceSettings::default());
     /// assert!(gcode.contains("Nozzle: 0.40 mm"));
-    /// assert!(gcode.contains("150% flow"));
     /// assert!(gcode.contains("Bed: 100 C"));
     /// assert!(gcode.contains("M140 S100"));
-    /// assert!(gcode.contains("G4 P100"));
-    /// assert!(gcode.contains("G4 P200"));
-    /// assert!(gcode.contains("G4 P350"));
+    /// assert!(gcode.contains("G4 P250"));
     /// assert!(gcode.contains("G4 P500"));
+    /// assert!(gcode.contains("G4 P1000"));
+    /// assert!(gcode.contains("G4 P1500"));
     /// assert!(gcode.contains("F1500 E"));
-    /// assert!(gcode.contains("F4500"));
+    /// assert!(gcode.contains("F1500"));
     /// assert!(gcode.contains("F7200"));
     /// assert!(!gcode.contains("E-"));
     /// ```
@@ -578,17 +576,19 @@ impl CalibrationPattern {
         } else {
             5.0
         };
-        let retract_speed = settings.retract_speed.max(75.0);
-        let retract_pause_ms = if settings.retract_pause_ms > 0 {
-            settings.retract_pause_ms
+        let is_flashforge = test_profile.dialect.eq_ignore_ascii_case("flashforge-gx");
+        let raw_retract_v = if settings.retract_speed > 0.0 {
+            settings.retract_speed
         } else {
-            200
+            25.0
         };
-        let base_resume_dwell_ms = if settings.retract_resume_dwell_ms > 0 {
-            settings.retract_resume_dwell_ms
+        let retract_speed = if is_flashforge {
+            raw_retract_v.min(30.0)
         } else {
-            200
+            raw_retract_v
         };
+        let retract_pause_ms = settings.retract_pause_ms;
+        let base_resume_dwell_ms = settings.retract_resume_dwell_ms;
         let z_hop = if settings.z_hop > 0.0 {
             settings.z_hop
         } else {
@@ -597,16 +597,15 @@ impl CalibrationPattern {
         let travel_speed = settings.travel_speed.max(120.0);
         let retract_f = (retract_speed * 60.0).round() as i32;
         let travel_f = (travel_speed * 60.0).round() as i32;
-        let is_flashforge = test_profile.dialect.eq_ignore_ascii_case("flashforge-gx");
         let use_g1_travel = test_profile.use_g1_for_travel || is_flashforge;
         let travel_cmd = if use_g1_travel { "G1" } else { "G0" };
         let relative = test_profile.relative_extrusion;
         let nozzle = test_profile.nozzle_diameter;
         let first_layer_width = (nozzle * 1.25).max(settings.extrusion_width);
-        let flow = if settings.flow_multiplier.is_finite() {
-            settings.flow_multiplier.max(1.50)
+        let flow = if settings.flow_multiplier.is_finite() && settings.flow_multiplier > 0.0 {
+            settings.flow_multiplier
         } else {
-            1.50
+            1.0
         };
         let mut flow_settings = settings.clone();
         flow_settings.extrusion_width = first_layer_width;
@@ -672,6 +671,9 @@ impl CalibrationPattern {
         }
         let _ = writeln!(out, ";LAYER:0");
         let _ = writeln!(out, ";Z:{first_h:.3}");
+        if is_flashforge {
+            let _ = writeln!(out, "M204 S50");
+        }
         let _ = writeln!(out, "{travel_cmd} Z{:.3} F1200", first_h + z_hop);
         let _ = writeln!(out, "M107");
 
@@ -682,7 +684,7 @@ impl CalibrationPattern {
         emit_retract_dwell_poly(
             &mut out,
             &prime_pts,
-            e_per_mm,
+            e_per_mm * 3.5,
             print_f,
             is_flashforge,
             relative,

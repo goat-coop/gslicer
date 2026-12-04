@@ -46,10 +46,10 @@ fn print_usage() {
     println!("  --adhesion <mode>            Bed adhesion: none, skirt, brim, raft (default: skirt)");
     println!("  --min-contact <mm2>          Min layer-0 contact area for stabilization (default: 64)");
     println!("  --retract <mm>               Retraction length in mm (default: printer/material)");
-    println!("  --retract-speed <mm/s>       Retraction speed in mm/s (default: 75)");
-    println!("  --retract-pause <ms>         Pre-move dwell after retract in ms (default: 200)");
-    println!("  --retract-dwell <ms>         Post-resume dwell delay in ms (default: 200)");
-    println!("  --flow <pct>                 Extrusion flow multiplier % (default: 100, PET-G: 135)");
+    println!("  --retract-speed <mm/s>       Retraction speed in mm/s (default: 25)");
+    println!("  --retract-pause <ms>         Pre-move dwell after retract in ms (default: 0)");
+    println!("  --retract-dwell <ms>         Post-resume dwell delay in ms (default: 0)");
+    println!("  --flow <pct>                 Extrusion flow multiplier % (default: 100)");
     println!("  --z-hop <mm>                 Travel Z-hop lift in mm (default: 0.35)");
     println!("  --material <preset>          Material preset: petg, pla, tpu, abs, asa");
     println!("  --fan <pct>                  Fan speed percent 0-100 after layer 4 (default: 50)");

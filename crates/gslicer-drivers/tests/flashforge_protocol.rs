@@ -249,7 +249,7 @@ fn retract_dwell_test_packages_to_valid_gx() {
         .unwrap();
     let mut settings = SliceSettings::default();
     settings.retract_length = 5.0;
-    settings.retract_speed = 75.0;
+    settings.retract_speed = 25.0;
     let test_profile = CalibrationPattern::retract_dwell_profile(&profile);
     assert_eq!(test_profile.bed_temp, 100);
     let layers = CalibrationPattern::generate_retract_dwell_layers(&test_profile, &settings);
@@ -266,13 +266,13 @@ fn retract_dwell_test_packages_to_valid_gx() {
     let extracted = FlashForge::extract_gx_gcode(&gx).unwrap();
     assert!(!extracted.contains("G0 "));
     assert!(!extracted.contains("E-"));
+    assert!(extracted.contains("M203 X150 Y150 Z20 E30"));
     assert!(extracted.contains("M140 S100 T0"));
     assert!(extracted.contains("Nozzle: 0.40 mm"));
-    assert!(extracted.contains("150% flow"));
-    assert!(extracted.contains("F4500"));
+    assert!(extracted.contains("100% flow"));
+    assert!(extracted.contains("G1 E5.0000 F1500"));
     assert!(extracted.contains("F1500 E"));
     assert!(extracted.contains("F7200"));
-    assert!(extracted.contains("G4 P200"));
-    assert!(extracted.contains("G4 P350"));
-    assert!(extracted.contains("G4 P500"));
+    assert!(extracted.contains("G4 P250"));
+    assert!(extracted.contains("G4 P1500"));
 }

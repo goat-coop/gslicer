@@ -127,10 +127,15 @@ impl FlashForge {
         p.max_bed_temp = 100;
         p.start_gcode = concat!(
             "M118 X{bound_x} Y{bound_y} Z{bound_z} T0\n",
+            "M201 X500 Y500 Z100 E500\n",
+            "M203 X150 Y150 Z20 E30\n",
+            "M204 P500 R500 T500\n",
+            "M205 X8.00 Y8.00 Z0.40 E2.50\n",
             "M140 S{bed_temp} T0\n",
             "M104 S{hotend_temp} T0\n",
             "M104 S0 T1\n",
             "M107\n",
+            "M900 K0.02 T0\n",
             "G90\n",
             "M82\n",
             "G28\n",
