@@ -250,18 +250,24 @@ impl GCodeEmitter {
     /// assert!(!no_purge.contains(";PURGE_LINE"));
     /// let e10 = 10.0 * settings.extrusion_per_mm(0.2, profile.filament_diameter);
     /// assert!(no_purge.contains(&format!("E{e10:.5}")));
-    /// assert!(no_purge.contains(&format!("E{:.5} F1200", settings.retract_length)));
+    /// assert!(no_purge.contains(&format!("E{:.5} F2100", settings.retract_length)));
     /// assert!(no_purge.contains("G92 E0"));
     /// assert!(!no_purge.contains("E-"));
+    /// assert!(!no_purge.contains("G4 "));
     /// let expected_e = 30.0 * settings.extrusion_per_mm(0.2, profile.filament_diameter);
     /// assert!((GCodeEmitter::estimate_filament_mm(&no_purge) - expected_e).abs() < 1.0e-3);
+    ///
+    /// let mut dwell_settings = settings.clone();
+    /// dwell_settings.retract_resume_dwell_ms = 150;
+    /// let dwell_gcode = GCodeEmitter::emit(&[layer.clone()], &profile, &dwell_settings);
+    /// assert!(dwell_gcode.contains("G92 E0\nG4 P150\n"));
     ///
     /// let mut rel_prof = profile.clone();
     /// rel_prof.relative_extrusion = true;
     /// let rel_gcode = GCodeEmitter::emit(&[layer.clone()], &rel_prof, &settings);
     /// assert!(rel_gcode.contains("M83"));
-    /// assert!(rel_gcode.contains("G1 E-0.80000 F1200"));
-    /// assert!(rel_gcode.contains("G1 E0.80000 F1200"));
+    /// assert!(rel_gcode.contains("G1 E-0.80000 F2100"));
+    /// assert!(rel_gcode.contains("G1 E0.80000 F2100"));
     /// assert!((GCodeEmitter::estimate_filament_mm(&rel_gcode) - expected_e).abs() < 1.0e-3);
     ///
     /// let mut ff = PrinterProfile::default();
@@ -552,6 +558,9 @@ impl GCodeEmitter {
                             emit_retract(&mut out, e_pos, retract_f, is_flashforge, &mut last_f);
                             e_pos = 0.0;
                             let _ = writeln!(out, "G92 E0");
+                        }
+                        if settings.retract_resume_dwell_ms > 0 {
+                            let _ = writeln!(out, "G4 P{}", settings.retract_resume_dwell_ms);
                         }
                         retracted = false;
                     }

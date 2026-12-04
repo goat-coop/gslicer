@@ -37,6 +37,9 @@ const LANE_LABELS: [&str; 5] = ["5", "10", "20", "35", "50"];
 const LANE_YS: [f64; 5] = [23.5, 13.0, 2.5, -8.0, -18.5];
 const DIAG_STRIP_YS: [f64; 6] = [25.0, 15.0, 5.0, -5.0, -15.0, -25.0];
 const DIAG_STRIP_LABELS: [&str; 6] = ["1", "2", "3", "4", "5", "6"];
+const RETRACT_DWELL_MS: [u32; 5] = [0, 100, 250, 500, 1000];
+const RETRACT_DWELL_LABELS: [&str; 5] = ["0", "100", "250", "500", "1000"];
+const RETRACT_DWELL_YS: [f64; 5] = [24.0, 12.0, 0.0, -12.0, -24.0];
 
 impl CalibrationPattern {
     /// Generates 4 diagnostic `SliceLayer`s centered on `profile`'s build plate.
@@ -432,6 +435,432 @@ impl CalibrationPattern {
         out.push_str(&profile.format_end_gcode());
         out
     }
+
+    /// Generates a 1-layer preview of the 5-row Retraction & Resume-Dwell calibration pattern.
+    ///
+    /// ```
+    /// use gslicer_core::{CalibrationPattern, OriginMode, PrinterProfile, SliceSettings};
+    /// let mut profile = PrinterProfile::default();
+    /// profile.origin_mode = OriginMode::Center;
+    /// let layers = CalibrationPattern::generate_retract_dwell_layers(&profile, &SliceSettings::default());
+    /// assert_eq!(layers.len(), 1);
+    /// assert!(!layers[0].toolpaths.is_empty());
+    /// ```
+    pub fn generate_retract_dwell_layers(
+        profile: &PrinterProfile,
+        settings: &SliceSettings,
+    ) -> Vec<SliceLayer> {
+        let first_h = if settings.first_layer_height > 0.0 {
+            settings.first_layer_height
+        } else {
+            0.2
+        };
+        let pt = retract_dwell_transform(profile);
+        let mut layer = SliceLayer::new(0, first_h, first_h);
+        let mut cur: Option<Vec2> = None;
+
+        // Bottom prime bar inside the center glue area.
+        append_poly_path(
+            &mut layer.toolpaths,
+            &retract_dwell_prime_points(&pt),
+            MoveKind::Skirt,
+            10.0,
+            &mut cur,
+        );
+
+        for (&y, &label) in RETRACT_DWELL_YS.iter().zip(RETRACT_DWELL_LABELS.iter()) {
+            append_label_numerals(
+                &mut layer.toolpaths,
+                label,
+                Vec2::new(-46.0, y - 2.2),
+                2.2,
+                4.4,
+                &pt,
+                10.0,
+                &mut cur,
+            );
+            append_poly_path(
+                &mut layer.toolpaths,
+                &[
+                    pt(-10.0, y - 0.6),
+                    pt(-30.0, y - 0.6),
+                    pt(-30.0, y),
+                    pt(-10.0, y),
+                ],
+                MoveKind::OuterPerimeter,
+                15.0,
+                &mut cur,
+            );
+            append_poly_path(
+                &mut layer.toolpaths,
+                &[pt(5.0, y), pt(19.0, y)],
+                MoveKind::Perimeter,
+                15.0,
+                &mut cur,
+            );
+            append_poly_path(
+                &mut layer.toolpaths,
+                &[pt(29.0, y), pt(43.0, y)],
+                MoveKind::SolidInfill,
+                15.0,
+                &mut cur,
+            );
+        }
+
+        vec![layer]
+    }
+
+    /// Emits a fast 1-layer, 5-row Retraction & Resume-Dwell calibration test (`0, 100, 250, 500, 1000 ms`).
+    ///
+    /// Each row prints a pressurized lead-in bar (`Bar A`), performs a quick retract + Z-hop + travel +
+    /// quick resume + `G4 P<ms>` dwell across a `15 mm` gap into `Bar B`, then repeats across a `10 mm`
+    /// gap into `Bar C`. Look for zero stringing across the gaps paired with immediate solid `Bar B/C` starts.
+    ///
+    /// ```
+    /// use gslicer_core::{CalibrationPattern, OriginMode, PrinterProfile, SliceSettings};
+    /// let mut profile = PrinterProfile::default();
+    /// profile.origin_mode = OriginMode::Center;
+    /// profile.dialect = "flashforge-gx".into();
+    /// profile.use_g1_for_travel = true;
+    /// let gcode = CalibrationPattern::emit_retract_dwell_test(&profile, &SliceSettings::default());
+    /// assert!(gcode.contains("G4 P100"));
+    /// assert!(gcode.contains("G4 P250"));
+    /// assert!(gcode.contains("G4 P500"));
+    /// assert!(gcode.contains("G4 P1000"));
+    /// assert!(gcode.contains("F2100"));
+    /// assert!(!gcode.contains("E-"));
+    /// ```
+    pub fn emit_retract_dwell_test(profile: &PrinterProfile, settings: &SliceSettings) -> String {
+        let first_h = if settings.first_layer_height > 0.0 {
+            settings.first_layer_height
+        } else {
+            0.2
+        };
+        let retract_len = if settings.retract_length > 0.0 {
+            settings.retract_length
+        } else {
+            2.5
+        };
+        let retract_speed = if settings.retract_speed > 0.0 {
+            settings.retract_speed
+        } else {
+            35.0
+        };
+        let z_hop = if settings.z_hop > 0.0 {
+            settings.z_hop
+        } else {
+            0.35
+        };
+        let travel_speed = settings.travel_speed.max(20.0);
+        let retract_f = (retract_speed * 60.0).round() as i32;
+        let travel_f = (travel_speed * 60.0).round() as i32;
+        let is_flashforge = profile.dialect.eq_ignore_ascii_case("flashforge-gx");
+        let use_g1_travel = profile.use_g1_for_travel || is_flashforge;
+        let travel_cmd = if use_g1_travel { "G1" } else { "G0" };
+        let relative = profile.relative_extrusion;
+        let e_per_mm = settings.extrusion_per_mm(first_h, profile.filament_diameter);
+        let pt = retract_dwell_transform(profile);
+
+        let mut max_abs_x = 0.0_f64;
+        let mut max_abs_y = 0.0_f64;
+        for p in retract_dwell_prime_points(&pt) {
+            max_abs_x = max_abs_x.max(p.x.abs());
+            max_abs_y = max_abs_y.max(p.y.abs());
+        }
+        for &y in &RETRACT_DWELL_YS {
+            for p in [pt(-46.0, y - 2.2), pt(43.0, y + 2.2)] {
+                max_abs_x = max_abs_x.max(p.x.abs());
+                max_abs_y = max_abs_y.max(p.y.abs());
+            }
+        }
+
+        let mut out = String::new();
+        let _ = writeln!(out, "; Generated by GSlicer (Retract & Resume-Dwell Test)");
+        let _ = writeln!(out, "; Layers: 1");
+        let _ = writeln!(out, "; Layer height: {:.3} mm", first_h);
+        let _ = writeln!(
+            out,
+            "; Retract: {:.2} mm @ {:.0} mm/s (F{}) | Resume dwells: 0, 100, 250, 500, 1000 ms",
+            retract_len, retract_speed, retract_f
+        );
+
+        let start_gcode = profile.format_start_gcode_with_bounds_and_exhaust(
+            max_abs_x,
+            max_abs_y,
+            first_h,
+            settings.exhaust_fan_speed,
+        );
+        out.push_str(&start_gcode);
+        if !start_gcode.is_empty() && !start_gcode.ends_with('\n') {
+            out.push('\n');
+        }
+
+        if relative {
+            let _ = writeln!(out, "M83");
+        } else {
+            let _ = writeln!(out, "M82");
+            let _ = writeln!(out, "G92 E0");
+        }
+        let _ = writeln!(out, ";LAYER:0");
+        let _ = writeln!(out, ";Z:{first_h:.3}");
+        let _ = writeln!(out, "{travel_cmd} Z{:.3} F1200", first_h + z_hop);
+        let _ = writeln!(out, "M107");
+
+        let mut e_pos = 0.0_f64;
+        let prime_pts = retract_dwell_prime_points(&pt);
+        let _ = writeln!(out, "{travel_cmd} X{:.3} Y{:.3} F{travel_f}", prime_pts[0].x, prime_pts[0].y);
+        let _ = writeln!(out, "{travel_cmd} Z{first_h:.3} F1200");
+        emit_retract_dwell_poly(
+            &mut out,
+            &prime_pts,
+            e_per_mm,
+            600,
+            is_flashforge,
+            relative,
+            &mut e_pos,
+        );
+
+        for ((&y, &label), &dwell_ms) in RETRACT_DWELL_YS
+            .iter()
+            .zip(RETRACT_DWELL_LABELS.iter())
+            .zip(RETRACT_DWELL_MS.iter())
+        {
+            let _ = writeln!(out, "; Row: label={label} dwell={dwell_ms}ms");
+            let w = 2.2;
+            let h = 4.4;
+            let gap = w * 0.45;
+            for (ci, ch) in label.chars().enumerate() {
+                let ox = -46.0 + (ci as f64) * (w + gap);
+                let oy = y - 2.2;
+                for stroke in numeral_strokes(ch) {
+                    let spts: Vec<Vec2> = stroke.iter().map(|&(u, v)| pt(ox + u * w, oy + v * h)).collect();
+                    if spts.len() >= 2 {
+                        emit_retract_travel_resume_dwell(
+                            &mut out,
+                            spts[0],
+                            first_h,
+                            z_hop,
+                            retract_len,
+                            retract_f,
+                            travel_f,
+                            0,
+                            travel_cmd,
+                            is_flashforge,
+                            relative,
+                            &mut e_pos,
+                        );
+                        emit_retract_dwell_poly(
+                            &mut out,
+                            &spts,
+                            e_per_mm,
+                            600,
+                            is_flashforge,
+                            relative,
+                            &mut e_pos,
+                        );
+                    }
+                }
+            }
+
+            let bar_a = [
+                pt(-10.0, y - 0.6),
+                pt(-30.0, y - 0.6),
+                pt(-30.0, y),
+                pt(-10.0, y),
+            ];
+            emit_retract_travel_resume_dwell(
+                &mut out,
+                bar_a[0],
+                first_h,
+                z_hop,
+                retract_len,
+                retract_f,
+                travel_f,
+                0,
+                travel_cmd,
+                is_flashforge,
+                relative,
+                &mut e_pos,
+            );
+            emit_retract_dwell_poly(
+                &mut out,
+                &bar_a,
+                e_per_mm,
+                900,
+                is_flashforge,
+                relative,
+                &mut e_pos,
+            );
+
+            let bar_b = [pt(5.0, y), pt(19.0, y)];
+            emit_retract_travel_resume_dwell(
+                &mut out,
+                bar_b[0],
+                first_h,
+                z_hop,
+                retract_len,
+                retract_f,
+                travel_f,
+                dwell_ms,
+                travel_cmd,
+                is_flashforge,
+                relative,
+                &mut e_pos,
+            );
+            emit_retract_dwell_poly(
+                &mut out,
+                &bar_b,
+                e_per_mm,
+                900,
+                is_flashforge,
+                relative,
+                &mut e_pos,
+            );
+
+            let bar_c = [pt(29.0, y), pt(43.0, y)];
+            emit_retract_travel_resume_dwell(
+                &mut out,
+                bar_c[0],
+                first_h,
+                z_hop,
+                retract_len,
+                retract_f,
+                travel_f,
+                dwell_ms,
+                travel_cmd,
+                is_flashforge,
+                relative,
+                &mut e_pos,
+            );
+            emit_retract_dwell_poly(
+                &mut out,
+                &bar_c,
+                e_per_mm,
+                900,
+                is_flashforge,
+                relative,
+                &mut e_pos,
+            );
+        }
+
+        emit_diag_retract_move(&mut out, retract_len, retract_f, is_flashforge, relative, &mut e_pos);
+        let _ = writeln!(out, "{travel_cmd} Z{:.3} F1200", first_h + z_hop);
+        out.push_str(&profile.format_end_gcode());
+        out
+    }
+}
+
+fn retract_dwell_transform(profile: &PrinterProfile) -> impl Fn(f64, f64) -> Vec2 {
+    let center = if profile.uses_center_origin() {
+        Vec2::new(0.0, 0.0)
+    } else {
+        Vec2::new(profile.bed_width * 0.5, profile.bed_depth * 0.5)
+    };
+    let scale = ((profile.bed_width - 8.0) / 96.0)
+        .min((profile.bed_depth - 8.0) / 64.0)
+        .min(1.0)
+        .max(0.25);
+    move |lx: f64, ly: f64| Vec2::new(center.x + lx * scale, center.y + ly * scale)
+}
+
+fn retract_dwell_prime_points(pt: &impl Fn(f64, f64) -> Vec2) -> [Vec2; 4] {
+    [
+        pt(-35.0, -30.0),
+        pt(35.0, -30.0),
+        pt(35.0, -29.2),
+        pt(-35.0, -29.2),
+    ]
+}
+
+fn emit_diag_retract_move(
+    out: &mut String,
+    retract_len: f64,
+    retract_f: i32,
+    is_flashforge: bool,
+    relative: bool,
+    e_pos: &mut f64,
+) {
+    if relative {
+        let _ = writeln!(out, "G1 E-{retract_len:.4} F{retract_f}");
+    } else {
+        if *e_pos < retract_len {
+            *e_pos = retract_len;
+            if is_flashforge {
+                let _ = writeln!(out, "G92 E{retract_len:.4}");
+            } else {
+                let _ = writeln!(out, "G92 E{retract_len:.5}");
+            }
+        }
+        *e_pos -= retract_len;
+        if is_flashforge {
+            let _ = writeln!(out, "G1 E{:.4} F{retract_f}", *e_pos);
+        } else {
+            let _ = writeln!(out, "G1 E{:.5} F{retract_f}", *e_pos);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_retract_travel_resume_dwell(
+    out: &mut String,
+    to: Vec2,
+    z: f64,
+    z_hop: f64,
+    retract_len: f64,
+    retract_f: i32,
+    travel_f: i32,
+    dwell_ms: u32,
+    travel_cmd: &str,
+    is_flashforge: bool,
+    relative: bool,
+    e_pos: &mut f64,
+) {
+    emit_diag_retract_move(out, retract_len, retract_f, is_flashforge, relative, e_pos);
+    let _ = writeln!(out, "{travel_cmd} Z{:.3} F1200", z + z_hop);
+    let _ = writeln!(out, "{travel_cmd} X{:.3} Y{:.3} F{travel_f}", to.x, to.y);
+    let _ = writeln!(out, "{travel_cmd} Z{z:.3} F1200");
+    if relative {
+        let _ = writeln!(out, "G1 E{retract_len:.4} F{retract_f}");
+    } else {
+        *e_pos += retract_len;
+        if is_flashforge {
+            let _ = writeln!(out, "G1 E{:.4} F{retract_f}", *e_pos);
+        } else {
+            let _ = writeln!(out, "G1 E{:.5} F{retract_f}", *e_pos);
+        }
+        *e_pos = 0.0;
+        let _ = writeln!(out, "G92 E0");
+    }
+    if dwell_ms > 0 {
+        let _ = writeln!(out, "G4 P{dwell_ms}");
+    }
+}
+
+fn emit_retract_dwell_poly(
+    out: &mut String,
+    pts: &[Vec2],
+    e_per_mm: f64,
+    f: i32,
+    is_flashforge: bool,
+    relative: bool,
+    e_pos: &mut f64,
+) {
+    for w in pts.windows(2) {
+        let de = w[0].distance_to(w[1]) * e_per_mm;
+        if de <= 1.0e-6 {
+            continue;
+        }
+        if relative {
+            let _ = writeln!(out, "G1 X{:.3} Y{:.3} F{f} E{de:.4}", w[1].x, w[1].y);
+        } else {
+            *e_pos += de;
+            if is_flashforge {
+                let _ = writeln!(out, "G1 X{:.3} Y{:.3} F{f} E{:.4}", w[1].x, w[1].y, *e_pos);
+            } else {
+                let _ = writeln!(out, "G1 X{:.3} Y{:.3} E{:.5} F{f}", w[1].x, w[1].y, *e_pos);
+            }
+        }
+    }
 }
 
 fn diagnostic_transform(profile: &PrinterProfile) -> (impl Fn(f64, f64) -> Vec2, f64) {
@@ -601,6 +1030,45 @@ fn append_peel_bars(
     append_poly_path(toolpaths, &pts, MoveKind::SolidInfill, speed, cur);
 }
 
+fn numeral_strokes(ch: char) -> &'static [&'static [(f64, f64)]] {
+    match ch {
+        '0' => &[&[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0), (0.0, 0.0)]],
+        '1' => &[&[(0.5, 0.0), (0.5, 1.0)]],
+        '2' => &[&[(0.0, 1.0), (1.0, 1.0), (1.0, 0.5), (0.0, 0.5), (0.0, 0.0), (1.0, 0.0)]],
+        '3' => &[
+            &[(0.0, 1.0), (1.0, 1.0), (1.0, 0.0), (0.0, 0.0)],
+            &[(0.0, 0.5), (1.0, 0.5)],
+        ],
+        '4' => &[
+            &[(0.0, 1.0), (0.0, 0.5), (1.0, 0.5)],
+            &[(1.0, 1.0), (1.0, 0.0)],
+        ],
+        '5' => &[&[(1.0, 1.0), (0.0, 1.0), (0.0, 0.5), (1.0, 0.5), (1.0, 0.0), (0.0, 0.0)]],
+        '6' => &[&[
+            (1.0, 1.0),
+            (0.0, 1.0),
+            (0.0, 0.0),
+            (1.0, 0.0),
+            (1.0, 0.5),
+            (0.0, 0.5),
+        ]],
+        '7' => &[&[(0.0, 1.0), (1.0, 1.0), (1.0, 0.0)]],
+        '8' => &[
+            &[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0), (0.0, 0.0)],
+            &[(0.0, 0.5), (1.0, 0.5)],
+        ],
+        '9' => &[&[
+            (0.0, 0.0),
+            (1.0, 0.0),
+            (1.0, 1.0),
+            (0.0, 1.0),
+            (0.0, 0.5),
+            (1.0, 0.5),
+        ]],
+        _ => &[],
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn append_label_numerals(
     toolpaths: &mut Vec<ToolpathSegment>,
@@ -616,30 +1084,7 @@ fn append_label_numerals(
     for (ci, ch) in text.chars().enumerate() {
         let ox = origin.x + (ci as f64) * (w + gap);
         let oy = origin.y;
-        let strokes: &[&[(f64, f64)]] = match ch {
-            '0' => &[&[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0), (0.0, 0.0)]],
-            '1' => &[&[(0.5, 0.0), (0.5, 1.0)]],
-            '2' => &[&[(0.0, 1.0), (1.0, 1.0), (1.0, 0.5), (0.0, 0.5), (0.0, 0.0), (1.0, 0.0)]],
-            '3' => &[
-                &[(0.0, 1.0), (1.0, 1.0), (1.0, 0.0), (0.0, 0.0)],
-                &[(0.0, 0.5), (1.0, 0.5)],
-            ],
-            '4' => &[
-                &[(0.0, 1.0), (0.0, 0.5), (1.0, 0.5)],
-                &[(1.0, 1.0), (1.0, 0.0)],
-            ],
-            '5' => &[&[(1.0, 1.0), (0.0, 1.0), (0.0, 0.5), (1.0, 0.5), (1.0, 0.0), (0.0, 0.0)]],
-            '6' => &[&[
-                (1.0, 1.0),
-                (0.0, 1.0),
-                (0.0, 0.0),
-                (1.0, 0.0),
-                (1.0, 0.5),
-                (0.0, 0.5),
-            ]],
-            _ => &[],
-        };
-        for stroke in strokes {
+        for stroke in numeral_strokes(ch) {
             let pts: Vec<Vec2> = stroke
                 .iter()
                 .map(|&(u, v)| pt(ox + u * w, oy + v * h))

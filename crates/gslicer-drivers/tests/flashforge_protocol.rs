@@ -234,3 +234,34 @@ fn extruder_diagnostic_packages_to_valid_gx() {
     assert!(extracted.contains("; Strip 1:"));
     assert!(extracted.contains("; Strip 6:"));
 }
+
+#[test]
+fn retract_dwell_test_packages_to_valid_gx() {
+    let reg = DriverRegistry::with_builtin_drivers();
+    let profile = reg
+        .create_profile(
+            "flashforge-adventurer-3-lite",
+            "ff-lab",
+            "Lab Adv3",
+            "192.168.1.50",
+            8899,
+        )
+        .unwrap();
+    let mut settings = SliceSettings::default();
+    settings.retract_length = 2.0;
+    settings.retract_speed = 35.0;
+    let layers = CalibrationPattern::generate_retract_dwell_layers(&profile, &settings);
+    let gcode = CalibrationPattern::emit_retract_dwell_test(&profile, &settings);
+    let mut diag_settings = settings;
+    diag_settings.adhesion_type = AdhesionType::None;
+    let gx = reg
+        .package_payload(&layers, &gcode, &profile, &diag_settings, None)
+        .unwrap();
+    assert!(gx.len() > FlashForge::GX_GCODE_OFFSET);
+    assert_eq!(&gx[..12], b"xgcode 1.0\n\0");
+    let extracted = FlashForge::extract_gx_gcode(&gx).unwrap();
+    assert!(!extracted.contains("G0 "));
+    assert!(!extracted.contains("E-"));
+    assert!(extracted.contains("F2100"));
+    assert!(extracted.contains("G4 P1000"));
+}

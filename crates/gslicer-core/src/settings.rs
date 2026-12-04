@@ -457,6 +457,8 @@ impl PrinterProfile {
 /// assert_eq!(s.outer_perimeter_speed, 22.0);
 /// assert_eq!(s.first_layer_speed, 5.0);
 /// assert_eq!(s.travel_speed, 80.0);
+/// assert_eq!(s.retract_speed, 35.0);
+/// assert_eq!(s.retract_resume_dwell_ms, 0);
 /// assert!((s.retract_min_travel - 1.5).abs() < 1.0e-9);
 /// assert!((s.retract_min_extrusion - 0.25).abs() < 1.0e-9);
 /// assert!((s.z_hop - 0.35).abs() < 1.0e-9);
@@ -496,6 +498,7 @@ pub struct SliceSettings {
     pub extrusion_width: f64,
     pub retract_length: f64,
     pub retract_speed: f64,
+    pub retract_resume_dwell_ms: u32,
     pub retract_min_travel: f64,
     pub retract_min_extrusion: f64,
     pub z_hop: f64,
@@ -534,7 +537,8 @@ impl Default for SliceSettings {
             exhaust_fan_speed: 0,
             extrusion_width: 0.42,
             retract_length: 0.8,
-            retract_speed: 20.0,
+            retract_speed: 35.0,
+            retract_resume_dwell_ms: 0,
             retract_min_travel: 1.5,
             retract_min_extrusion: 0.25,
             z_hop: 0.35,
@@ -629,6 +633,7 @@ impl SliceSettings {
             || !self.retract_length.is_finite()
             || self.retract_length < 0.0
             || self.retract_speed <= 0.0
+            || self.retract_resume_dwell_ms > 5000
             || !self.retract_min_travel.is_finite()
             || self.retract_min_travel < 0.0
             || !self.retract_min_extrusion.is_finite()

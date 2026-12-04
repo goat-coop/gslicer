@@ -17,6 +17,7 @@ fn print_usage() {
     println!("  gslicer-cli --list-drivers");
     println!("  gslicer-cli --calibration-test [-o <output.gcode|output.gx>] [options]");
     println!("  gslicer-cli --extruder-test [-o <output.gcode|output.gx>] [options]");
+    println!("  gslicer-cli --retract-test [-o <output.gcode|output.gx>] [options]");
     println!("  gslicer-cli --slice <input.stl> [-o <output.gcode|output.gx>] [options]");
     println!();
     println!("Options:");
@@ -25,6 +26,7 @@ fn print_usage() {
     println!("  --list-drivers               List built-in printer drivers and models");
     println!("  --calibration-test           Generate 4-layer speed/E-step/retract/raft test");
     println!("  --extruder-test              Generate 1-layer 6-strip zero-retract extruder diagnostic");
+    println!("  --retract-test               Generate 1-layer 5-row retract & resume-dwell test");
     println!("  --slice <input.stl>          Slice STL file");
     println!("  -o <output>                  Output path");
     println!("  --printer <model>            Printer model ID (default: reprap-generic)");
@@ -44,7 +46,8 @@ fn print_usage() {
     println!("  --adhesion <mode>            Bed adhesion: none, skirt, brim, raft (default: skirt)");
     println!("  --min-contact <mm2>          Min layer-0 contact area for stabilization (default: 64)");
     println!("  --retract <mm>               Retraction length in mm (default: printer/material)");
-    println!("  --retract-speed <mm/s>       Retraction speed in mm/s (default: 20)");
+    println!("  --retract-speed <mm/s>       Retraction speed in mm/s (default: 35)");
+    println!("  --retract-dwell <ms>         Post-resume dwell delay in ms (default: 0)");
     println!("  --z-hop <mm>                 Travel Z-hop lift in mm (default: 0.35)");
     println!("  --material <preset>          Material preset: petg, pla, tpu, abs, asa");
     println!("  --fan <pct>                  Fan speed percent 0-100 after layer 4 (default: 50)");
@@ -72,6 +75,7 @@ fn run(args: &[String]) -> Result<(), String> {
     let mut min_contact_override: Option<f64> = None;
     let mut retract_override: Option<f64> = None;
     let mut retract_speed_override: Option<f64> = None;
+    let mut retract_dwell_override: Option<u32> = None;
     let mut rot_x_deg: f64 = 0.0;
     let mut rot_y_deg: f64 = 0.0;
     let mut rot_z_deg: f64 = 0.0;
@@ -80,6 +84,7 @@ fn run(args: &[String]) -> Result<(), String> {
     let mut list_drivers = false;
     let mut calibration_test = false;
     let mut extruder_test = false;
+    let mut retract_test = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -100,6 +105,9 @@ fn run(args: &[String]) -> Result<(), String> {
             }
             "--extruder-test" => {
                 extruder_test = true;
+            }
+            "--retract-test" => {
+                retract_test = true;
             }
             "--slice" => {
                 i += 1;
@@ -244,6 +252,14 @@ fn run(args: &[String]) -> Result<(), String> {
                         .map_err(|_| format!("Invalid --retract-speed: {raw}"))?,
                 );
             }
+            "--retract-dwell" => {
+                i += 1;
+                let raw = args.get(i).ok_or("Missing value for --retract-dwell")?;
+                retract_dwell_override = Some(
+                    raw.parse()
+                        .map_err(|_| format!("Invalid --retract-dwell: {raw}"))?,
+                );
+            }
             "--z-hop" => {
                 i += 1;
                 let raw = args.get(i).ok_or("Missing value for --z-hop")?;
@@ -279,7 +295,7 @@ fn run(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
 
-    if !calibration_test && !extruder_test && slice_input.is_none() {
+    if !calibration_test && !extruder_test && !retract_test && slice_input.is_none() {
         print_usage();
         return Ok(());
     }
@@ -320,9 +336,32 @@ fn run(args: &[String]) -> Result<(), String> {
     if let Some(rs) = retract_speed_override {
         settings.retract_speed = rs;
     }
+    if let Some(rd) = retract_dwell_override {
+        settings.retract_resume_dwell_ms = rd;
+    }
 
     if !settings.validate() {
         return Err("Invalid slice settings".into());
+    }
+
+    if retract_test {
+        let layers = CalibrationPattern::generate_retract_dwell_layers(&profile, &settings);
+        let gcode = CalibrationPattern::emit_retract_dwell_test(&profile, &settings);
+        let mut diag_settings = settings.clone();
+        diag_settings.adhesion_type = AdhesionType::None;
+        let payload = registry
+            .package_payload(&layers, &gcode, &profile, &diag_settings, None)
+            .map_err(|e| e.to_string())?;
+        let out =
+            output_path.unwrap_or_else(|| format!("retract_dwell_test{}", profile.file_extension()));
+        fs::write(&out, &payload).map_err(|e| format!("Failed to write '{out}': {e}"))?;
+        println!(
+            "Generated 5-row retract & dwell test -> {} ({} bytes, {:.1} mm E)",
+            out,
+            payload.len(),
+            GCodeEmitter::estimate_filament_mm(&gcode)
+        );
+        return Ok(());
     }
 
     if extruder_test {

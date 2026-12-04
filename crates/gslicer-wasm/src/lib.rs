@@ -239,6 +239,29 @@ impl WasmRuntime {
     ) -> Result<PackageJobResult, String> {
         let layers = CalibrationPattern::generate_extruder_diagnostic_layers(profile, settings);
         let gcode = CalibrationPattern::emit_extruder_diagnostic(profile, settings);
+        self.package_diagnostic_layers(layers, gcode, profile, settings, "extruder_test", 65)
+    }
+
+    /// Generates and packages the 5-row Retraction & Resume-Dwell (`0/100/250/500/1000 ms`) test directly.
+    pub fn load_retract_test(
+        &mut self,
+        profile: &PrinterProfile,
+        settings: &SliceSettings,
+    ) -> Result<PackageJobResult, String> {
+        let layers = CalibrationPattern::generate_retract_dwell_layers(profile, settings);
+        let gcode = CalibrationPattern::emit_retract_dwell_test(profile, settings);
+        self.package_diagnostic_layers(layers, gcode, profile, settings, "retract_dwell_test", 90)
+    }
+
+    fn package_diagnostic_layers(
+        &mut self,
+        layers: Vec<SliceLayer>,
+        gcode: String,
+        profile: &PrinterProfile,
+        settings: &SliceSettings,
+        stem: &str,
+        print_time_sec: u32,
+    ) -> Result<PackageJobResult, String> {
         self.base_mesh = None;
         self.mesh = None;
         self.slice_job = None;
@@ -250,15 +273,14 @@ impl WasmRuntime {
         diag_settings.fan_speed_percent = 0;
 
         let filament_mm = GCodeEmitter::estimate_filament_mm(&gcode);
-        let print_time_sec = 65;
         let payload = self
             .registry
             .package_payload(&self.layers, &gcode, profile, &diag_settings, None)
             .map_err(|e| e.to_string())?;
         let filename = if let Some(drv) = self.registry.find_driver_for_profile(profile) {
-            drv.sanitize_remote_filename("extruder_test", profile)
+            drv.sanitize_remote_filename(stem, profile)
         } else {
-            format!("extruder_test{}", profile.file_extension())
+            format!("{stem}{}", profile.file_extension())
         };
         let byte_length = payload.len();
         self.last_binary = payload.clone();

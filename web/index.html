@@ -21,7 +21,7 @@
             </label>
             <button id="btn-demo-cube" class="btn btn-secondary" type="button">Demo Cube</button>
             <button id="btn-calib-test" class="btn btn-secondary" type="button" title="Generate a fast 4-layer speed, micro-extrusion, retraction &amp; raft-gap test print">Calib Test</button>
-            <button id="btn-extruder-test" class="btn btn-secondary" type="button" title="Generate a 65-second zero-retraction 6-strip extruder motor diagnostic test">Extruder Test</button>
+            <button id="btn-retract-test" class="btn btn-secondary" type="button" title="Generate a 1-layer Retract &amp; Resume-Dwell calibration print (0/100/250/500/1000 ms)">Retract Test</button>
             <button id="btn-slice" class="btn btn-primary" type="button" disabled>Slice</button>
             <button id="btn-download" class="btn btn-secondary" type="button" disabled>Download</button>
             <button id="btn-upload-print" class="btn btn-accent" type="button" disabled>Upload &amp; Print</button>
@@ -255,7 +255,11 @@
                     </label>
                     <label class="setting-field">
                         <span>Retract Speed (mm/s)</span>
-                        <input id="set-retract-speed" type="number" step="5" min="5" max="60" value="20">
+                        <input id="set-retract-speed" type="number" step="5" min="5" max="80" value="35">
+                    </label>
+                    <label class="setting-field">
+                        <span>Resume Dwell (ms)</span>
+                        <input id="set-retract-dwell" type="number" step="50" min="0" max="2000" value="0" title="Short pause (G4 P<ms>) after resuming from retraction to let melt-zone pressure rebuild">
                     </label>
                 </div>
             </section>
