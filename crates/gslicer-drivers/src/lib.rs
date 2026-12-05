@@ -1,6 +1,7 @@
 //! Built-in printer drivers and sans-I/O protocol sessions (compiled to native and WASM).
 
 pub mod creality;
+pub mod elegoo;
 pub mod flashforge;
 pub mod reprap;
 
@@ -11,6 +12,7 @@ use gslicer_core::{
 };
 
 pub use creality::CrealityDriver;
+pub use elegoo::ElegooDriver;
 pub use flashforge::{FlashForge, FlashForgeDriver, FlashForgeOp, FlashForgeSession, GxMetadata};
 pub use reprap::RepRapDriver;
 
@@ -24,6 +26,7 @@ pub use reprap::RepRapDriver;
 /// assert!(reg.find_driver_for_model("flashforge-adventurer-3-lite").is_some());
 /// assert!(reg.find_driver_for_model("reprap-generic").is_some());
 /// assert!(reg.find_driver_for_model("creality-k1").is_some());
+/// assert!(reg.find_driver_for_model("elegoo-neptune-4").is_some());
 /// ```
 #[derive(Clone, Default)]
 pub struct DriverRegistry {
@@ -31,7 +34,7 @@ pub struct DriverRegistry {
 }
 
 impl DriverRegistry {
-    /// Creates a registry populated with all built-in drivers (`reprap`, `flashforge`, `creality`).
+    /// Creates a registry populated with all built-in drivers (`reprap`, `flashforge`, `creality`, `elegoo`).
     pub fn with_builtin_drivers() -> Self {
         let mut reg = Self {
             drivers: Vec::new(),
@@ -39,6 +42,7 @@ impl DriverRegistry {
         reg.register(Arc::new(RepRapDriver));
         reg.register(Arc::new(FlashForgeDriver));
         reg.register(Arc::new(CrealityDriver));
+        reg.register(Arc::new(ElegooDriver));
         reg
     }
 
