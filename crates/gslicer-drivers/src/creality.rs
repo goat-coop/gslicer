@@ -10,6 +10,7 @@
 //!   the macro run with defaults and silently skip heating, so the doctests pin the exact names.
 //! - [`Family::KlipperInline`]: Ender-3 V3 KE has no vendor macro; the whole sequence is inline.
 //! - [`Family::Marlin2`]: Ender-3 V3 SE, inline Marlin 2 start/end.
+//! - [`Family::MarlinLegacy`]: Ender-3, Ender-5/6, CR-10 and S1 family, inline Marlin start/end.
 //!
 //! Network upload (Moonraker on port 7125) is not implemented yet: `supports_network()` is false
 //! and profiles use transport `"none"`. See section 6 of `AGENTS.Creality.md`.
@@ -25,6 +26,9 @@ pub enum Family {
     KlipperInline,
     /// Marlin 2, 32-bit (Ender-3 V3 SE).
     Marlin2,
+    /// Legacy Marlin 1.x/2.x, 8-bit and early 32-bit (Ender-3, Ender-5, CR-10, Ender-6, S1).
+    /// Everything is inline: no macros, no default bed leveling, prime lines along the left edge.
+    MarlinLegacy,
 }
 
 /// One Creality model: bed size, family and motion/retraction defaults.
@@ -132,6 +136,90 @@ pub const MODELS: &[CrealityModel] = &[
         max_hotend_temp: 260,
         max_bed_temp: 100,
     },
+    CrealityModel {
+        model_id: "creality-ender-3",
+        display_name: "Creality Ender-3",
+        description: "220x220x250 mm, Marlin, Bowden",
+        family: Family::MarlinLegacy,
+        bed_x: 220.0,
+        bed_y: 220.0,
+        bed_z: 250.0,
+        retract: 5.0,
+        max_hotend_temp: 260,
+        max_bed_temp: 100,
+    },
+    CrealityModel {
+        model_id: "creality-ender-3-v2",
+        display_name: "Creality Ender-3 V2",
+        description: "220x220x250 mm, Marlin, Bowden",
+        family: Family::MarlinLegacy,
+        bed_x: 220.0,
+        bed_y: 220.0,
+        bed_z: 250.0,
+        retract: 5.0,
+        max_hotend_temp: 260,
+        max_bed_temp: 100,
+    },
+    CrealityModel {
+        model_id: "creality-ender-3-s1",
+        display_name: "Creality Ender-3 S1",
+        description: "220x220x270 mm, Marlin, direct drive",
+        family: Family::MarlinLegacy,
+        bed_x: 220.0,
+        bed_y: 220.0,
+        bed_z: 270.0,
+        retract: 1.2,
+        max_hotend_temp: 260,
+        max_bed_temp: 100,
+    },
+    CrealityModel {
+        model_id: "creality-ender-5",
+        display_name: "Creality Ender-5",
+        description: "220x220x300 mm, Marlin, Bowden",
+        family: Family::MarlinLegacy,
+        bed_x: 220.0,
+        bed_y: 220.0,
+        bed_z: 300.0,
+        retract: 5.0,
+        max_hotend_temp: 260,
+        max_bed_temp: 100,
+    },
+    CrealityModel {
+        model_id: "creality-ender-6",
+        display_name: "Creality Ender-6",
+        description: "250x250x400 mm, Marlin, Bowden",
+        family: Family::MarlinLegacy,
+        bed_x: 250.0,
+        bed_y: 250.0,
+        bed_z: 400.0,
+        retract: 5.0,
+        max_hotend_temp: 260,
+        max_bed_temp: 100,
+    },
+    CrealityModel {
+        model_id: "creality-cr-10-v2",
+        display_name: "Creality CR-10 V2",
+        description: "300x300x400 mm, Marlin, Bowden",
+        family: Family::MarlinLegacy,
+        bed_x: 300.0,
+        bed_y: 300.0,
+        bed_z: 400.0,
+        retract: 5.0,
+        max_hotend_temp: 260,
+        max_bed_temp: 100,
+    },
+    CrealityModel {
+        model_id: "creality-cr-10-v3",
+        display_name: "Creality CR-10 V3",
+        description: "300x300x400 mm, Marlin, direct drive",
+        family: Family::MarlinLegacy,
+        bed_x: 300.0,
+        bed_y: 300.0,
+        bed_z: 400.0,
+        retract: 1.2,
+        max_hotend_temp: 260,
+        max_bed_temp: 100,
+    },
 ];
 
 /// Returns the model record for `model_id` (case-insensitive).
@@ -197,6 +285,27 @@ impl Family {
                 "G1 Y30 F1500.0 E15\n",
                 "G92 E0\n",
             ),
+            // Orca and PrusaSlicer agree on this sequence. The low nozzle temp and the 10 s wait
+            // avoid oozing while homing. Prime lines at X2.0 and X2.3 run along the left edge.
+            Family::MarlinLegacy => concat!(
+                "G90\n",
+                "M140 S{bed_temp}\n",
+                "M104 S150\n",
+                "G4 S10\n",
+                "G28\n",
+                "G1 Z50 F240\n",
+                "G1 X2 Y10 F3000\n",
+                "M104 S{hotend_temp}\n",
+                "M190 S{bed_temp}\n",
+                "M109 S{hotend_temp}\n",
+                "G1 Z0.28 F240\n",
+                "G92 E0\n",
+                "G1 Y140 E10 F1500\n",
+                "G1 X2.3 F5000\n",
+                "G92 E0\n",
+                "G1 Y10 E10 F1200\n",
+                "G92 E0\n",
+            ),
             Family::Marlin2 => concat!(
                 "M220 S100\n",
                 "M221 S100\n",
@@ -244,6 +353,18 @@ impl Family {
                 "M140 S0\n",
                 "M84 X Y E\n",
             ),
+            // Z stays powered (`M84 X Y E`). On moving-bed printers the Z raise moves the bed away.
+            Family::MarlinLegacy => concat!(
+                "G91\n",
+                "G1 E-2 F2700\n",
+                "G1 Z10 F600\n",
+                "G90\n",
+                "G1 X5 Y{bed_depth} F3000\n",
+                "M140 S0\n",
+                "M104 S0\n",
+                "M107\n",
+                "M84 X Y E\n",
+            ),
             Family::Marlin2 => concat!(
                 "G91\n",
                 "G1 E-2 F2700\n",
@@ -264,6 +385,7 @@ impl Family {
     pub fn dialect(self) -> &'static str {
         match self {
             Family::Marlin2 => "marlin2",
+            Family::MarlinLegacy => "marlin",
             _ => "klipper",
         }
     }
@@ -274,6 +396,9 @@ impl Family {
 /// ```
 /// use gslicer_core::PrinterDriver;
 /// use gslicer_drivers::CrealityDriver;
+/// let e3 = CrealityDriver.create_profile("creality-ender-3", "", "", "", 0).unwrap();
+/// assert_eq!(e3.dialect, "marlin");
+/// assert!(e3.format_start_gcode().contains("M109 S220"));
 /// let drv = CrealityDriver;
 /// assert_eq!(drv.driver_id(), "creality");
 /// assert!(drv.supports_model("creality-k1"));
@@ -306,7 +431,7 @@ impl PrinterDriver for CrealityDriver {
         MODELS
             .iter()
             .map(|m| {
-                let port = if m.family == Family::Marlin2 {
+                let port = if matches!(m.family, Family::Marlin2 | Family::MarlinLegacy) {
                     0
                 } else {
                     MOONRAKER_PORT
