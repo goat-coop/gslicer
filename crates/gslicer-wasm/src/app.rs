@@ -1538,12 +1538,19 @@ impl FrontendApp {
         preset.effective_fan_percent(binary_fan)
     }
 
+    fn preset_temperatures(&self, preset: &MaterialPreset) -> (i32, i32) {
+        self.active_profile.as_ref().map_or((preset.hotend_temp, preset.bed_temp), |p| {
+            (preset.hotend_temp.min(p.max_hotend_temp), preset.bed_temp.min(p.max_bed_temp))
+        })
+    }
+
     fn apply_material_preset(&mut self, host: &mut impl FrontendHost, id: &str) {
         let Some(preset) = MaterialPreset::find(id) else {
             return;
         };
-        host.dom_set_value("set-hotend-temp", &preset.hotend_temp.to_string());
-        host.dom_set_value("set-bed-temp", &preset.bed_temp.to_string());
+        let (hotend, bed) = self.preset_temperatures(preset);
+        host.dom_set_value("set-hotend-temp", &hotend.to_string());
+        host.dom_set_value("set-bed-temp", &bed.to_string());
         host.dom_set_value("set-print-speed", &preset.print_speed.to_string());
         host.dom_set_value(
             "set-first-layer-speed",
@@ -1598,8 +1605,7 @@ impl FrontendApp {
             .map_or(0.8, |p| p.default_retract_length);
         let expected_retract = preset.effective_retract_length(default_retract);
 
-        let matches = hotend == preset.hotend_temp
-            && bed == preset.bed_temp
+        let matches = (hotend, bed) == self.preset_temperatures(preset)
             && (print_speed - preset.print_speed).abs() < 1.0e-3
             && (first_speed - preset.first_layer_speed).abs() < 1.0e-3
             && (travel_speed - preset.travel_speed).abs() < 1.0e-3
@@ -1617,10 +1623,12 @@ impl FrontendApp {
         for m in &self.models {
             let _ = write!(
                 html,
-                "<option value=\"{}\">{} — {}</option>",
+                "<option value=\"{}\" title=\"{}\">{} — {}{}</option>",
                 escape_html(&m.model_id),
+                escape_html(&m.description),
                 escape_html(&m.manufacturer),
-                escape_html(&m.display_name)
+                escape_html(&m.display_name),
+                if m.description.contains("preview only") { " (preview only)" } else { "" }
             );
         }
         host.dom_set_html("add-model", &html);
@@ -1973,7 +1981,7 @@ impl FrontendApp {
             fan_speed_percent,
             fan_disable_layers: 4,
             exhaust_fan_speed: self.selected_exhaust_fan_speed,
-            extrusion_width: 0.42,
+            extrusion_width: self.active_profile.as_ref().map_or(0.42, |p| p.nozzle_diameter * 1.05),
             flow_multiplier,
             retract_length,
             retract_speed,

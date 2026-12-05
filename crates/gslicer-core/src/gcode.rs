@@ -116,7 +116,7 @@ impl GCodeEmitter {
         profile: &PrinterProfile,
         settings: &SliceSettings,
     ) -> Option<[Vec2; 6]> {
-        if !settings.purge_line || profile.bed_width < 20.0 || profile.bed_depth < 20.0 {
+        if !settings.purge_line || !profile.allow_edge_purge || profile.bed_width < 20.0 || profile.bed_depth < 20.0 {
             return None;
         }
         let (min_x, max_x, min_y, max_y) = if profile.uses_center_origin() {
@@ -387,8 +387,9 @@ impl GCodeEmitter {
         let use_g1_travel = profile.use_g1_for_travel || is_flashforge;
         let travel_cmd = if use_g1_travel { "G1" } else { "G0" };
 
-        let mut cur_x = 0.0_f64;
-        let mut cur_y = 0.0_f64;
+        // Startup macros can leave the head anywhere, including on an offset bed.
+        let mut cur_x = f64::NAN;
+        let mut cur_y = f64::NAN;
         let mut prev_extrude_start: Option<Vec2> = None;
         let mut e_residual = 0.0_f64;
         let mut e_since_retract = 0.0_f64;
@@ -572,7 +573,7 @@ impl GCodeEmitter {
                     cur_x = s.end.x;
                     cur_y = s.end.y;
                 } else {
-                    if (cur_x - s.start.x).abs() > 1.0e-4 || (cur_y - s.start.y).abs() > 1.0e-4 {
+                    if !Vec2::new(cur_x, cur_y).approx_eq(s.start, 1.0e-4) {
                         emit_travel(&mut out, s.start, layer_travel_f, travel_cmd, is_flashforge, &mut last_f);
                         cur_x = s.start.x;
                         cur_y = s.start.y;

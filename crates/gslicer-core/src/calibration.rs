@@ -530,7 +530,7 @@ impl CalibrationPattern {
         p.bed_temp = if p.max_bed_temp > 0 {
             p.bed_temp.max(100).min(p.max_bed_temp)
         } else {
-            p.bed_temp.max(100)
+            0
         };
         p
     }

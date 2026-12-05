@@ -1,5 +1,6 @@
 //! Built-in printer drivers and sans-I/O protocol sessions (compiled to native and WASM).
 
+mod catalog;
 pub mod creality;
 pub mod elegoo;
 pub mod flashforge;
@@ -29,7 +30,9 @@ pub use reprap::RepRapDriver;
 /// assert!(reg.find_driver_for_model("reprap-generic").is_some());
 /// assert!(reg.find_driver_for_model("creality-k1").is_some());
 /// assert!(reg.find_driver_for_model("elegoo-neptune-4").is_some());
-/// assert!(reg.find_driver_for_model("prusa-mk4s").is_some());
+/// let p = reg.create_profile("anker-m5c", "", "", "", 0).unwrap();
+/// assert_eq!((p.bed_width, p.bed_height), (220.0, 250.0));
+/// assert!(p.validate());
 /// ```
 #[derive(Clone, Default)]
 pub struct DriverRegistry {
@@ -37,7 +40,7 @@ pub struct DriverRegistry {
 }
 
 impl DriverRegistry {
-    /// Creates a registry populated with all built-in drivers (`reprap`, `flashforge`, `creality`, `elegoo`, `prusa`).
+    /// Creates a registry populated with all built-in drivers.
     pub fn with_builtin_drivers() -> Self {
         let mut reg = Self {
             drivers: Vec::new(),
@@ -47,6 +50,7 @@ impl DriverRegistry {
         reg.register(Arc::new(CrealityDriver));
         reg.register(Arc::new(ElegooDriver));
         reg.register(Arc::new(PrusaDriver));
+        reg.register(Arc::new(catalog::CatalogDriver));
         reg
     }
 

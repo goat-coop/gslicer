@@ -57,6 +57,42 @@ const END: &str = "M400\nM83\nG1 E-0.8 F1800\nM104 S0\nM140 S0\nM107\nM84 X Y E\
 
 const MODELS: &[Model] = &[
     Model {
+        id: "prusa-mk2s",
+        name: "Original Prusa i3 MK2S",
+        firmware_model: "MK2S",
+        volume: [250.0, 210.0, 200.0],
+        retract: 0.8,
+        temperature_limits: [300, 120],
+        start: I3_START,
+    },
+    Model {
+        id: "prusa-mk2.5",
+        name: "Original Prusa i3 MK2.5",
+        firmware_model: "MK2.5",
+        volume: [250.0, 210.0, 200.0],
+        retract: 0.8,
+        temperature_limits: [300, 120],
+        start: I3_START,
+    },
+    Model {
+        id: "prusa-mk2.5s",
+        name: "Original Prusa i3 MK2.5S",
+        firmware_model: "MK2.5S",
+        volume: [250.0, 210.0, 200.0],
+        retract: 0.8,
+        temperature_limits: [300, 120],
+        start: I3_START,
+    },
+    Model {
+        id: "prusa-mk3",
+        name: "Original Prusa i3 MK3",
+        firmware_model: "MK3",
+        volume: [250.0, 210.0, 210.0],
+        retract: 0.8,
+        temperature_limits: [300, 120],
+        start: I3_START,
+    },
+    Model {
         id: "prusa-mk3s",
         name: "Original Prusa i3 MK3S / MK3S+",
         firmware_model: "MK3S",

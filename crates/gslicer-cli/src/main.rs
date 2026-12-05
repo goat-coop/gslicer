@@ -307,7 +307,8 @@ fn run(args: &[String]) -> Result<(), String> {
         for d in registry.drivers() {
             println!("{} ({}) v{}", d.driver_id(), d.display_name(), d.version());
             for m in d.supported_models() {
-                println!("  - {}: {}", m.model_id, m.display_name);
+                let note = if m.description.contains("preview only") { " (preview only)" } else { "" };
+                println!("  - {}: {}{note}", m.model_id, m.display_name);
             }
         }
         return Ok(());
@@ -322,6 +323,7 @@ fn run(args: &[String]) -> Result<(), String> {
         .create_profile(&printer_model, &printer_model, &printer_model, "", 0)
         .map_err(|e| e.to_string())?;
 
+    settings.extrusion_width = profile.nozzle_diameter * 1.05;
     if let Some(mat) = material_name {
         let preset = MaterialPreset::find(&mat)
             .ok_or_else(|| format!("Unknown material preset '{mat}'"))?;

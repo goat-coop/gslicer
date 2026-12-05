@@ -23,6 +23,7 @@ version = "1.0.0"
 dependencies = [
  "gslicer-core",
  "serde",
+ "serde_json",
 ]
 
 [[package]]

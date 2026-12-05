@@ -212,6 +212,8 @@ pub struct PrinterProfile {
     pub use_g1_for_travel: bool,
     pub relative_extrusion: bool,
     pub binary_fan: bool,
+    /// Bed-edge priming is available on machines with a clear rectangular perimeter.
+    pub allow_edge_purge: bool,
     pub default_retract_length: f64,
     /// Minimum cumulative extrusion (`mm`) required before emitting an `E` step; sub-step remainders carry across moves.
     pub min_extrusion_step: f64,
@@ -244,6 +246,7 @@ impl Default for PrinterProfile {
             use_g1_for_travel: false,
             relative_extrusion: false,
             binary_fan: false,
+            allow_edge_purge: true,
             default_retract_length: 0.8,
             min_extrusion_step: 0.0,
             dialect: "reprap".into(),
