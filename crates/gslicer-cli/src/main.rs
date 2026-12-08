@@ -33,6 +33,9 @@ fn print_usage() {
     println!("  --layer-height <mm>          Layer height in mm (default: 0.2)");
     println!("  --infill <pct>               Infill percent 0-100 (default: 20)");
     println!("  --perimeters <n>             Perimeter count >= 1 (default: 2)");
+    println!("  --solid-layers <n>           Top and bottom solid layers (default: 3)");
+    println!("  --top-layers <n>             Top solid layers (default: 3)");
+    println!("  --bottom-layers <n>          Bottom solid layers (default: 3)");
     println!("  --rotate-x <deg>             Rotate mesh around X axis before slicing");
     println!("  --rotate-y <deg>             Rotate mesh around Y axis before slicing");
     println!("  --rotate-z <deg>             Rotate mesh around Z axis before slicing");
@@ -142,6 +145,29 @@ fn run(args: &[String]) -> Result<(), String> {
                 let raw = args.get(i).ok_or("Missing value for --perimeters")?;
                 settings.perimeters =
                     raw.parse().map_err(|_| format!("Invalid perimeters: {raw}"))?;
+            }
+            "--solid-layers" => {
+                i += 1;
+                let raw = args.get(i).ok_or("Missing value for --solid-layers")?;
+                let n: usize = raw
+                    .parse()
+                    .map_err(|_| format!("Invalid --solid-layers: {raw}"))?;
+                settings.bottom_solid_layers = n;
+                settings.top_solid_layers = n;
+            }
+            "--top-layers" => {
+                i += 1;
+                let raw = args.get(i).ok_or("Missing value for --top-layers")?;
+                settings.top_solid_layers = raw
+                    .parse()
+                    .map_err(|_| format!("Invalid --top-layers: {raw}"))?;
+            }
+            "--bottom-layers" => {
+                i += 1;
+                let raw = args.get(i).ok_or("Missing value for --bottom-layers")?;
+                settings.bottom_solid_layers = raw
+                    .parse()
+                    .map_err(|_| format!("Invalid --bottom-layers: {raw}"))?;
             }
             "--support" => {
                 i += 1;

@@ -1978,3 +1978,216 @@ fn high_perimeter_count_never_bleeds_hole_past_outer_wall() {
         }
     }
 }
+
+fn push_axis_quad_z(
+    tris: &mut Vec<gslicer_core::Triangle>,
+    x0: f64,
+    x1: f64,
+    y0: f64,
+    y1: f64,
+    z: f64,
+    up: bool,
+) {
+    use gslicer_core::{Triangle, Vec3};
+    let a = Vec3::new(x0, y0, z);
+    let b = Vec3::new(x1, y0, z);
+    let c = Vec3::new(x1, y1, z);
+    let d = Vec3::new(x0, y1, z);
+    if up {
+        tris.push(Triangle::new(a, b, c));
+        tris.push(Triangle::new(a, c, d));
+    } else {
+        tris.push(Triangle::new(a, c, b));
+        tris.push(Triangle::new(a, d, c));
+    }
+}
+
+fn push_rect_walls(
+    tris: &mut Vec<gslicer_core::Triangle>,
+    x0: f64,
+    x1: f64,
+    y0: f64,
+    y1: f64,
+    z0: f64,
+    z1: f64,
+    outward: bool,
+) {
+    use gslicer_core::{Triangle, Vec3};
+    let corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)];
+    for i in 0..4 {
+        let (ax, ay) = corners[i];
+        let (bx, by) = corners[(i + 1) % 4];
+        let p00 = Vec3::new(ax, ay, z0);
+        let p10 = Vec3::new(bx, by, z0);
+        let p11 = Vec3::new(bx, by, z1);
+        let p01 = Vec3::new(ax, ay, z1);
+        if outward {
+            tris.push(Triangle::new(p00, p10, p11));
+            tris.push(Triangle::new(p00, p11, p01));
+        } else {
+            tris.push(Triangle::new(p00, p11, p10));
+            tris.push(Triangle::new(p00, p01, p11));
+        }
+    }
+}
+
+#[test]
+fn close_holes_preserve_outer_perimeters_and_clip_cleanly() {
+    // 40x16x2 mm plate with two close holes at X=[-4..-1] and X=[1..4], Y=[-3..3].
+    // With perimeters=4, each hole expands outward 1.47 mm across X=0, overlapping each other.
+    use gslicer_core::Mesh;
+    let mut tris = Vec::new();
+    let rects = [
+        (-20.0, 20.0, -8.0, -3.0),
+        (-20.0, 20.0, 3.0, 8.0),
+        (-20.0, -4.0, -3.0, 3.0),
+        (-1.0, 1.0, -3.0, 3.0),
+        (4.0, 20.0, -3.0, 3.0),
+    ];
+    for &(x0, x1, y0, y1) in &rects {
+        push_axis_quad_z(&mut tris, x0, x1, y0, y1, 0.0, false);
+        push_axis_quad_z(&mut tris, x0, x1, y0, y1, 2.0, true);
+    }
+    push_rect_walls(&mut tris, -20.0, 20.0, -8.0, 8.0, 0.0, 2.0, true);
+    push_rect_walls(&mut tris, -4.0, -1.0, -3.0, 3.0, 0.0, 2.0, false);
+    push_rect_walls(&mut tris, 1.0, 4.0, -3.0, 3.0, 0.0, 2.0, false);
+
+    let mut mesh = Mesh::new("two_close_holes");
+    mesh.triangles = tris;
+    let mut settings = SliceSettings::default();
+    settings.perimeters = 4;
+    settings.bottom_solid_layers = 3;
+    settings.top_solid_layers = 3;
+    settings.layer_height = 0.5;
+    settings.first_layer_height = 0.5;
+    settings.adhesion_type = AdhesionType::None;
+
+    let layers = Slicer::slice_mesh(&mesh, &settings);
+    let layer0 = &layers[0];
+
+    // All 4 outer walls must cross y=0 on the far right edge (x > 16).
+    let mut right_wall_crossings = 0usize;
+    for tp in &layer0.toolpaths {
+        if !matches!(tp.kind, MoveKind::Perimeter | MoveKind::OuterPerimeter) {
+            continue;
+        }
+        let mid_x = 0.5 * (tp.start.x + tp.end.x);
+        if mid_x > 16.0 && (tp.start.y * tp.end.y <= 0.0) && (tp.start.y - tp.end.y).abs() > 1.0e-5 {
+            right_wall_crossings += 1;
+        }
+    }
+    assert_eq!(
+        right_wall_crossings, 4,
+        "Expected all 4 outer perimeter walls along clear far edge, got {right_wall_crossings}"
+    );
+
+    let strictly_in_hole = |p: gslicer_core::Vec2| {
+        (p.x > -3.95 && p.x < -1.05 && p.y.abs() < 2.95)
+            || (p.x > 1.05 && p.x < 3.95 && p.y.abs() < 2.95)
+    };
+    for tp in &layer0.toolpaths {
+        if matches!(
+            tp.kind,
+            MoveKind::Perimeter | MoveKind::OuterPerimeter | MoveKind::SolidInfill | MoveKind::Infill
+        ) {
+            let mid = gslicer_core::Vec2::new(
+                0.5 * (tp.start.x + tp.end.x),
+                0.5 * (tp.start.y + tp.end.y),
+            );
+            assert!(
+                !strictly_in_hole(tp.start) && !strictly_in_hole(tp.end) && !strictly_in_hole(mid),
+                "Segment {:?} entered hole cavity: {:?} -> {:?}",
+                tp.kind,
+                tp.start,
+                tp.end
+            );
+        }
+    }
+}
+
+#[test]
+fn nested_island_inside_hole_keeps_perimeters_and_infill() {
+    use gslicer_core::Mesh;
+    let mut tris = Vec::new();
+    let frame_rects = [
+        (-15.0, 15.0, -15.0, -10.0),
+        (-15.0, 15.0, 10.0, 15.0),
+        (-15.0, -10.0, -10.0, 10.0),
+        (10.0, 15.0, -10.0, 10.0),
+        (-4.0, 4.0, -4.0, 4.0),
+    ];
+    for &(x0, x1, y0, y1) in &frame_rects {
+        push_axis_quad_z(&mut tris, x0, x1, y0, y1, 0.0, false);
+        push_axis_quad_z(&mut tris, x0, x1, y0, y1, 2.0, true);
+    }
+    push_rect_walls(&mut tris, -15.0, 15.0, -15.0, 15.0, 0.0, 2.0, true);
+    push_rect_walls(&mut tris, -10.0, 10.0, -10.0, 10.0, 0.0, 2.0, false);
+    push_rect_walls(&mut tris, -4.0, 4.0, -4.0, 4.0, 0.0, 2.0, true);
+
+    let mut mesh = Mesh::new("nested_island");
+    mesh.triangles = tris;
+    let mut settings = SliceSettings::default();
+    settings.perimeters = 2;
+    settings.bottom_solid_layers = 2;
+    settings.top_solid_layers = 2;
+    settings.layer_height = 0.5;
+    settings.first_layer_height = 0.5;
+    settings.adhesion_type = AdhesionType::None;
+
+    let layers = Slicer::slice_mesh(&mesh, &settings);
+    let layer0 = &layers[0];
+    let island_perims = layer0
+        .perimeters
+        .iter()
+        .filter(|lp| lp.points.iter().all(|p| p.x.abs() < 4.5 && p.y.abs() < 4.5))
+        .count();
+    assert_eq!(island_perims, 2, "Expected 2 perimeter loops on depth-2 island");
+
+    let island_infill = layer0
+        .infill
+        .iter()
+        .filter(|seg| {
+            let mx = 0.5 * (seg.a.x + seg.b.x);
+            let my = 0.5 * (seg.a.y + seg.b.y);
+            mx.abs() < 4.0 && my.abs() < 4.0
+        })
+        .count();
+    assert!(island_infill > 4, "Expected solid infill inside depth-2 island, got {island_infill}");
+
+    for seg in &layer0.infill {
+        let mx = 0.5 * (seg.a.x + seg.b.x);
+        let my = 0.5 * (seg.a.y + seg.b.y);
+        let in_moat = mx.abs() < 9.5 && my.abs() < 9.5 && (mx.abs() > 4.5 || my.abs() > 4.5);
+        assert!(!in_moat, "Infill crossed air moat around depth-2 island: {seg:?}");
+    }
+}
+
+#[test]
+fn solid_infill_chains_adjacent_passes_without_travel() {
+    let cube = StlParser::build_unit_cube(20.0);
+    let mut settings = SliceSettings::default();
+    settings.layer_height = 0.2;
+    settings.first_layer_height = 0.2;
+    settings.bottom_solid_layers = 3;
+    settings.perimeters = 2;
+    settings.adhesion_type = AdhesionType::None;
+
+    let layers = Slicer::slice_mesh(&cube, &settings);
+    let layer0 = &layers[0];
+    let solid_segs = layer0
+        .toolpaths
+        .iter()
+        .filter(|tp| tp.kind == MoveKind::SolidInfill)
+        .count();
+    let infill_travels = layer0
+        .toolpaths
+        .iter()
+        .skip_while(|tp| tp.kind != MoveKind::SolidInfill)
+        .filter(|tp| tp.kind == MoveKind::Travel)
+        .count();
+    assert!(solid_segs > 30, "Expected dense layer-0 solid infill, got {solid_segs}");
+    assert!(
+        infill_travels <= 4,
+        "Expected continuous solid turnaround connectors with <= 4 travels, got {infill_travels}"
+    );
+}

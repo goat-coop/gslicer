@@ -1363,13 +1363,13 @@ impl Slicer {
             .map(|c| Self::simplify_contour(&c, 0.025))
             .collect();
 
-        let is_hole: Vec<bool> = (0..layer.contours.len())
+        let depths: Vec<usize> = (0..layer.contours.len())
             .map(|i| {
                 if !layer.contours[i].closed {
-                    return false;
+                    return 0;
                 }
                 let Some(&pt) = layer.contours[i].points.first() else {
-                    return false;
+                    return 0;
                 };
                 let mut nesting = 0usize;
                 for (j, other) in layer.contours.iter().enumerate() {
@@ -1377,84 +1377,120 @@ impl Slicer {
                         nesting += 1;
                     }
                 }
-                nesting % 2 == 1
+                nesting
             })
             .collect();
+        let is_hole: Vec<bool> = depths.iter().map(|&d| d % 2 == 1).collect();
 
         let mut perim_k0: Vec<Vec<Polyline2D>> = Vec::with_capacity(layer.contours.len());
         for (idx_c, contour) in layer.contours.iter().enumerate() {
             let hole = is_hole[idx_c];
-            let mut loops = offset_contour_directed_multi(contour, 0.5 * settings.extrusion_width, hole);
+            let mut loops =
+                offset_contour_directed_multi(contour, 0.5 * settings.extrusion_width, hole);
             if loops.is_empty() {
                 loops.push(contour.clone());
             }
             perim_k0.push(loops);
         }
 
-        let holes: Vec<&Polyline2D> = layer
-            .contours
-            .iter()
-            .enumerate()
-            .filter_map(|(i, c)| (is_hole[i] && c.closed).then_some(c))
-            .collect();
-        let outers: Vec<&Polyline2D> = layer
-            .contours
-            .iter()
-            .enumerate()
-            .filter_map(|(i, c)| (!is_hole[i] && c.closed).then_some(c))
-            .collect();
-        let hole_k0: Vec<&Polyline2D> = perim_k0
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| is_hole[*i])
-            .flat_map(|(_, loops)| loops.iter().filter(|lp| lp.closed))
-            .collect();
-        let outer_k0: Vec<&Polyline2D> = perim_k0
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| !is_hole[*i])
-            .flat_map(|(_, loops)| loops.iter().filter(|lp| lp.closed))
-            .collect();
-
-        let mut infill_bounds = Vec::new();
         let mut is_outer_perim = Vec::new();
-        for (idx_c, contour) in layer.contours.iter().enumerate() {
-            let hole = is_hole[idx_c];
-            let mut last_valid = perim_k0[idx_c].clone();
-            if settings.perimeters > 0 {
-                for lp in &last_valid {
+        let mut last_unclipped = perim_k0.clone();
+        let mut outer_alive = vec![true; layer.contours.len()];
+        if settings.perimeters > 0 {
+            for loops in &perim_k0 {
+                for lp in loops {
                     layer.perimeters.push(lp.clone());
                     is_outer_perim.push(true);
                 }
             }
-            for k in 1..settings.perimeters {
-                let offset_dist = (0.5 + k as f64) * settings.extrusion_width;
-                let mut loops = offset_contour_directed_multi(contour, offset_dist, hole);
+        }
+
+        let clip_min_len = settings.extrusion_width * 0.5;
+        for k in 1..settings.perimeters {
+            let offset_dist = (0.5 + k as f64) * settings.extrusion_width;
+            let mut raw_k: Vec<Vec<Polyline2D>> = Vec::with_capacity(layer.contours.len());
+            for (idx_c, contour) in layer.contours.iter().enumerate() {
+                let hole = is_hole[idx_c];
                 if hole {
-                    loops.retain(|lp| {
-                        loop_points_and_mids_all(lp, |p| {
-                            outers.iter().any(|o| point_in_contour(p, o))
-                                && outer_k0.iter().any(|o| point_in_contour(p, o))
-                        })
-                    });
+                    raw_k.push(offset_contour_directed_multi(contour, offset_dist, true));
+                } else if outer_alive[idx_c] {
+                    let loops = offset_contour_directed_multi(contour, offset_dist, false);
+                    if loops.is_empty() {
+                        outer_alive[idx_c] = false;
+                    }
+                    raw_k.push(loops);
                 } else {
-                    loops.retain(|lp| {
-                        loop_points_and_mids_all(lp, |p| {
-                            holes.iter().all(|h| !point_in_contour(p, h))
-                                && hole_k0.iter().all(|h| !point_in_contour(p, h))
-                        })
-                    });
+                    raw_k.push(Vec::new());
                 }
-                if loops.is_empty() {
-                    break;
-                }
-                for lp in &loops {
-                    layer.perimeters.push(lp.clone());
-                    is_outer_perim.push(false);
-                }
-                last_valid = loops;
             }
-            infill_bounds.extend(last_valid);
+
+            for idx_c in 0..layer.contours.len() {
+                if raw_k[idx_c].is_empty() {
+                    continue;
+                }
+                let d = depths[idx_c];
+                if d % 2 == 0 {
+                    let mut child_holes: Vec<&Polyline2D> = Vec::new();
+                    for (j, depth_j) in depths.iter().enumerate() {
+                        if *depth_j == d + 1 {
+                            child_holes.extend(raw_k[j].iter().filter(|lp| lp.closed));
+                            child_holes.extend(perim_k0[j].iter().filter(|lp| lp.closed));
+                            if layer.contours[j].closed {
+                                child_holes.push(&layer.contours[j]);
+                            }
+                        }
+                    }
+                    for lp in &raw_k[idx_c] {
+                        let clipped =
+                            clip_loop_against_polygons(lp, &child_holes, clip_min_len, |p| {
+                                child_holes.iter().all(|h| !point_in_contour(p, h))
+                            });
+                        for cp in clipped {
+                            layer.perimeters.push(cp);
+                            is_outer_perim.push(false);
+                        }
+                    }
+                } else {
+                    let mut parent_outers_k: Vec<&Polyline2D> = Vec::new();
+                    let mut parent_outers_k0: Vec<&Polyline2D> = Vec::new();
+                    let mut sibling_holes: Vec<&Polyline2D> = Vec::new();
+                    for (j, depth_j) in depths.iter().enumerate() {
+                        if *depth_j == d - 1 {
+                            parent_outers_k.extend(raw_k[j].iter().filter(|lp| lp.closed));
+                            parent_outers_k0.extend(perim_k0[j].iter().filter(|lp| lp.closed));
+                        } else if j != idx_c && *depth_j == d {
+                            sibling_holes.extend(raw_k[j].iter().filter(|lp| lp.closed));
+                            sibling_holes.extend(perim_k0[j].iter().filter(|lp| lp.closed));
+                            if layer.contours[j].closed {
+                                sibling_holes.push(&layer.contours[j]);
+                            }
+                        }
+                    }
+                    if parent_outers_k.is_empty() {
+                        continue;
+                    }
+                    let mut clip_polys = Vec::with_capacity(
+                        parent_outers_k.len() + parent_outers_k0.len() + sibling_holes.len(),
+                    );
+                    clip_polys.extend(parent_outers_k.iter().copied());
+                    clip_polys.extend(parent_outers_k0.iter().copied());
+                    clip_polys.extend(sibling_holes.iter().copied());
+
+                    for lp in &raw_k[idx_c] {
+                        let clipped =
+                            clip_loop_against_polygons(lp, &clip_polys, clip_min_len, |p| {
+                                parent_outers_k.iter().any(|o| point_in_contour(p, o))
+                                    && parent_outers_k0.iter().any(|o| point_in_contour(p, o))
+                                    && sibling_holes.iter().all(|h| !point_in_contour(p, h))
+                            });
+                        for cp in clipped {
+                            layer.perimeters.push(cp);
+                            is_outer_perim.push(false);
+                        }
+                    }
+                }
+                last_unclipped[idx_c] = raw_k[idx_c].clone();
+            }
         }
 
         let is_bottom_solid = model_index < settings.bottom_solid_layers;
@@ -1464,20 +1500,38 @@ impl Slicer {
             && model_index >= model_total_layers.saturating_sub(settings.top_solid_layers);
         let is_solid_layer = is_bottom_solid || is_top_solid;
 
-        let targets = if layer.perimeters.is_empty() {
-            &layer.contours
+        let infill_bounds_layered: Vec<(Polyline2D, usize)> = if layer.perimeters.is_empty() {
+            layer
+                .contours
+                .iter()
+                .enumerate()
+                .map(|(i, c)| (c.clone(), depths[i]))
+                .collect()
         } else {
-            &infill_bounds
+            last_unclipped
+                .iter()
+                .enumerate()
+                .flat_map(|(i, loops)| {
+                    let depth = depths[i];
+                    loops.iter().map(move |lp| (lp.clone(), depth))
+                })
+                .collect()
+        };
+        let solid_spacing = if model_index == 0 {
+            settings.extrusion_width * 0.90
+        } else {
+            settings.extrusion_width * 0.95
         };
         let angle = if model_index % 2 == 0 { 45.0 } else { 135.0 };
         let solid_start = if is_solid_layer {
-            layer.infill = Self::generate_rectilinear_infill(targets, settings.extrusion_width, angle);
+            layer.infill =
+                generate_rectilinear_infill_layered(&infill_bounds_layered, solid_spacing, angle);
             0
         } else if !neighbor_slices.is_empty() {
-            let (mut sparse, solid) = Self::generate_rectilinear_infill_and_skins(
-                targets,
+            let (mut sparse, solid) = generate_rectilinear_infill_and_skins_layered(
+                &infill_bounds_layered,
                 neighbor_slices,
-                settings.extrusion_width,
+                solid_spacing,
                 settings.infill_spacing(),
                 angle,
             );
@@ -1486,8 +1540,11 @@ impl Slicer {
             layer.infill = sparse;
             split
         } else if settings.infill_percent > 0 {
-            layer.infill =
-                Self::generate_rectilinear_infill(targets, settings.infill_spacing(), angle);
+            layer.infill = generate_rectilinear_infill_layered(
+                &infill_bounds_layered,
+                settings.infill_spacing(),
+                angle,
+            );
             layer.infill.len()
         } else {
             0
@@ -1569,7 +1626,13 @@ impl Slicer {
             };
         }
 
-        build_layer_toolpaths(&mut layer, &is_outer_perim, solid_start);
+        build_layer_toolpaths(
+            &mut layer,
+            &is_outer_perim,
+            solid_start,
+            solid_spacing * 1.75,
+            &depths,
+        );
         layer
     }
 }
@@ -2385,6 +2448,492 @@ fn crossings_to_intervals(sorted_crossings: &[f64]) -> Vec<(f64, f64)> {
     ivs
 }
 
+fn union_intervals(intervals: &mut Vec<(f64, f64)>) -> Vec<(f64, f64)> {
+    if intervals.is_empty() {
+        return Vec::new();
+    }
+    intervals.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut merged: Vec<(f64, f64)> = Vec::with_capacity(intervals.len());
+    for &(start, end) in intervals.iter() {
+        if end - start <= 1.0e-5 {
+            continue;
+        }
+        if let Some(last) = merged.last_mut() {
+            if start <= last.1 + 1.0e-6 {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        merged.push((start, end));
+    }
+    merged
+}
+
+struct RotatedDepthPoly {
+    depth: usize,
+    edges: Vec<(Vec2, Vec2)>,
+    min_y: f64,
+    max_y: f64,
+}
+
+fn prepare_rotated_depth_polys(
+    contours: &[(Polyline2D, usize)],
+    cos_a: f64,
+    sin_a: f64,
+) -> (Vec<RotatedDepthPoly>, usize, f64, f64) {
+    let mut polys = Vec::new();
+    let mut max_depth = 0usize;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+
+    for (poly, depth) in contours {
+        if !poly.closed || poly.points.len() < 3 {
+            continue;
+        }
+        max_depth = max_depth.max(*depth);
+        let mut p_min_y = f64::INFINITY;
+        let mut p_max_y = f64::NEG_INFINITY;
+        let rpoly: Vec<Vec2> = poly
+            .points
+            .iter()
+            .map(|&p| {
+                let rp = rotate_vec2(p, cos_a, -sin_a);
+                min_y = min_y.min(rp.y);
+                max_y = max_y.max(rp.y);
+                p_min_y = p_min_y.min(rp.y);
+                p_max_y = p_max_y.max(rp.y);
+                rp
+            })
+            .collect();
+        let edges = (0..rpoly.len())
+            .map(|i| (rpoly[i], rpoly[(i + 1) % rpoly.len()]))
+            .collect();
+        polys.push(RotatedDepthPoly {
+            depth: *depth,
+            edges,
+            min_y: p_min_y,
+            max_y: p_max_y,
+        });
+    }
+
+    (polys, max_depth, min_y, max_y)
+}
+
+fn collect_layered_scanline_intervals(
+    polys: &[RotatedDepthPoly],
+    max_depth: usize,
+    scan_y0: f64,
+    spacing: f64,
+    num_scans: usize,
+) -> Vec<Vec<(f64, f64)>> {
+    let mut rows = vec![Vec::new(); num_scans];
+    if num_scans == 0 || spacing <= 0.0 || polys.is_empty() {
+        return rows;
+    }
+
+    let mut per_depth_rows: Vec<Vec<Vec<(f64, f64)>>> = (0..=max_depth)
+        .map(|_| vec![Vec::new(); num_scans])
+        .collect();
+    let mut crossings = Vec::new();
+
+    for poly in polys {
+        if poly.max_y - poly.min_y <= 1.0e-12 {
+            continue;
+        }
+        let k_start =
+            (((poly.min_y - scan_y0) / spacing).floor().max(0.0) as usize).saturating_sub(1);
+        let k_end =
+            ((((poly.max_y - scan_y0) / spacing).ceil().max(0.0) as usize) + 1).min(num_scans - 1);
+        for k in k_start..=k_end {
+            let y = scan_y0 + (k as f64) * spacing;
+            crossings.clear();
+            for &(p0, p1) in &poly.edges {
+                if (p0.y <= y && p1.y > y) || (p1.y <= y && p0.y > y) {
+                    let dy = p1.y - p0.y;
+                    crossings.push(p0.x + ((y - p0.y) / dy) * (p1.x - p0.x));
+                }
+            }
+            if crossings.len() >= 2 {
+                crossings.sort_by(|a, b| a.total_cmp(b));
+                per_depth_rows[poly.depth][k].extend(crossings_to_intervals(&crossings));
+            }
+        }
+    }
+
+    for (k, row_out) in rows.iter_mut().enumerate() {
+        let mut active: Vec<(f64, f64)> = Vec::new();
+        for (d, depth_rows) in per_depth_rows.iter_mut().enumerate() {
+            if depth_rows[k].is_empty() {
+                continue;
+            }
+            let merged = union_intervals(&mut depth_rows[k]);
+            if merged.is_empty() {
+                continue;
+            }
+            if d % 2 == 0 {
+                if active.is_empty() {
+                    active = merged;
+                } else {
+                    active.extend(merged);
+                    active = union_intervals(&mut active);
+                }
+            } else if !active.is_empty() {
+                active = subtract_intervals(&active, &merged);
+            }
+        }
+        *row_out = active;
+    }
+    rows
+}
+
+fn generate_rectilinear_infill_layered(
+    contours: &[(Polyline2D, usize)],
+    spacing: f64,
+    angle_deg: f64,
+) -> Vec<Segment2D> {
+    let mut result = Vec::new();
+    if spacing <= 0.0 || contours.is_empty() {
+        return result;
+    }
+    let rad = angle_deg * PI / 180.0;
+    let cos_a = rad.cos();
+    let sin_a = rad.sin();
+    let (polys, max_depth, min_y, max_y) = prepare_rotated_depth_polys(contours, cos_a, sin_a);
+    if polys.is_empty() || !min_y.is_finite() || !max_y.is_finite() {
+        return result;
+    }
+    let y0 = min_y + spacing * 0.5;
+    if y0 >= max_y {
+        return result;
+    }
+    let num_scans = (((max_y - y0) / spacing).ceil() as usize).max(1);
+    let rows = collect_layered_scanline_intervals(&polys, max_depth, y0, spacing, num_scans);
+    for (k, ivs) in rows.iter().enumerate() {
+        let scan_y = y0 + (k as f64) * spacing;
+        if scan_y >= max_y {
+            break;
+        }
+        for &(x0, x1) in ivs {
+            if x1 - x0 > 1.0e-4 {
+                let a = rotate_vec2(Vec2::new(x0, scan_y), cos_a, sin_a);
+                let b = rotate_vec2(Vec2::new(x1, scan_y), cos_a, sin_a);
+                result.push(Segment2D::new(a, b));
+            }
+        }
+    }
+    result
+}
+
+fn generate_rectilinear_infill_and_skins_layered(
+    contours: &[(Polyline2D, usize)],
+    neighbor_slices: &[&[Segment2D]],
+    solid_spacing: f64,
+    sparse_spacing: f64,
+    angle_deg: f64,
+) -> (Vec<Segment2D>, Vec<Segment2D>) {
+    if contours.is_empty() || solid_spacing <= 0.0 {
+        return (Vec::new(), Vec::new());
+    }
+    if sparse_spacing > 0.0 && sparse_spacing <= solid_spacing + 1.0e-6 {
+        return (
+            Vec::new(),
+            generate_rectilinear_infill_layered(contours, solid_spacing, angle_deg),
+        );
+    }
+    if neighbor_slices.is_empty() {
+        return if sparse_spacing > 0.0 {
+            (
+                generate_rectilinear_infill_layered(contours, sparse_spacing, angle_deg),
+                Vec::new(),
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
+    }
+
+    let rad = angle_deg * PI / 180.0;
+    let cos_a = rad.cos();
+    let sin_a = rad.sin();
+    let (polys, max_depth, min_y, max_y) = prepare_rotated_depth_polys(contours, cos_a, sin_a);
+    if polys.is_empty() || !min_y.is_finite() || !max_y.is_finite() {
+        return (Vec::new(), Vec::new());
+    }
+
+    let rotated_neighbors: Vec<Vec<(Vec2, Vec2)>> = neighbor_slices
+        .iter()
+        .map(|segs| {
+            segs.iter()
+                .map(|s| {
+                    (
+                        rotate_vec2(s.a, cos_a, -sin_a),
+                        rotate_vec2(s.b, cos_a, -sin_a),
+                    )
+                })
+                .collect()
+        })
+        .collect();
+
+    let mut skin_segs = Vec::new();
+    let y0_solid = min_y + solid_spacing * 0.5;
+    if y0_solid < max_y {
+        let num_solid = (((max_y - y0_solid) / solid_spacing).ceil() as usize).max(1);
+        let layer_rows = collect_layered_scanline_intervals(
+            &polys,
+            max_depth,
+            y0_solid,
+            solid_spacing,
+            num_solid,
+        );
+        let nbr_rows: Vec<Vec<Vec<f64>>> = rotated_neighbors
+            .iter()
+            .map(|edges| collect_scanline_crossings(edges, y0_solid, solid_spacing, num_solid))
+            .collect();
+
+        for (k, layer_ivs) in layer_rows.iter().enumerate() {
+            let scan_y = y0_solid + (k as f64) * solid_spacing;
+            if scan_y >= max_y {
+                break;
+            }
+            if layer_ivs.is_empty() {
+                continue;
+            }
+            let skin = split_scanline_skin(layer_ivs, &nbr_rows, k, solid_spacing);
+            for (x0, x1) in skin {
+                if x1 - x0 > 1.0e-4 {
+                    let a = rotate_vec2(Vec2::new(x0, scan_y), cos_a, sin_a);
+                    let b = rotate_vec2(Vec2::new(x1, scan_y), cos_a, sin_a);
+                    skin_segs.push(Segment2D::new(a, b));
+                }
+            }
+        }
+    }
+
+    let mut sparse_segs = Vec::new();
+    if sparse_spacing > 0.0 {
+        let y0_sparse = min_y + sparse_spacing * 0.5;
+        if y0_sparse < max_y {
+            let num_sparse = (((max_y - y0_sparse) / sparse_spacing).ceil() as usize).max(1);
+            let layer_rows = collect_layered_scanline_intervals(
+                &polys,
+                max_depth,
+                y0_sparse,
+                sparse_spacing,
+                num_sparse,
+            );
+            let nbr_rows: Vec<Vec<Vec<f64>>> = rotated_neighbors
+                .iter()
+                .map(|edges| collect_scanline_crossings(edges, y0_sparse, sparse_spacing, num_sparse))
+                .collect();
+
+            for (k, layer_ivs) in layer_rows.iter().enumerate() {
+                let scan_y = y0_sparse + (k as f64) * sparse_spacing;
+                if scan_y >= max_y {
+                    break;
+                }
+                if layer_ivs.is_empty() {
+                    continue;
+                }
+                let skin = split_scanline_skin(layer_ivs, &nbr_rows, k, solid_spacing);
+                let sparse_ivs = subtract_intervals(layer_ivs, &skin);
+                for (x0, x1) in sparse_ivs {
+                    if x1 - x0 > 1.0e-4 {
+                        let a = rotate_vec2(Vec2::new(x0, scan_y), cos_a, sin_a);
+                        let b = rotate_vec2(Vec2::new(x1, scan_y), cos_a, sin_a);
+                        sparse_segs.push(Segment2D::new(a, b));
+                    }
+                }
+            }
+        }
+    }
+
+    (sparse_segs, skin_segs)
+}
+
+fn poly_aabb(poly: &Polyline2D) -> Option<(f64, f64, f64, f64)> {
+    if !poly.closed || poly.points.len() < 3 {
+        return None;
+    }
+    let mut x0 = f64::INFINITY;
+    let mut x1 = f64::NEG_INFINITY;
+    let mut y0 = f64::INFINITY;
+    let mut y1 = f64::NEG_INFINITY;
+    for &p in &poly.points {
+        x0 = x0.min(p.x);
+        x1 = x1.max(p.x);
+        y0 = y0.min(p.y);
+        y1 = y1.max(p.y);
+    }
+    Some((x0, x1, y0, y1))
+}
+
+/// Clips a closed perimeter loop against boundary polygons, keeping only sub-chains matching `keep`.
+fn clip_loop_against_polygons(
+    poly: &Polyline2D,
+    clip_polys: &[&Polyline2D],
+    min_len: f64,
+    keep: impl Fn(Vec2) -> bool,
+) -> Vec<Polyline2D> {
+    let n = poly.points.len();
+    if !poly.closed || n < 3 {
+        return Vec::new();
+    }
+
+    let clip_aabbs: Vec<(&Polyline2D, f64, f64, f64, f64)> = clip_polys
+        .iter()
+        .filter_map(|&cp| poly_aabb(cp).map(|(x0, x1, y0, y1)| (cp, x0, x1, y0, y1)))
+        .collect();
+
+    if loop_points_and_mids_all(poly, &keep) {
+        let mut intersects = false;
+        'outer: for i in 0..n {
+            let a = poly.points[i];
+            let b = poly.points[(i + 1) % n];
+            let ex0 = a.x.min(b.x) - 1.0e-6;
+            let ex1 = a.x.max(b.x) + 1.0e-6;
+            let ey0 = a.y.min(b.y) - 1.0e-6;
+            let ey1 = a.y.max(b.y) + 1.0e-6;
+            for &(cp, cx0, cx1, cy0, cy1) in &clip_aabbs {
+                if ex1 < cx0 || ex0 > cx1 || ey1 < cy0 || ey0 > cy1 {
+                    continue;
+                }
+                let m = cp.points.len();
+                for j in 0..m {
+                    if segment_intersection_params(a, b, cp.points[j], cp.points[(j + 1) % m]).is_some()
+                    {
+                        intersects = true;
+                        break 'outer;
+                    }
+                }
+            }
+        }
+        if !intersects {
+            return vec![poly.clone()];
+        }
+    }
+
+    let mut kept_segs: Vec<(Vec2, Vec2)> = Vec::new();
+    let mut ts: Vec<f64> = Vec::new();
+    for i in 0..n {
+        let a = poly.points[i];
+        let b = poly.points[(i + 1) % n];
+        if a.distance_to(b) <= 1.0e-7 {
+            continue;
+        }
+        ts.clear();
+        ts.push(0.0);
+        ts.push(1.0);
+        let ex0 = a.x.min(b.x) - 1.0e-6;
+        let ex1 = a.x.max(b.x) + 1.0e-6;
+        let ey0 = a.y.min(b.y) - 1.0e-6;
+        let ey1 = a.y.max(b.y) + 1.0e-6;
+        for &(cp, cx0, cx1, cy0, cy1) in &clip_aabbs {
+            if ex1 < cx0 || ex0 > cx1 || ey1 < cy0 || ey0 > cy1 {
+                continue;
+            }
+            let m = cp.points.len();
+            for j in 0..m {
+                if let Some((t, _)) =
+                    segment_intersection_params(a, b, cp.points[j], cp.points[(j + 1) % m])
+                {
+                    ts.push(t);
+                }
+            }
+        }
+        ts.sort_by(|x, y| x.total_cmp(y));
+        ts.dedup_by(|x, y| (*x - *y).abs() <= 1.0e-7);
+
+        let d = b.sub(a);
+        for w in ts.windows(2) {
+            if w[1] - w[0] <= 1.0e-7 {
+                continue;
+            }
+            let p0 = a.add(d.scale(w[0]));
+            let p1 = a.add(d.scale(w[1]));
+            let mid = a.add(d.scale(0.5 * (w[0] + w[1])));
+            if p0.distance_to(p1) > 1.0e-6 && keep(mid) {
+                kept_segs.push((p0, p1));
+            }
+        }
+    }
+
+    if kept_segs.is_empty() {
+        return Vec::new();
+    }
+
+    let mut chains: Vec<Vec<Vec2>> = Vec::new();
+    for (p0, p1) in kept_segs {
+        if let Some(last_chain) = chains.last_mut() {
+            if last_chain.last().unwrap().distance_to(p0) <= 1.0e-5 {
+                if last_chain.last().unwrap().distance_to(p1) > 1.0e-6 {
+                    last_chain.push(p1);
+                }
+                continue;
+            }
+        }
+        chains.push(vec![p0, p1]);
+    }
+
+    if chains.len() >= 2 {
+        let wraps = chains
+            .last()
+            .unwrap()
+            .last()
+            .unwrap()
+            .distance_to(chains[0][0])
+            <= 1.0e-5;
+        if wraps {
+            let mut merged = chains.pop().unwrap();
+            let first = chains.remove(0);
+            merged.extend_from_slice(&first[1..]);
+            chains.insert(0, merged);
+        }
+    }
+
+    chains
+        .into_iter()
+        .filter_map(|mut pts| {
+            if pts.len() < 2 {
+                return None;
+            }
+            let is_closed = pts.len() >= 4 && pts[0].distance_to(*pts.last().unwrap()) <= 1.0e-5;
+            if is_closed {
+                pts.pop();
+            }
+            if pts.len() < if is_closed { 3 } else { 2 } {
+                return None;
+            }
+            let mut len = 0.0_f64;
+            for w in pts.windows(2) {
+                len += w[0].distance_to(w[1]);
+            }
+            if is_closed {
+                len += pts.last().unwrap().distance_to(pts[0]);
+            }
+            (len >= min_len).then_some(Polyline2D {
+                points: pts,
+                closed: is_closed,
+            })
+        })
+        .collect()
+}
+
+fn point_in_layered_contours(pt: Vec2, contours: &[Polyline2D], depths: &[usize]) -> bool {
+    let mut inside_outer = false;
+    for (i, c) in contours.iter().enumerate() {
+        if !c.closed {
+            continue;
+        }
+        let d = depths.get(i).copied().unwrap_or(0);
+        if point_in_contour(pt, c) {
+            if d % 2 == 1 {
+                return false;
+            }
+            inside_outer = true;
+        }
+    }
+    inside_outer
+}
+
 fn intersect_intervals(a: &[(f64, f64)], b: &[(f64, f64)]) -> Vec<(f64, f64)> {
     let mut out = Vec::new();
     let (mut i, mut j) = (0usize, 0usize);
@@ -2710,7 +3259,13 @@ fn append_polylines_nearest(
     }
 }
 
-fn build_layer_toolpaths(layer: &mut SliceLayer, is_outer_perim: &[bool], solid_start: usize) {
+fn build_layer_toolpaths(
+    layer: &mut SliceLayer,
+    is_outer_perim: &[bool],
+    solid_start: usize,
+    solid_connect_max: f64,
+    depths: &[usize],
+) {
     let mut cur_pos: Option<Vec2> = None;
 
     for poly in &layer.skirt {
@@ -2738,17 +3293,23 @@ fn build_layer_toolpaths(layer: &mut SliceLayer, is_outer_perim: &[bool], solid_
     );
 
     let split = solid_start.min(layer.infill.len());
-    append_segments_serpentine(
+    append_segments_serpentine_with_connect(
         &mut layer.toolpaths,
         &layer.infill[..split],
         MoveKind::Infill,
         &mut cur_pos,
+        0.0,
+        &[],
+        &[],
     );
-    append_segments_serpentine(
+    append_segments_serpentine_with_connect(
         &mut layer.toolpaths,
         &layer.infill[split..],
         MoveKind::SolidInfill,
         &mut cur_pos,
+        solid_connect_max,
+        &layer.contours,
+        depths,
     );
     append_support_segments_chained(
         &mut layer.toolpaths,
@@ -2795,16 +3356,30 @@ fn append_polyline(
         return;
     }
 
-    let p0 = poly.points[0];
+    let reverse = cur_pos.is_some_and(|pos| {
+        pos.distance_to(*poly.points.last().unwrap()) < pos.distance_to(poly.points[0])
+    });
+    let p0 = if reverse {
+        *poly.points.last().unwrap()
+    } else {
+        poly.points[0]
+    };
     if let Some(pos) = *cur_pos {
         if pos.distance_to(p0) > 1.0e-4 {
             toolpaths.push(ToolpathSegment::new(pos, p0, MoveKind::Travel));
         }
     }
-    for w in poly.points.windows(2) {
-        toolpaths.push(ToolpathSegment::new(w[0], w[1], kind));
+    if reverse {
+        for i in (1..n).rev() {
+            toolpaths.push(ToolpathSegment::new(poly.points[i], poly.points[i - 1], kind));
+        }
+        *cur_pos = Some(poly.points[0]);
+    } else {
+        for w in poly.points.windows(2) {
+            toolpaths.push(ToolpathSegment::new(w[0], w[1], kind));
+        }
+        *cur_pos = poly.points.last().copied();
     }
-    *cur_pos = poly.points.last().copied();
 }
 
 fn append_segments_serpentine(
@@ -2812,6 +3387,18 @@ fn append_segments_serpentine(
     segments: &[Segment2D],
     kind: MoveKind,
     cur_pos: &mut Option<Vec2>,
+) {
+    append_segments_serpentine_with_connect(toolpaths, segments, kind, cur_pos, 0.0, &[], &[]);
+}
+
+fn append_segments_serpentine_with_connect(
+    toolpaths: &mut Vec<ToolpathSegment>,
+    segments: &[Segment2D],
+    kind: MoveKind,
+    cur_pos: &mut Option<Vec2>,
+    connect_max: f64,
+    solid_contours: &[Polyline2D],
+    depths: &[usize],
 ) {
     if segments.is_empty() {
         return;
@@ -2849,8 +3436,19 @@ fn append_segments_serpentine(
         let seg = segments[idx];
         let (start, end) = if rev { (seg.b, seg.a) } else { (seg.a, seg.b) };
         if let Some(pos) = *cur_pos {
-            if pos.distance_to(start) > 1.0e-4 {
-                toolpaths.push(ToolpathSegment::new(pos, start, MoveKind::Travel));
+            let dist = pos.distance_to(start);
+            if dist > 1.0e-4 {
+                let mid = Vec2::new((pos.x + start.x) * 0.5, (pos.y + start.y) * 0.5);
+                let move_kind = if connect_max > 0.0
+                    && dist <= connect_max
+                    && !solid_contours.is_empty()
+                    && point_in_layered_contours(mid, solid_contours, depths)
+                {
+                    kind
+                } else {
+                    MoveKind::Travel
+                };
+                toolpaths.push(ToolpathSegment::new(pos, start, move_kind));
             }
         }
         toolpaths.push(ToolpathSegment::new(start, end, kind));

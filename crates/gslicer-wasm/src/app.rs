@@ -1934,6 +1934,8 @@ impl FrontendApp {
         let first_layer_height = parse_f64(&host.dom_get_value("set-first-layer"), 0.2).max(0.05);
         let perimeters = (parse_f64(&host.dom_get_value("set-perimeters"), 2.0).round() as i64)
             .max(1) as u32;
+        let solid_layers = (parse_f64(&host.dom_get_value("set-solid-layers"), 3.0).round() as i64)
+            .clamp(0, 20) as usize;
         let infill_percent = (parse_f64(&host.dom_get_value("set-infill"), 20.0).round() as i64)
             .clamp(0, 100) as u32;
         let print_speed = parse_f64(&host.dom_get_value("set-print-speed"), 35.0).max(5.0);
@@ -1972,8 +1974,8 @@ impl FrontendApp {
             first_layer_height,
             perimeters,
             infill_percent,
-            bottom_solid_layers: 3,
-            top_solid_layers: 3,
+            bottom_solid_layers: solid_layers,
+            top_solid_layers: solid_layers,
             print_speed,
             outer_perimeter_speed: self.selected_outer_perimeter_speed.clamp(1.0, print_speed),
             first_layer_speed,
@@ -2435,5 +2437,19 @@ mod tests {
         app.on_ws_binary(&mut host, &reply);
         assert_eq!(host.ws_sent_binary.len(), 2);
         assert!(String::from_utf8_lossy(&host.ws_sent_binary[1][2..]).contains("~M28"));
+    }
+
+    #[test]
+    fn solid_layers_ui_input_updates_slice_settings() {
+        let mut host = MockHost::default();
+        let mut app = FrontendApp::new();
+        app.init(&mut host);
+        assert_eq!(app.read_slice_settings(&mut host).bottom_solid_layers, 3);
+        assert_eq!(app.read_slice_settings(&mut host).top_solid_layers, 3);
+
+        host.values.insert("set-solid-layers".into(), "5".into());
+        let updated = app.read_slice_settings(&mut host);
+        assert_eq!(updated.bottom_solid_layers, 5);
+        assert_eq!(updated.top_solid_layers, 5);
     }
 }
