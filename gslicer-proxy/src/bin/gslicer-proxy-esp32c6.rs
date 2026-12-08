@@ -1,9 +1,10 @@
 //! Standalone `#![no_std]` ESP32-C6 firmware for `gslicer-proxy`.
 //!
-//! Connects to an existing Wi-Fi network (STA mode), announces `gslicer.local`
-//! and `_http._tcp.local` over mDNS, serves the flash-embedded gzipped web app
-//! on HTTP port 80, and bridges WebSocket control + binary TCP printer
-//! channels across up to four concurrent browser clients.
+//! Runs in AP+STA mode (or AP-only when `WIFI_SSID` is empty): connects STA to
+//! your main Wi-Fi network, announces `gslicer.local` and `_http._tcp.local`
+//! over mDNS, hosts a WPA2-PSK SoftAP (`UpStart 3D Printers`) with a DHCPv4
+//! server on `192.168.4.1/24` for 3D printers, serves the flash-embedded web
+//! app on port 80, and bridges WebSocket control + TCP printer channels.
 
 #![no_std]
 #![no_main]
@@ -24,7 +25,10 @@ use embassy_executor::Spawner;
 use embassy_futures::select::{select, select4, Either, Either4};
 use embassy_net::tcp::TcpSocket;
 use embassy_net::udp::{PacketMetadata, UdpSocket};
-use embassy_net::{DhcpConfig, IpAddress, IpEndpoint, Ipv4Address, Runner, Stack, StackResources};
+use embassy_net::{
+    DhcpConfig, IpAddress, IpEndpoint, Ipv4Address, Ipv4Cidr, Runner, Stack, StackResources,
+    StaticConfigV4,
+};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::pubsub::{PubSubBehavior, PubSubChannel, WaitResult};
@@ -35,9 +39,13 @@ use esp_hal::rng::Rng;
 use esp_hal::timer::timg::TimerGroup;
 use esp_println::println;
 use esp_radio::wifi::{
-    AuthMethod, ClientConfig, ModeConfig, WifiController, WifiDevice, WifiEvent,
+    AccessPointConfig, AuthMethod, ClientConfig, ModeConfig, WifiController, WifiDevice, WifiEvent,
 };
-use gslicer_proxy::esp32c6::{init_heap, MAX_WS_CLIENTS};
+use gslicer_proxy::dhcp::{
+    DhcpServer, DEFAULT_AP_IP, DEFAULT_LEASE_SECS, DEFAULT_POOL_START, DEFAULT_SUBNET_MASK,
+    DHCP_CLIENT_PORT, DHCP_SERVER_PORT,
+};
+use gslicer_proxy::esp32c6::{init_heap, MAX_AP_WS_CLIENTS, MAX_WS_CLIENTS};
 use gslicer_proxy::http::{
     build_http_headers, build_http_response, build_ws_handshake_response, HttpRequest,
 };
@@ -64,6 +72,15 @@ const MDNS_HOST: &str = match option_env!("MDNS_HOST") {
     Some(val) if !val.is_empty() => val,
     _ => "gslicer",
 };
+const AP_SSID: &str = match option_env!("AP_SSID") {
+    Some(val) if !val.is_empty() => val,
+    _ => "UpStart 3D Printers",
+};
+const AP_PASS: &str = match option_env!("AP_PASS") {
+    Some(val) => val,
+    None => "k9p4mx2vr8nl",
+};
+const AP_CHANNEL_RAW: Option<&str> = option_env!("AP_CHANNEL");
 const PRINTER_HOST: Option<&str> = option_env!("PRINTER_HOST");
 const PRINTER_PORT: Option<&str> = option_env!("PRINTER_PORT");
 const PRINTER_NAME: &str = match option_env!("PRINTER_NAME") {
@@ -81,6 +98,9 @@ const CH_RX_LEN: usize = 1024;
 const CH_TX_LEN: usize = 2048;
 const MAX_HTTP_HEADER_BYTES: usize = 4096;
 const STACK_SOCKET_SLOTS: usize = 14;
+const AP_STACK_SOCKET_SLOTS: usize = 12;
+const TOTAL_WS_WORKERS: usize = MAX_WS_CLIENTS + MAX_AP_WS_CLIENTS;
+const AP_SUBNET_PREFIX: [u8; 3] = [DEFAULT_AP_IP[0], DEFAULT_AP_IP[1], DEFAULT_AP_IP[2]];
 
 struct WorkerBuffers {
     http_rx: [u8; HTTP_RX_LEN],
@@ -143,12 +163,13 @@ struct ActiveChannel {
 
 static HUB: Mutex<CriticalSectionRawMutex, RefCell<ProxyStateHub>> =
     Mutex::new(RefCell::new(ProxyStateHub::new()));
-static BROADCAST: PubSubChannel<CriticalSectionRawMutex, Vec<u8>, 8, MAX_WS_CLIENTS, 1> =
+static BROADCAST: PubSubChannel<CriticalSectionRawMutex, Vec<u8>, 8, TOTAL_WS_WORKERS, 1> =
     PubSubChannel::new();
 
 static RADIO_CONTROLLER: StaticCell<esp_radio::Controller<'static>> = StaticCell::new();
-static NET_RESOURCES: StaticCell<StackResources<STACK_SOCKET_SLOTS>> = StaticCell::new();
-static WORKER_BUFFERS: StaticCell<[WorkerBuffers; MAX_WS_CLIENTS]> = StaticCell::new();
+static STA_NET_RESOURCES: StaticCell<StackResources<STACK_SOCKET_SLOTS>> = StaticCell::new();
+static AP_NET_RESOURCES: StaticCell<StackResources<AP_STACK_SOCKET_SLOTS>> = StaticCell::new();
+static WORKER_BUFFERS: StaticCell<[WorkerBuffers; TOTAL_WS_WORKERS]> = StaticCell::new();
 
 #[esp_rtos::main]
 async fn main(spawner: Spawner) {
@@ -156,8 +177,8 @@ async fn main(spawner: Spawner) {
     init_heap();
 
     println!(
-        "gslicer-proxy starting on ESP32-C6 (mDNS host: {}.local)",
-        MDNS_HOST
+        "gslicer-proxy starting on ESP32-C6 (mDNS: {}.local, SoftAP: '{}')",
+        MDNS_HOST, AP_SSID
     );
     seed_optional_printer();
 
@@ -176,26 +197,40 @@ async fn main(spawner: Spawner) {
     let rng = Rng::new();
     let seed = (u64::from(rng.random()) << 32) | u64::from(rng.random());
 
-    let (stack, runner) = embassy_net::new(
+    let (sta_stack, sta_runner) = embassy_net::new(
         interfaces.sta,
         embassy_net::Config::dhcpv4(dhcp),
-        NET_RESOURCES.init(StackResources::<STACK_SOCKET_SLOTS>::new()),
+        STA_NET_RESOURCES.init(StackResources::<STACK_SOCKET_SLOTS>::new()),
         seed,
     );
 
-    spawner.spawn(wifi_task(controller)).expect("spawn wifi_task");
-    spawner.spawn(net_task(runner)).expect("spawn net_task");
-    spawner.spawn(mdns_task(stack)).expect("spawn mdns_task");
+    let ap_static = StaticConfigV4 {
+        address: Ipv4Cidr::new(Ipv4Address::from_octets(DEFAULT_AP_IP), 24),
+        gateway: Some(Ipv4Address::from_octets(DEFAULT_AP_IP)),
+        dns_servers: heapless::Vec::new(),
+    };
+    let (ap_stack, ap_runner) = embassy_net::new(
+        interfaces.ap,
+        embassy_net::Config::ipv4_static(ap_static),
+        AP_NET_RESOURCES.init(StackResources::<AP_STACK_SOCKET_SLOTS>::new()),
+        seed.rotate_left(17) ^ 0xA5A5_5A5A,
+    );
 
-    let worker_bufs = WORKER_BUFFERS.init([
-        WorkerBuffers::new(),
-        WorkerBuffers::new(),
-        WorkerBuffers::new(),
-        WorkerBuffers::new(),
-    ]);
+    spawner.spawn(wifi_task(controller)).expect("spawn wifi_task");
+    spawner.spawn(net_task(sta_runner)).expect("spawn sta net_task");
+    spawner.spawn(net_task(ap_runner)).expect("spawn ap net_task");
+    spawner.spawn(mdns_task(sta_stack)).expect("spawn mdns_task");
+    spawner.spawn(dhcp_task(ap_stack)).expect("spawn dhcp_task");
+
+    let worker_bufs = WORKER_BUFFERS.init([const { WorkerBuffers::new() }; TOTAL_WS_WORKERS]);
     for (idx, bufs) in worker_bufs.iter_mut().enumerate() {
+        let listen_stack = if idx < MAX_WS_CLIENTS {
+            sta_stack
+        } else {
+            ap_stack
+        };
         spawner
-            .spawn(http_worker(idx, stack, bufs))
+            .spawn(http_worker(idx, listen_stack, sta_stack, ap_stack, bufs))
             .expect("spawn http_worker");
     }
 }
@@ -224,14 +259,52 @@ fn seed_optional_printer() {
     println!("Pre-registered printer '{}' at {}:{}", PRINTER_NAME, host, port);
 }
 
+fn parse_ap_channel() -> u8 {
+    match AP_CHANNEL_RAW.and_then(|s| s.trim().parse::<u8>().ok()) {
+        Some(ch) if (1..=13).contains(&ch) => ch,
+        _ => 1,
+    }
+}
+
 #[embassy_executor::task]
 async fn wifi_task(mut controller: WifiController<'static>) {
+    let ap_auth = if AP_PASS.is_empty() {
+        AuthMethod::None
+    } else {
+        // Explicit WPA2-PSK (CCMP/AES) rather than WPA3-only for printer compatibility.
+        AuthMethod::Wpa2Personal
+    };
+    let ap_config = AccessPointConfig::default()
+        .with_ssid(AP_SSID.to_string())
+        .with_password(AP_PASS.to_string())
+        .with_auth_method(ap_auth)
+        .with_channel(parse_ap_channel())
+        .with_max_connections(8);
+
     if WIFI_SSID.is_empty() {
-        println!("WIFI_SSID was empty at build time; Wi-Fi STA disabled");
-        pending::<()>().await;
+        loop {
+            if !matches!(controller.is_started(), Ok(true)) {
+                if let Err(err) = controller.set_config(&ModeConfig::AccessPoint(ap_config.clone()))
+                {
+                    println!("SoftAP config failed: {:?}", err);
+                    Timer::after_secs(3).await;
+                    continue;
+                }
+                if let Err(err) = controller.start_async().await {
+                    println!("SoftAP start failed: {:?}", err);
+                    Timer::after_secs(3).await;
+                    continue;
+                }
+            }
+            println!(
+                "WIFI_SSID empty; running SoftAP-only mode '{}' at http://{}.{}.{}.{}/",
+                AP_SSID, DEFAULT_AP_IP[0], DEFAULT_AP_IP[1], DEFAULT_AP_IP[2], DEFAULT_AP_IP[3]
+            );
+            pending::<()>().await;
+        }
     }
 
-    let auth = if WIFI_PASS.is_empty() {
+    let sta_auth = if WIFI_PASS.is_empty() {
         AuthMethod::None
     } else {
         AuthMethod::Wpa2Personal
@@ -242,38 +315,108 @@ async fn wifi_task(mut controller: WifiController<'static>) {
             let sta_config = ClientConfig::default()
                 .with_ssid(WIFI_SSID.to_string())
                 .with_password(WIFI_PASS.to_string())
-                .with_auth_method(auth);
-            if let Err(err) = controller.set_config(&ModeConfig::Client(sta_config)) {
-                println!("Wi-Fi config failed: {:?}", err);
+                .with_auth_method(sta_auth);
+            if let Err(err) =
+                controller.set_config(&ModeConfig::ApSta(sta_config, ap_config.clone()))
+            {
+                println!("Wi-Fi AP+STA config failed: {:?}", err);
                 Timer::after_secs(3).await;
                 continue;
             }
             if let Err(err) = controller.start_async().await {
-                println!("Wi-Fi start failed: {:?}", err);
+                println!("Wi-Fi AP+STA start failed: {:?}", err);
                 Timer::after_secs(3).await;
                 continue;
             }
+            println!(
+                "SoftAP ready: SSID '{}' (WPA2-PSK, {}.{}.{}.{}/24)",
+                AP_SSID, DEFAULT_AP_IP[0], DEFAULT_AP_IP[1], DEFAULT_AP_IP[2], DEFAULT_AP_IP[3]
+            );
         }
 
         println!("Connecting to Wi-Fi SSID '{}'...", WIFI_SSID);
         match controller.connect_async().await {
             Ok(()) => {
-                println!("Wi-Fi connected");
+                println!("Wi-Fi STA connected");
                 controller.wait_for_event(WifiEvent::StaDisconnected).await;
-                println!("Wi-Fi disconnected; retrying in 3s");
+                println!("Wi-Fi STA disconnected; retrying in 3s");
                 Timer::after_secs(3).await;
             }
             Err(err) => {
-                println!("Wi-Fi connect failed: {:?}; retrying in 3s", err);
+                println!("Wi-Fi STA connect failed: {:?}; retrying in 3s", err);
                 Timer::after_secs(3).await;
             }
         }
     }
 }
 
-#[embassy_executor::task]
+#[embassy_executor::task(pool_size = 2)]
 async fn net_task(mut runner: Runner<'static, WifiDevice<'static>>) {
     runner.run().await;
+}
+
+#[embassy_executor::task]
+async fn dhcp_task(stack: Stack<'static>) {
+    stack.wait_config_up().await;
+
+    let mut rx_meta = [PacketMetadata::EMPTY; 4];
+    let mut tx_meta = [PacketMetadata::EMPTY; 4];
+    let mut rx_buf = [0u8; 1024];
+    let mut tx_buf = [0u8; 1024];
+    let mut pkt_buf = [0u8; 600];
+
+    let mut socket = UdpSocket::new(stack, &mut rx_meta, &mut rx_buf, &mut tx_meta, &mut tx_buf);
+    if let Err(err) = socket.bind(DHCP_SERVER_PORT) {
+        println!("DHCP UDP bind failed: {:?}", err);
+        return;
+    }
+
+    let mut server = DhcpServer::new(
+        DEFAULT_AP_IP,
+        DEFAULT_SUBNET_MASK,
+        DEFAULT_POOL_START,
+        DEFAULT_LEASE_SECS,
+    );
+    let bcast_ep = IpEndpoint::new(IpAddress::Ipv4(Ipv4Address::BROADCAST), DHCP_CLIENT_PORT);
+
+    println!(
+        "DHCPv4 server listening on {}.{}.{}.{}:{} (pool .{}-.{})",
+        DEFAULT_AP_IP[0],
+        DEFAULT_AP_IP[1],
+        DEFAULT_AP_IP[2],
+        DEFAULT_AP_IP[3],
+        DHCP_SERVER_PORT,
+        DEFAULT_POOL_START,
+        DEFAULT_POOL_START as usize + gslicer_proxy::dhcp::DEFAULT_POOL_SIZE - 1
+    );
+
+    loop {
+        match socket.recv_from(&mut pkt_buf).await {
+            Ok((len, _meta)) => {
+                if let Some(reply) = server.handle_packet(&pkt_buf[..len]) {
+                    let _ = socket.send_to(&reply.payload, bcast_ep).await;
+                    if reply.is_ack {
+                        println!(
+                            "DHCP ACK: {}.{}.{}.{} -> {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                            reply.assigned_ip[0],
+                            reply.assigned_ip[1],
+                            reply.assigned_ip[2],
+                            reply.assigned_ip[3],
+                            reply.client_mac[0],
+                            reply.client_mac[1],
+                            reply.client_mac[2],
+                            reply.client_mac[3],
+                            reply.client_mac[4],
+                            reply.client_mac[5]
+                        );
+                    }
+                }
+            }
+            Err(_) => {
+                Timer::after_millis(50).await;
+            }
+        }
+    }
 }
 
 #[embassy_executor::task]
@@ -370,10 +513,16 @@ async fn announce_startup(socket: &UdpSocket<'_>, multicast_ep: IpEndpoint, ipv4
     }
 }
 
-#[embassy_executor::task(pool_size = 4)]
-async fn http_worker(worker_id: usize, stack: Stack<'static>, bufs: &'static mut WorkerBuffers) {
+#[embassy_executor::task(pool_size = 6)]
+async fn http_worker(
+    worker_id: usize,
+    listen_stack: Stack<'static>,
+    sta_stack: Stack<'static>,
+    ap_stack: Stack<'static>,
+    bufs: &'static mut WorkerBuffers,
+) {
     loop {
-        let mut socket = TcpSocket::new(stack, &mut bufs.http_rx, &mut bufs.http_tx);
+        let mut socket = TcpSocket::new(listen_stack, &mut bufs.http_rx, &mut bufs.http_tx);
         socket.set_timeout(Some(Duration::from_secs(30)));
 
         if let Err(err) = socket.accept(80).await {
@@ -426,7 +575,7 @@ async fn http_worker(worker_id: usize, stack: Stack<'static>, bufs: &'static mut
                 if write_all_tcp(&mut socket, &handshake).await.is_ok() {
                     let leftover = req_buf[req.header_end..].to_vec();
                     drop(req_buf);
-                    run_ws_session(socket, leftover, stack).await;
+                    run_ws_session(socket, leftover, sta_stack, ap_stack).await;
                     continue;
                 }
             } else {
@@ -463,7 +612,8 @@ async fn http_worker(worker_id: usize, stack: Stack<'static>, bufs: &'static mut
 async fn run_ws_session<'a>(
     mut ws_socket: TcpSocket<'a>,
     mut ws_buf: Vec<u8>,
-    stack: Stack<'static>,
+    sta_stack: Stack<'static>,
+    ap_stack: Stack<'static>,
 ) {
     ws_socket.set_timeout(Some(Duration::from_secs(60)));
     ws_socket.set_keep_alive(Some(Duration::from_secs(20)));
@@ -512,7 +662,8 @@ async fn run_ws_session<'a>(
                                 handle_client_message(
                                     msg,
                                     &mut ws_socket,
-                                    stack,
+                                    sta_stack,
+                                    ap_stack,
                                     &mut ch0,
                                     &mut ch1,
                                 )
@@ -631,7 +782,8 @@ async fn read_optional_channel(
 async fn handle_client_message<'a>(
     msg: ClientMessage,
     ws_socket: &mut TcpSocket<'a>,
-    stack: Stack<'static>,
+    sta_stack: Stack<'static>,
+    ap_stack: Stack<'static>,
     ch0: &mut Option<ActiveChannel>,
     ch1: &mut Option<ActiveChannel>,
 ) {
@@ -736,7 +888,12 @@ async fn handle_client_message<'a>(
                 }
             }
 
-            let mut conn = OwnedTcpSocket::new(stack, CH_RX_LEN, CH_TX_LEN);
+            let printer_stack = if ipv4.octets()[0..3] == AP_SUBNET_PREFIX {
+                ap_stack
+            } else {
+                sta_stack
+            };
+            let mut conn = OwnedTcpSocket::new(printer_stack, CH_RX_LEN, CH_TX_LEN);
             conn.socket.set_timeout(Some(Duration::from_secs(30)));
             let remote = (ipv4, printer.port);
 

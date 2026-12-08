@@ -7,7 +7,7 @@ Standalone `#![no_std]` HTTP + WebSocket printer proxy and live status hub for G
 - `host`: Standard-library TCP server (`ProxyServer`) and CLI binary (`gslicer-proxy`) for Linux/macOS/Windows testing and development.
 - `freertos`: FreeRTOS + LwIP FFI bindings (`FreeRtosMutex`, `LwipStream`, `LwipConnector`, `gslicer_proxy_freertos_start`, `gslicer_proxy_register_printer`).
 - `freertos-runtime`: Adds a FreeRTOS `pvPortMalloc`/`vPortFree` `#[global_allocator]` and `#[panic_handler]` for building a standalone `staticlib` (`libgslicer_proxy.a`).
-- `esp32c6`: Standalone pure-Rust async ESP32-C6 firmware (`gslicer-proxy-esp32c6` binary) using `esp-hal`, `esp-rtos`, `esp-radio` (Wi-Fi STA), `embassy-net` (DHCP + TCP/UDP), and the `#![no_std]` mDNS responder (`gslicer.local` + `_http._tcp.local`).
+- `esp32c6`: Standalone pure-Rust async ESP32-C6 firmware (`gslicer-proxy-esp32c6` binary) using `esp-hal`, `esp-rtos`, `esp-radio` (Wi-Fi AP+STA), `embassy-net` (DHCP client/server + TCP/UDP), `#![no_std]` DHCPv4 server (`192.168.4.1/24`), and `#![no_std]` mDNS responder (`gslicer.local` + `_http._tcp.local`).
 
 ## Standalone ESP32-C6 Firmware (Pure Rust)
 
@@ -28,7 +28,12 @@ WIFI_SSID="YourSSID" WIFI_PASS="YourPassword" MDNS_HOST="gslicer" \
 Optional environment variables:
 
 - `MDNS_HOST` (default `gslicer` -> announces `http://gslicer.local/` and `_http._tcp.local` port `80`)
-- `PRINTER_HOST` / `PRINTER_PORT` / `PRINTER_NAME` / `PRINTER_DRIVER` (optional pre-registered LAN printer IPv4)
+- `AP_SSID` (default `UpStart 3D Printers` -> SoftAP on `192.168.4.1/24` with DHCP pool `192.168.4.10–192.168.4.25`)
+- `AP_PASS` (default `k9p4mx2vr8nl` -> WPA2-PSK CCMP/AES; set empty for open AP)
+- `AP_CHANNEL` (default `1`, valid `1..=13`, applies in AP-only mode when `WIFI_SSID` is empty)
+- `PRINTER_HOST` / `PRINTER_PORT` / `PRINTER_NAME` / `PRINTER_DRIVER` (optional pre-registered printer IPv4)
+
+The firmware automatically routes printer IPv4 addresses in `192.168.4.x` over the SoftAP interface and all other addresses over the main STA Wi-Fi interface. When `WIFI_SSID` is omitted, the ESP32-C6 runs in SoftAP-only mode serving `http://192.168.4.1/`.
 
 Flash and open the serial monitor:
 

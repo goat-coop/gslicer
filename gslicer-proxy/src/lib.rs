@@ -10,6 +10,7 @@
 extern crate alloc;
 
 pub mod assets;
+pub mod dhcp;
 pub mod http;
 pub mod mdns;
 pub mod state;

@@ -5,8 +5,11 @@ pub use esp_hal;
 /// Recommended internal SRAM heap reservation for Wi-Fi, WebSocket frames, and printer state.
 pub const RECOMMENDED_HEAP_BYTES: usize = 128 * 1024;
 
-/// Maximum concurrent browser WebSocket clients targeted for ESP32-C6 deployments.
+/// Maximum concurrent browser WebSocket clients targeted for ESP32-C6 STA interface.
 pub const MAX_WS_CLIENTS: usize = 4;
+
+/// Maximum concurrent browser WebSocket clients targeted for ESP32-C6 SoftAP interface.
+pub const MAX_AP_WS_CLIENTS: usize = 2;
 
 /// Streaming buffer size in bytes for forwarding printer TCP chunks without buffering jobs.
 pub const CHANNEL_BUF_SIZE: usize = 4096;
