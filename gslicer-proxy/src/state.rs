@@ -225,7 +225,7 @@ pub struct ProxyStateHub {
 
 impl ProxyStateHub {
     /// Creates an empty printer state hub.
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             printers: Vec::new(),
         }

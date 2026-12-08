@@ -7,7 +7,35 @@ Standalone `#![no_std]` HTTP + WebSocket printer proxy and live status hub for G
 - `host`: Standard-library TCP server (`ProxyServer`) and CLI binary (`gslicer-proxy`) for Linux/macOS/Windows testing and development.
 - `freertos`: FreeRTOS + LwIP FFI bindings (`FreeRtosMutex`, `LwipStream`, `LwipConnector`, `gslicer_proxy_freertos_start`, `gslicer_proxy_register_printer`).
 - `freertos-runtime`: Adds a FreeRTOS `pvPortMalloc`/`vPortFree` `#[global_allocator]` and `#[panic_handler]` for building a standalone `staticlib` (`libgslicer_proxy.a`).
-- `esp32c6`: Bare-metal ESP32-C6 helpers using `esp-hal`, `esp-alloc`, and `esp-bootloader-esp-idf`.
+- `esp32c6`: Standalone pure-Rust async ESP32-C6 firmware (`gslicer-proxy-esp32c6` binary) using `esp-hal`, `esp-rtos`, `esp-radio` (Wi-Fi STA), `embassy-net` (DHCP + TCP/UDP), and the `#![no_std]` mDNS responder (`gslicer.local` + `_http._tcp.local`).
+
+## Standalone ESP32-C6 Firmware (Pure Rust)
+
+Prerequisites:
+
+- Target installed: `rustup target add riscv32imac-unknown-none-elf`
+- Flasher installed: `cargo install espflash`
+- Linux serial permissions (for `/dev/ttyACM0`): `sudo usermod -aG dialout "$USER"` (re-login after adding)
+
+Build the firmware with your Wi-Fi credentials and mDNS hostname baked in at compile time:
+
+```bash
+cd gslicer-proxy
+WIFI_SSID="YourSSID" WIFI_PASS="YourPassword" MDNS_HOST="gslicer" \
+  cargo build --bin gslicer-proxy-esp32c6 --target riscv32imac-unknown-none-elf --release --features esp32c6
+```
+
+Optional environment variables:
+
+- `MDNS_HOST` (default `gslicer` -> announces `http://gslicer.local/` and `_http._tcp.local` port `80`)
+- `PRINTER_HOST` / `PRINTER_PORT` / `PRINTER_NAME` / `PRINTER_DRIVER` (optional pre-registered LAN printer IPv4)
+
+Flash and open the serial monitor:
+
+```bash
+espflash flash --monitor --port /dev/ttyACM0 \
+  target/riscv32imac-unknown-none-elf/release/gslicer-proxy-esp32c6
+```
 
 ## Host Development & Tests
 

@@ -11,6 +11,7 @@ extern crate alloc;
 
 pub mod assets;
 pub mod http;
+pub mod mdns;
 pub mod state;
 pub mod transport;
 pub mod ws;

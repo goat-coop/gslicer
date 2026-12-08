@@ -31,6 +31,23 @@ fn main() {
         println!("cargo:rerun-if-changed={}", path.display());
     }
 
+    for var in [
+        "WIFI_SSID",
+        "WIFI_PASS",
+        "MDNS_HOST",
+        "PRINTER_HOST",
+        "PRINTER_PORT",
+        "PRINTER_NAME",
+        "PRINTER_DRIVER",
+    ] {
+        println!("cargo:rerun-if-env-changed={var}");
+    }
+
+    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    if target_arch == "riscv32" && env::var_os("CARGO_FEATURE_ESP32C6").is_some() {
+        println!("cargo:rustc-link-arg-bins=-Tlinkall.x");
+    }
+
     let (index_file, index_gz) = pack_asset(Some(&index_src), "index.html", &out_dir);
     let (style_file, style_gz) = pack_asset(Some(&style_src), "style.css", &out_dir);
     let (boot_file, boot_gz) = pack_asset(Some(&boot_src), "boot.js", &out_dir);
