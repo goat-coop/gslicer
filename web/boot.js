@@ -30,6 +30,14 @@ function syncSize() {
     gl.viewport(0, 0, canvas.width, canvas.height);
 }
 
+const cfg = (typeof window !== "undefined" && window.GSLICER_CONFIG) || {};
+const assetBase = (typeof cfg.assetBase === "string" && cfg.assetBase.trim()
+    ? cfg.assetBase.trim()
+    : new URL(".", import.meta.url).href).replace(/\/+$/, "");
+const proxyWsUrl = cfg.proxy === true
+    ? `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`
+    : (typeof cfg.proxy === "string" && cfg.proxy.trim() ? cfg.proxy.trim() : null);
+
 let exp = null, ws = null, rafPending = false;
 const str = (p, n) => n ? dec.decode(new Uint8Array(exp.memory.buffer, p, n)) : "";
 const byId = (p, n) => document.getElementById(str(p, n));
@@ -76,9 +84,11 @@ const env = {
         a.href = URL.createObjectURL(new Blob([bytes], { type: "application/octet-stream" }));
         a.download = str(np, nl); document.body.appendChild(a); a.click(); a.remove(); URL.revokeObjectURL(a.href);
     },
+    host_has_proxy: () => (proxyWsUrl ? 1 : 0),
     host_ws_connect: () => {
+        if (!proxyWsUrl) return;
         if (ws && (ws.readyState === 0 || ws.readyState === 1)) return;
-        const sock = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`);
+        const sock = new WebSocket(proxyWsUrl);
         sock.binaryType = "arraybuffer"; ws = sock;
         sock.onopen = () => { if (ws === sock) exp.gslicer_app_ws_open(); };
         sock.onclose = () => { if (ws === sock) exp.gslicer_app_ws_close(); };
@@ -136,12 +146,13 @@ const env = {
 };
 
 async function start() {
+    const wasmUrl = `${assetBase}/gslicer.wasm`;
     let res;
     if (typeof WebAssembly.instantiateStreaming === "function") {
-        try { res = await WebAssembly.instantiateStreaming(fetch("/gslicer.wasm"), { env }); }
-        catch (_) { res = await WebAssembly.instantiate(await (await fetch("/gslicer.wasm")).arrayBuffer(), { env }); }
+        try { res = await WebAssembly.instantiateStreaming(fetch(wasmUrl), { env }); }
+        catch (_) { res = await WebAssembly.instantiate(await (await fetch(wasmUrl)).arrayBuffer(), { env }); }
     } else {
-        res = await WebAssembly.instantiate(await (await fetch("/gslicer.wasm")).arrayBuffer(), { env });
+        res = await WebAssembly.instantiate(await (await fetch(wasmUrl)).arrayBuffer(), { env });
     }
     exp = res.instance.exports;
 

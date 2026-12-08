@@ -31,6 +31,9 @@ pub trait FrontendHost {
     fn download_bytes(&mut self, filename: &str, bytes: &[u8]);
 
     fn ws_connect(&mut self);
+    fn has_proxy(&self) -> bool {
+        true
+    }
     fn ws_send_text(&mut self, text: &str) -> bool;
     fn ws_send_binary(&mut self, bytes: &[u8]) -> bool;
     fn ws_buffered_amount(&mut self) -> u32;
@@ -126,6 +129,7 @@ mod ffi {
             data_len: usize,
         );
         pub fn host_ws_connect();
+        pub fn host_has_proxy() -> i32;
         pub fn host_ws_send_text(ptr: *const u8, len: usize) -> i32;
         pub fn host_ws_send_binary(ptr: *const u8, len: usize) -> i32;
         pub fn host_ws_buffered_amount() -> u32;
@@ -271,6 +275,10 @@ impl FrontendHost for WasmHost {
 
     fn ws_connect(&mut self) {
         unsafe { ffi::host_ws_connect() }
+    }
+
+    fn has_proxy(&self) -> bool {
+        unsafe { ffi::host_has_proxy() != 0 }
     }
 
     fn ws_send_text(&mut self, text: &str) -> bool {
@@ -449,6 +457,7 @@ pub struct MockHost {
     pub timeouts: Vec<(i32, i32)>,
     pub downloads: Vec<(String, Vec<u8>)>,
     pub ws_connects: usize,
+    pub proxy_enabled: bool,
     pub ws_ready: bool,
     pub ws_buffered: u32,
     pub ws_sent_text: Vec<String>,
@@ -477,6 +486,7 @@ impl Default for MockHost {
             timeouts: Vec::new(),
             downloads: Vec::new(),
             ws_connects: 0,
+            proxy_enabled: true,
             ws_ready: true,
             ws_buffered: 0,
             ws_sent_text: Vec::new(),
@@ -485,6 +495,17 @@ impl Default for MockHost {
             gl_appends: Vec::new(),
             render_calls: Vec::new(),
             canvas_aspect: 16.0 / 9.0,
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl MockHost {
+    /// Creates a mock host configured for standalone download-only mode without a proxy.
+    pub fn standalone() -> Self {
+        Self {
+            proxy_enabled: false,
+            ..Self::default()
         }
     }
 }
@@ -563,6 +584,10 @@ impl FrontendHost for MockHost {
 
     fn ws_connect(&mut self) {
         self.ws_connects += 1;
+    }
+
+    fn has_proxy(&self) -> bool {
+        self.proxy_enabled
     }
 
     fn ws_send_text(&mut self, text: &str) -> bool {

@@ -81,8 +81,16 @@
         <aside class="sidebar">
             <section class="panel">
                 <div class="panel-header">
-                    <h2>Printers <span class="sub-hint">(Shared Live Status)</span></h2>
+                    <h2>Printers <span id="printers-sub-hint" class="sub-hint">(Download Only)</span></h2>
                     <button id="btn-toggle-add" class="btn btn-sm btn-secondary" type="button">+ Add</button>
+                </div>
+
+                <div id="standalone-printer-wrap" class="standalone-printer-wrap hidden">
+                    <div class="form-row">
+                        <label for="standalone-model">Printer Model</label>
+                        <select id="standalone-model"></select>
+                    </div>
+                    <div id="standalone-printer-meta" class="standalone-printer-meta"></div>
                 </div>
 
                 <form id="add-printer-form" class="add-printer-form hidden">
@@ -114,7 +122,7 @@
                     <div class="empty-state">No printers registered on proxy.</div>
                 </div>
 
-                <div class="printer-actions">
+                <div id="printer-actions" class="printer-actions">
                     <button id="btn-poll-status" class="btn btn-sm btn-secondary" type="button" disabled>Poll Status</button>
                     <button id="btn-pause" class="btn btn-sm btn-secondary" type="button" disabled>Pause</button>
                     <button id="btn-resume" class="btn btn-sm btn-secondary" type="button" disabled>Resume</button>

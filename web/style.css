@@ -458,7 +458,22 @@ body {
     color: var(--text-muted);
 }
 
-/* Add Printer Form */
+/* Add Printer Form & Standalone Model Selector */
+.standalone-printer-wrap {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.standalone-printer-meta {
+    font-size: 11px;
+    color: var(--text-muted);
+}
+
 .add-printer-form {
     background: var(--bg-card);
     border: 1px solid var(--border);

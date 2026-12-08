@@ -38,6 +38,7 @@ fn main() {
         "AP_SSID",
         "AP_PASS",
         "AP_CHANNEL",
+        "ASSET_BASE_URL",
         "PRINTER_HOST",
         "PRINTER_PORT",
         "PRINTER_NAME",
@@ -47,16 +48,61 @@ fn main() {
     }
 
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
-    if target_arch == "riscv32" && env::var_os("CARGO_FEATURE_ESP32C6").is_some() {
+    let is_esp32c6 = env::var_os("CARGO_FEATURE_ESP32C6").is_some();
+    if target_arch == "riscv32" && is_esp32c6 {
         println!("cargo:rustc-link-arg-bins=-Tlinkall.x");
     }
 
-    let (index_file, index_gz) = pack_asset(Some(&index_src), "index.html", &out_dir);
-    let (style_file, style_gz) = pack_asset(Some(&style_src), "style.css", &out_dir);
-    let (boot_file, boot_gz) = pack_asset(Some(&boot_src), "boot.js", &out_dir);
-    let (goat_svg_file, goat_svg_gz) = pack_asset(Some(&goat_svg_src), "goat.svg", &out_dir);
+    let asset_base = match env::var("ASSET_BASE_URL") {
+        Ok(val) => val.trim().trim_end_matches('/').to_string(),
+        Err(_) if is_esp32c6 => "https://gslicer.swarm.im".to_string(),
+        Err(_) => String::new(),
+    };
+    let thin_proxy_html = !asset_base.is_empty();
 
-    let wasm_src = if web_wasm_src.is_file() {
+    let raw_index = fs::read_to_string(&index_src).unwrap_or_default();
+    let proxy_index = if thin_proxy_html {
+        raw_index
+            .replace("href=\"/style.css\"", &format!("href=\"{asset_base}/style.css\""))
+            .replace(
+                "src=\"/assets/goat.svg\"",
+                &format!("src=\"{asset_base}/assets/goat.svg\""),
+            )
+            .replace(
+                "<script type=\"module\" src=\"/boot.js\"></script>",
+                &format!(
+                    "<script>window.GSLICER_CONFIG={{proxy:true,assetBase:\"{asset_base}\"}};</script>\n    <script type=\"module\" src=\"{asset_base}/boot.js\"></script>"
+                ),
+            )
+    } else {
+        raw_index.replace(
+            "<script type=\"module\" src=\"/boot.js\"></script>",
+            "<script>window.GSLICER_CONFIG={proxy:true};</script>\n    <script type=\"module\" src=\"/boot.js\"></script>",
+        )
+    };
+    let generated_index = out_dir.join("proxy_index.html");
+    fs::write(&generated_index, proxy_index).expect("write proxy_index.html");
+
+    let (index_file, index_gz) = pack_asset(Some(&generated_index), "index.html", &out_dir);
+    let (style_file, style_gz) = if thin_proxy_html {
+        pack_asset(None, "style.css", &out_dir)
+    } else {
+        pack_asset(Some(&style_src), "style.css", &out_dir)
+    };
+    let (boot_file, boot_gz) = if thin_proxy_html {
+        pack_asset(None, "boot.js", &out_dir)
+    } else {
+        pack_asset(Some(&boot_src), "boot.js", &out_dir)
+    };
+    let (goat_svg_file, goat_svg_gz) = if thin_proxy_html {
+        pack_asset(None, "goat.svg", &out_dir)
+    } else {
+        pack_asset(Some(&goat_svg_src), "goat.svg", &out_dir)
+    };
+
+    let wasm_src = if thin_proxy_html {
+        None
+    } else if web_wasm_src.is_file() {
         Some(web_wasm_src)
     } else if target_wasm_src.is_file() {
         Some(target_wasm_src)

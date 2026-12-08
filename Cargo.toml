@@ -13,3 +13,10 @@ version = "1.0.0"
 edition = "2021"
 license = "AGPL-3.0-or-later"
 description = "Web based slicer"
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

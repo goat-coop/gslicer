@@ -563,14 +563,17 @@ impl WasmRuntime {
         Ok(())
     }
 
+    #[cfg(feature = "legacy-abi")]
     fn set_error(&mut self, msg: &str) -> i32 {
         self.last_error = msg.as_bytes().to_vec();
         -1
     }
 }
 
+#[cfg(feature = "legacy-abi")]
 static RUNTIME: OnceLock<Mutex<WasmRuntime>> = OnceLock::new();
 
+#[cfg(feature = "legacy-abi")]
 fn runtime() -> &'static Mutex<WasmRuntime> {
     RUNTIME.get_or_init(|| Mutex::new(WasmRuntime::new()))
 }
@@ -583,6 +586,7 @@ unsafe fn read_bytes<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
     }
 }
 
+#[cfg(feature = "legacy-abi")]
 fn with_rt<F>(f: F) -> i32
 where
     F: FnOnce(&mut WasmRuntime) -> Result<i32, String>,
@@ -610,42 +614,49 @@ pub unsafe extern "C" fn gslicer_dealloc(ptr: *mut u8, len: usize) {
     }
 }
 
+#[cfg(feature = "legacy-abi")]
 #[no_mangle]
 pub extern "C" fn gslicer_result_ptr() -> *const u8 {
     let rt = runtime().lock().unwrap();
     rt.last_result.as_ptr()
 }
 
+#[cfg(feature = "legacy-abi")]
 #[no_mangle]
 pub extern "C" fn gslicer_result_len() -> usize {
     let rt = runtime().lock().unwrap();
     rt.last_result.len()
 }
 
+#[cfg(feature = "legacy-abi")]
 #[no_mangle]
 pub extern "C" fn gslicer_binary_ptr() -> *const u8 {
     let rt = runtime().lock().unwrap();
     rt.last_binary.as_ptr()
 }
 
+#[cfg(feature = "legacy-abi")]
 #[no_mangle]
 pub extern "C" fn gslicer_binary_len() -> usize {
     let rt = runtime().lock().unwrap();
     rt.last_binary.len()
 }
 
+#[cfg(feature = "legacy-abi")]
 #[no_mangle]
 pub extern "C" fn gslicer_error_ptr() -> *const u8 {
     let rt = runtime().lock().unwrap();
     rt.last_error.as_ptr()
 }
 
+#[cfg(feature = "legacy-abi")]
 #[no_mangle]
 pub extern "C" fn gslicer_error_len() -> usize {
     let rt = runtime().lock().unwrap();
     rt.last_error.len()
 }
 
+#[cfg(feature = "legacy-abi")]
 #[no_mangle]
 pub extern "C" fn gslicer_list_models() -> i32 {
     with_rt(|rt| {
@@ -654,6 +665,7 @@ pub extern "C" fn gslicer_list_models() -> i32 {
     })
 }
 
+#[cfg(feature = "legacy-abi")]
 #[no_mangle]
 pub unsafe extern "C" fn gslicer_create_profile(req_ptr: *const u8, req_len: usize) -> i32 {
     let bytes = read_bytes(req_ptr, req_len);
@@ -665,6 +677,7 @@ pub unsafe extern "C" fn gslicer_create_profile(req_ptr: *const u8, req_len: usi
     })
 }
 
+#[cfg(feature = "legacy-abi")]
 #[no_mangle]
 pub unsafe extern "C" fn gslicer_load_stl(
     stl_ptr: *const u8,
@@ -685,6 +698,7 @@ pub unsafe extern "C" fn gslicer_load_stl(
     })
 }
 
+#[cfg(feature = "legacy-abi")]
 #[no_mangle]
 pub unsafe extern "C" fn gslicer_load_demo_cube(opts_ptr: *const u8, opts_len: usize) -> i32 {
     let opts_bytes = read_bytes(opts_ptr, opts_len);
@@ -699,6 +713,7 @@ pub unsafe extern "C" fn gslicer_load_demo_cube(opts_ptr: *const u8, opts_len: u
     })
 }
 
+#[cfg(feature = "legacy-abi")]
 #[no_mangle]
 pub unsafe extern "C" fn gslicer_recenter_mesh(opts_ptr: *const u8, opts_len: usize) -> i32 {
     let opts_bytes = read_bytes(opts_ptr, opts_len);
@@ -713,6 +728,7 @@ pub unsafe extern "C" fn gslicer_recenter_mesh(opts_ptr: *const u8, opts_len: us
     })
 }
 
+#[cfg(feature = "legacy-abi")]
 #[no_mangle]
 pub unsafe extern "C" fn gslicer_slice_begin(settings_ptr: *const u8, settings_len: usize) -> i32 {
     let bytes = read_bytes(settings_ptr, settings_len);
@@ -727,6 +743,7 @@ pub unsafe extern "C" fn gslicer_slice_begin(settings_ptr: *const u8, settings_l
     })
 }
 
+#[cfg(feature = "legacy-abi")]
 #[no_mangle]
 pub extern "C" fn gslicer_slice_step(max_layers: u32) -> i32 {
     with_rt(|rt| {
@@ -735,6 +752,7 @@ pub extern "C" fn gslicer_slice_step(max_layers: u32) -> i32 {
     })
 }
 
+#[cfg(feature = "legacy-abi")]
 #[no_mangle]
 pub extern "C" fn gslicer_get_toolpath(max_layer_idx: i32) -> i32 {
     with_rt(|rt| {
@@ -743,6 +761,7 @@ pub extern "C" fn gslicer_get_toolpath(max_layer_idx: i32) -> i32 {
     })
 }
 
+#[cfg(feature = "legacy-abi")]
 #[no_mangle]
 pub extern "C" fn gslicer_get_toolpath_range(
     start_layer: i32,
@@ -756,6 +775,7 @@ pub extern "C" fn gslicer_get_toolpath_range(
     })
 }
 
+#[cfg(feature = "legacy-abi")]
 #[no_mangle]
 pub unsafe extern "C" fn gslicer_package_job(req_ptr: *const u8, req_len: usize) -> i32 {
     let bytes = read_bytes(req_ptr, req_len);
@@ -767,6 +787,7 @@ pub unsafe extern "C" fn gslicer_package_job(req_ptr: *const u8, req_len: usize)
     })
 }
 
+#[cfg(feature = "legacy-abi")]
 #[no_mangle]
 pub unsafe extern "C" fn gslicer_session_create(req_ptr: *const u8, req_len: usize) -> i32 {
     let bytes = read_bytes(req_ptr, req_len);
@@ -778,6 +799,7 @@ pub unsafe extern "C" fn gslicer_session_create(req_ptr: *const u8, req_len: usi
     })
 }
 
+#[cfg(feature = "legacy-abi")]
 #[no_mangle]
 pub unsafe extern "C" fn gslicer_session_feed(
     handle: u32,
@@ -791,6 +813,7 @@ pub unsafe extern "C" fn gslicer_session_feed(
     })
 }
 
+#[cfg(feature = "legacy-abi")]
 #[no_mangle]
 pub extern "C" fn gslicer_session_poll(handle: u32) -> i32 {
     with_rt(|rt| {
@@ -799,6 +822,7 @@ pub extern "C" fn gslicer_session_poll(handle: u32) -> i32 {
     })
 }
 
+#[cfg(feature = "legacy-abi")]
 #[no_mangle]
 pub extern "C" fn gslicer_session_close(handle: u32) {
     let mut rt = runtime().lock().unwrap();

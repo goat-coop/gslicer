@@ -212,7 +212,24 @@ fn serve_static_http(stream: &mut TcpStream, clean_path: &str, web_dir: &Path, w
     };
 
     if let Some(file_path) = target_file {
-        if let Ok(bytes) = std::fs::read(&file_path) {
+        if let Ok(mut bytes) = std::fs::read(&file_path) {
+            if (clean_path == "/" || clean_path == "/index.html")
+                && !bytes.is_empty()
+            {
+                if let Ok(html) = std::str::from_utf8(&bytes) {
+                    const BOOT_TAG: &str = "<script type=\"module\" src=\"/boot.js\"></script>";
+                    if html.contains(BOOT_TAG) && !html.contains("GSLICER_CONFIG") {
+                        let injected = html.replacen(
+                            BOOT_TAG,
+                            &format!(
+                                "<script>window.GSLICER_CONFIG={{proxy:true}};</script>\n    {BOOT_TAG}"
+                            ),
+                            1,
+                        );
+                        bytes = injected.into_bytes();
+                    }
+                }
+            }
             let mime = if clean_path == "/" {
                 "text/html; charset=utf-8"
             } else {

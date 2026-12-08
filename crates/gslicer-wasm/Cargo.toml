@@ -8,6 +8,9 @@ description.workspace = true
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+legacy-abi = []
+
 [dependencies]
 gslicer-core = { path = "../gslicer-core" }
 gslicer-drivers = { path = "../gslicer-drivers" }

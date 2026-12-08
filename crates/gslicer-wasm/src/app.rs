@@ -209,6 +209,8 @@ pub struct FrontendApp {
     slice_pending_settings: Option<SliceSettings>,
     sliced_layers: usize,
     sliced_settings: Option<SliceSettings>,
+    proxy_enabled: bool,
+    standalone_model_id: String,
     ws_connected: bool,
     next_channel_id: u16,
     channels: BTreeMap<u16, ActiveChannel>,
@@ -248,6 +250,8 @@ impl FrontendApp {
             slice_pending_settings: None,
             sliced_layers: 0,
             sliced_settings: None,
+            proxy_enabled: true,
+            standalone_model_id: "flashforge-adventurer-3-lite".into(),
             ws_connected: false,
             next_channel_id: 1,
             channels: BTreeMap::new(),
@@ -265,22 +269,59 @@ impl FrontendApp {
     /// Initializes the UI, populates printer models and materials, starts WebSocket connection, and schedules background polling.
     pub fn init(&mut self, host: &mut impl FrontendHost) {
         self.models = self.runtime.registry.supported_models();
+        self.proxy_enabled = host.has_proxy();
         self.show_mesh_pref = true;
         self.show_travel_pref = host.dom_get_checked("chk-show-travel");
 
         host.dom_set_text("wasm-status", "WASM: Ready");
         host.dom_set_class_name("wasm-status", "pill pill-ok");
-        host.dom_set_text("ws-status", "Proxy: Connecting");
-        host.dom_set_class_name("ws-status", "pill pill-warn");
+        host.dom_set_text(
+            "ws-status",
+            if self.proxy_enabled {
+                "Proxy: Connecting"
+            } else {
+                "Proxy: Standalone"
+            },
+        );
+        host.dom_set_class_name(
+            "ws-status",
+            if self.proxy_enabled {
+                "pill pill-warn"
+            } else {
+                "pill pill-muted"
+            },
+        );
+
+        host.dom_toggle_class("standalone-printer-wrap", "hidden", self.proxy_enabled);
+        host.dom_toggle_class("btn-toggle-add", "hidden", !self.proxy_enabled);
+        host.dom_toggle_class("printer-list", "hidden", !self.proxy_enabled);
+        host.dom_toggle_class("printer-actions", "hidden", !self.proxy_enabled);
+        host.dom_toggle_class("btn-upload-print", "hidden", !self.proxy_enabled);
+        host.dom_toggle_class("btn-upload-only", "hidden", !self.proxy_enabled);
+        host.dom_set_text(
+            "printers-sub-hint",
+            if self.proxy_enabled {
+                "(Shared Live Status)"
+            } else {
+                "(Download Only)"
+            },
+        );
 
         self.populate_models_dropdown(host);
         self.viewport.init_bed(host);
-        self.sync_active_profile_from_printer(host, None);
+        if self.proxy_enabled {
+            self.sync_active_profile_from_printer(host, None);
+        } else {
+            let model_id = self.standalone_model_id.clone();
+            self.sync_active_profile_from_model(host, &model_id);
+        }
         self.populate_materials_dropdown(host);
-        self.render_printers(host);
+        if self.proxy_enabled {
+            self.render_printers(host);
+            host.ws_connect();
+            host.set_timeout(TAG_BG_POLL, BG_POLL_INTERVAL_MS);
+        }
         self.sync_controls(host);
-        host.ws_connect();
-        host.set_timeout(TAG_BG_POLL, BG_POLL_INTERVAL_MS);
         self.viewport.render_if_needed(host);
     }
 
@@ -358,6 +399,14 @@ impl FrontendApp {
                 let model_id = host.dom_get_value("add-model");
                 if let Some(m) = self.models.iter().find(|m| m.model_id == model_id) {
                     host.dom_set_value("add-port", &m.default_port.to_string());
+                }
+            }
+            "standalone-model" => {
+                let model_id = host.dom_get_value("standalone-model");
+                if !model_id.is_empty() {
+                    self.standalone_model_id = model_id.clone();
+                    self.sync_active_profile_from_model(host, &model_id);
+                    self.sync_controls(host);
                 }
             }
             "set-material" => {
@@ -708,7 +757,7 @@ impl FrontendApp {
                 }
             }
             TAG_WS_RECONNECT => {
-                if !self.ws_connected {
+                if self.proxy_enabled && !self.ws_connected {
                     host.dom_set_text("ws-status", "Proxy: Connecting");
                     host.dom_set_class_name("ws-status", "pill pill-warn");
                     host.ws_connect();
@@ -726,6 +775,9 @@ impl FrontendApp {
                 }
             }
             TAG_BG_POLL => {
+                if !self.proxy_enabled {
+                    return;
+                }
                 if self.ws_connected {
                     if let Some(p) = self.selected_printer() {
                         let busy = self.busy_printers.contains(&p.id);
@@ -769,6 +821,9 @@ impl FrontendApp {
     /// Handles WebSocket disconnection and schedules automatic reconnect.
     pub fn on_ws_close(&mut self, host: &mut impl FrontendHost) {
         self.ws_connected = false;
+        if !self.proxy_enabled {
+            return;
+        }
         host.dom_set_text("ws-status", "Proxy: Offline");
         host.dom_set_class_name("ws-status", "pill pill-err");
 
@@ -1174,6 +1229,15 @@ impl FrontendApp {
     }
 
     fn start_upload(&mut self, host: &mut impl FrontendHost, start_after: bool) {
+        if !self.proxy_enabled {
+            self.show_toast(
+                host,
+                "Direct printing requires a GSlicer proxy; use Download instead",
+                true,
+                3500,
+            );
+            return;
+        }
         let Some(printer) = self.selected_printer() else {
             self.show_toast(host, "Select a printer first", true, 3500);
             return;
@@ -1629,7 +1693,7 @@ impl FrontendApp {
         }
     }
 
-    fn populate_models_dropdown(&self, host: &mut impl FrontendHost) {
+    fn populate_models_dropdown(&mut self, host: &mut impl FrontendHost) {
         let mut html = String::new();
         for m in &self.models {
             let _ = write!(
@@ -1643,6 +1707,7 @@ impl FrontendApp {
             );
         }
         host.dom_set_html("add-model", &html);
+        host.dom_set_html("standalone-model", &html);
 
         let default = self
             .models
@@ -1650,9 +1715,24 @@ impl FrontendApp {
             .find(|m| m.model_id == "flashforge-adventurer-3-lite")
             .or_else(|| self.models.first());
         if let Some(m) = default {
+            self.standalone_model_id = m.model_id.clone();
             host.dom_set_value("add-model", &m.model_id);
             host.dom_set_value("add-port", &m.default_port.to_string());
+            host.dom_set_value("standalone-model", &m.model_id);
         }
+    }
+
+    fn sync_active_profile_from_model(&mut self, host: &mut impl FrontendHost, model_id: &str) {
+        let target_model = self
+            .models
+            .iter()
+            .find(|m| m.model_id == model_id)
+            .map(|m| m.model_id.as_str())
+            .or_else(|| self.models.first().map(|m| m.model_id.as_str()))
+            .unwrap_or("reprap-generic")
+            .to_string();
+        let key = format!("standalone|{target_model}");
+        self.apply_active_profile(host, &key, &target_model, "local", "", "", 0);
     }
 
     fn sync_active_profile_from_printer(
@@ -1664,10 +1744,6 @@ impl FrontendApp {
             Some(p) => format!("{}|{}|{}|{}|{}", p.id, p.model, p.driver_id, p.host, p.port),
             None => "default".into(),
         };
-        if key == self.active_profile_key && self.active_profile.is_some() {
-            return;
-        }
-
         let target_model = printer
             .and_then(|p| {
                 self.models
@@ -1688,12 +1764,30 @@ impl FrontendApp {
                     .map(|m| m.model_id.as_str())
             })
             .or_else(|| self.models.first().map(|m| m.model_id.as_str()))
-            .unwrap_or("reprap-generic");
+            .unwrap_or("reprap-generic")
+            .to_string();
 
         let req_id = printer.map(|p| p.id.as_str()).unwrap_or("local");
         let req_name = printer.map(|p| p.name.as_str()).unwrap_or("");
         let req_host = printer.map(|p| p.host.as_str()).unwrap_or("");
         let req_port = printer.map(|p| p.port).unwrap_or(0);
+        self.apply_active_profile(host, &key, &target_model, req_id, req_name, req_host, req_port);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_active_profile(
+        &mut self,
+        host: &mut impl FrontendHost,
+        key: &str,
+        target_model: &str,
+        req_id: &str,
+        req_name: &str,
+        req_host: &str,
+        req_port: u16,
+    ) {
+        if key == self.active_profile_key && self.active_profile.is_some() {
+            return;
+        }
 
         match self
             .runtime
@@ -1701,7 +1795,7 @@ impl FrontendApp {
             .create_profile(target_model, req_id, req_name, req_host, req_port)
         {
             Ok(profile) => {
-                self.active_profile_key = key;
+                self.active_profile_key = key.to_string();
                 let center = profile.uses_center_origin();
                 let origin_label = if center { "Center" } else { "Corner" };
                 host.dom_set_text(
@@ -1711,6 +1805,19 @@ impl FrontendApp {
                         profile.bed_width, profile.bed_depth, profile.bed_height
                     ),
                 );
+                if !self.proxy_enabled {
+                    host.dom_set_text(
+                        "standalone-printer-meta",
+                        &format!(
+                            "Format: {} · {} × {} × {} mm · {} · No proxy connected",
+                            profile.file_extension(),
+                            profile.bed_width,
+                            profile.bed_depth,
+                            profile.bed_height,
+                            origin_label
+                        ),
+                    );
+                }
                 self.viewport.set_bed(
                     host,
                     profile.bed_width,
@@ -1916,7 +2023,8 @@ impl FrontendApp {
         host.dom_set_disabled("btn-slice", !self.mesh_loaded || self.slicing);
         host.dom_set_disabled("btn-download", self.sliced_layers == 0 || self.slicing);
 
-        let can_upload = self.sliced_layers > 0
+        let can_upload = self.proxy_enabled
+            && self.sliced_layers > 0
             && !self.slicing
             && self.ws_connected
             && has_net_ff
@@ -1925,7 +2033,7 @@ impl FrontendApp {
         host.dom_set_disabled("btn-upload-print", !can_upload);
         host.dom_set_disabled("btn-upload-only", !can_upload);
 
-        let can_control = self.ws_connected && has_net_ff && !is_busy;
+        let can_control = self.proxy_enabled && self.ws_connected && has_net_ff && !is_busy;
         host.dom_set_disabled("btn-poll-status", !can_control);
         host.dom_set_disabled("btn-pause", !can_control);
         host.dom_set_disabled("btn-resume", !can_control);
@@ -2587,5 +2695,68 @@ mod tests {
         assert_eq!(single.model_tool, 0);
         assert_eq!(single.support_tool, None);
         assert_eq!(single.swap_at_layer, None);
+    }
+
+    #[test]
+    fn standalone_mode_selects_printer_without_proxy_and_downloads_job() {
+        let mut host = MockHost::standalone();
+        let mut app = FrontendApp::new();
+        app.init(&mut host);
+
+        assert_eq!(host.ws_connects, 0);
+        assert_eq!(host.texts.get("printers-sub-hint").map(String::as_str), Some("(Download Only)"));
+        assert_eq!(host.disabled.get("btn-upload-print"), Some(&true));
+        assert_eq!(host.disabled.get("btn-upload-only"), Some(&true));
+        assert!(host
+            .classes
+            .get("btn-upload-print")
+            .is_some_and(|c| c.iter().any(|cls| cls == "hidden")));
+        assert!(!host
+            .classes
+            .get("standalone-printer-wrap")
+            .is_some_and(|c| c.iter().any(|cls| cls == "hidden")));
+
+        // Default model downloads .gx without needing a WebSocket proxy.
+        app.on_click(&mut host, "btn-demo-cube");
+        app.on_click(&mut host, "btn-slice");
+        for i in 1..200 {
+            if !app.slicing {
+                break;
+            }
+            host.now = f64::from(i) * 16.0;
+            app.on_frame(&mut host);
+        }
+        assert!(!app.slicing);
+        assert_eq!(host.disabled.get("btn-download"), Some(&false));
+        assert_eq!(host.disabled.get("btn-upload-print"), Some(&true));
+
+        app.on_click(&mut host, "btn-download");
+        assert_eq!(host.downloads.len(), 1);
+        assert!(host.downloads[0].0.ends_with(".gx"));
+
+        // Selecting a Dreamer enables the dual-extruder panel and updates bed dimensions.
+        host.values.insert("standalone-model".into(), "flashforge-dreamer".into());
+        app.on_input(&mut host, "standalone-model");
+        assert!(host.texts.get("hud-bed").unwrap().contains("230 × 150 × 140"));
+        assert!(!host
+            .classes
+            .get("dual-extruder-panel")
+            .is_some_and(|c| c.iter().any(|cls| cls == "hidden")));
+
+        // Switching to a RepRap model re-centers the mesh and downloads .gcode after slicing.
+        host.values.insert("standalone-model".into(), "reprap-generic".into());
+        app.on_input(&mut host, "standalone-model");
+        app.on_click(&mut host, "btn-slice");
+        for i in 1..200 {
+            if !app.slicing {
+                break;
+            }
+            host.now = f64::from(i) * 16.0;
+            app.on_frame(&mut host);
+        }
+        assert!(!app.slicing);
+        app.on_click(&mut host, "btn-download");
+        assert_eq!(host.downloads.len(), 2);
+        assert!(host.downloads[1].0.ends_with(".gcode"));
     }
 }

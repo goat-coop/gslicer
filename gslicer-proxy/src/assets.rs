@@ -38,22 +38,22 @@ pub fn has_wasm() -> bool {
 pub fn lookup(path: &str) -> Option<EmbeddedAsset> {
     let clean = path.split(['?', '#']).next().unwrap_or("/");
     match clean {
-        "/" | "/index.html" => Some(EmbeddedAsset {
+        "/" | "/index.html" if !EMBEDDED_INDEX.is_empty() => Some(EmbeddedAsset {
             bytes: EMBEDDED_INDEX,
             content_type: "text/html; charset=utf-8",
             gzip: EMBEDDED_INDEX_GZIP,
         }),
-        "/style.css" => Some(EmbeddedAsset {
+        "/style.css" if !EMBEDDED_STYLE.is_empty() => Some(EmbeddedAsset {
             bytes: EMBEDDED_STYLE,
             content_type: "text/css; charset=utf-8",
             gzip: EMBEDDED_STYLE_GZIP,
         }),
-        "/boot.js" => Some(EmbeddedAsset {
+        "/boot.js" if !EMBEDDED_BOOT.is_empty() => Some(EmbeddedAsset {
             bytes: EMBEDDED_BOOT,
             content_type: "application/javascript; charset=utf-8",
             gzip: EMBEDDED_BOOT_GZIP,
         }),
-        "/assets/goat.svg" | "/goat.svg" => Some(EmbeddedAsset {
+        "/assets/goat.svg" | "/goat.svg" if !EMBEDDED_GOAT_SVG.is_empty() => Some(EmbeddedAsset {
             bytes: EMBEDDED_GOAT_SVG,
             content_type: "image/svg+xml",
             gzip: EMBEDDED_GOAT_SVG_GZIP,

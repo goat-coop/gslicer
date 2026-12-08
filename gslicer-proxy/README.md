@@ -31,7 +31,10 @@ Optional environment variables:
 - `AP_SSID` (default `UpStart 3D Printers` -> SoftAP on `192.168.4.1/24` with DHCP pool `192.168.4.10–192.168.4.25`)
 - `AP_PASS` (default `k9p4mx2vr8nl` -> WPA2-PSK CCMP/AES; set empty for open AP)
 - `AP_CHANNEL` (default `1`, valid `1..=13`, applies in AP-only mode when `WIFI_SSID` is empty)
+- `ASSET_BASE_URL` (default `https://gslicer.swarm.im` for ESP32-C6 thin HTML mode: ESP32-C6 serves only `index.html` with `window.GSLICER_CONFIG = { proxy: true, assetBase: "https://gslicer.swarm.im" }`, and the browser fetches `style.css`, `boot.js`, `goat.svg`, and `gslicer.wasm` from the CDN. Set `ASSET_BASE_URL=""` to embed all assets locally in flash for fully offline AP-only use.)
 - `PRINTER_HOST` / `PRINTER_PORT` / `PRINTER_NAME` / `PRINTER_DRIVER` (optional pre-registered printer IPv4)
+
+Note: When using `ASSET_BASE_URL` (cross-origin CDN hosting such as `https://gslicer.swarm.im/`), ensure the CDN serves static files with `Access-Control-Allow-Origin: *` and `Content-Type: application/wasm` for `.wasm`.
 
 The firmware automatically routes printer IPv4 addresses in `192.168.4.x` over the SoftAP interface and all other addresses over the main STA Wi-Fi interface. When `WIFI_SSID` is omitted, the ESP32-C6 runs in SoftAP-only mode serving `http://192.168.4.1/`.
 
