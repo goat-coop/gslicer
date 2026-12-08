@@ -12,6 +12,7 @@ fn main() {
     let index_src = web_dir.join("index.html");
     let style_src = web_dir.join("style.css");
     let boot_src = web_dir.join("boot.js");
+    let goat_svg_src = repo_root.join("assets").join("goat.svg");
     let web_wasm_src = web_dir.join("gslicer.wasm");
     let target_wasm_src = repo_root
         .join("target")
@@ -23,6 +24,7 @@ fn main() {
         &index_src,
         &style_src,
         &boot_src,
+        &goat_svg_src,
         &web_wasm_src,
         &target_wasm_src,
     ] {
@@ -32,6 +34,7 @@ fn main() {
     let (index_file, index_gz) = pack_asset(Some(&index_src), "index.html", &out_dir);
     let (style_file, style_gz) = pack_asset(Some(&style_src), "style.css", &out_dir);
     let (boot_file, boot_gz) = pack_asset(Some(&boot_src), "boot.js", &out_dir);
+    let (goat_svg_file, goat_svg_gz) = pack_asset(Some(&goat_svg_src), "goat.svg", &out_dir);
 
     let wasm_src = if web_wasm_src.is_file() {
         Some(web_wasm_src)
@@ -50,6 +53,8 @@ fn main() {
          pub const EMBEDDED_STYLE_GZIP: bool = {style_gz};\n\
          pub const EMBEDDED_BOOT: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{boot_file}\"));\n\
          pub const EMBEDDED_BOOT_GZIP: bool = {boot_gz};\n\
+         pub const EMBEDDED_GOAT_SVG: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{goat_svg_file}\"));\n\
+         pub const EMBEDDED_GOAT_SVG_GZIP: bool = {goat_svg_gz};\n\
          pub const EMBEDDED_WASM: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{wasm_file}\"));\n\
          pub const EMBEDDED_WASM_GZIP: bool = {wasm_gz};\n\
          pub const HAS_EMBEDDED_WASM: bool = {has_wasm};\n"

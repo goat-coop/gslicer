@@ -1381,6 +1381,16 @@ impl Slicer {
             })
             .collect();
 
+        let mut perim_k0: Vec<Vec<Polyline2D>> = Vec::with_capacity(layer.contours.len());
+        for (idx_c, contour) in layer.contours.iter().enumerate() {
+            let hole = is_hole[idx_c];
+            let mut loops = offset_contour_directed_multi(contour, 0.5 * settings.extrusion_width, hole);
+            if loops.is_empty() {
+                loops.push(contour.clone());
+            }
+            perim_k0.push(loops);
+        }
+
         let holes: Vec<&Polyline2D> = layer
             .contours
             .iter()
@@ -1393,32 +1403,54 @@ impl Slicer {
             .enumerate()
             .filter_map(|(i, c)| (!is_hole[i] && c.closed).then_some(c))
             .collect();
+        let hole_k0: Vec<&Polyline2D> = perim_k0
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| is_hole[*i])
+            .flat_map(|(_, loops)| loops.iter().filter(|lp| lp.closed))
+            .collect();
+        let outer_k0: Vec<&Polyline2D> = perim_k0
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !is_hole[*i])
+            .flat_map(|(_, loops)| loops.iter().filter(|lp| lp.closed))
+            .collect();
 
         let mut infill_bounds = Vec::new();
         let mut is_outer_perim = Vec::new();
         for (idx_c, contour) in layer.contours.iter().enumerate() {
             let hole = is_hole[idx_c];
-            let mut last_valid: Vec<Polyline2D> = Vec::new();
-            for k in 0..settings.perimeters {
+            let mut last_valid = perim_k0[idx_c].clone();
+            if settings.perimeters > 0 {
+                for lp in &last_valid {
+                    layer.perimeters.push(lp.clone());
+                    is_outer_perim.push(true);
+                }
+            }
+            for k in 1..settings.perimeters {
                 let offset_dist = (0.5 + k as f64) * settings.extrusion_width;
                 let mut loops = offset_contour_directed_multi(contour, offset_dist, hole);
-                if k > 0 {
-                    if hole {
-                        loops.retain(|lp| loop_points_and_mids_all(lp, |p| outers.iter().any(|o| point_in_contour(p, o))));
-                    } else {
-                        loops.retain(|lp| loop_points_and_mids_all(lp, |p| holes.iter().all(|h| !point_in_contour(p, h))));
-                    }
+                if hole {
+                    loops.retain(|lp| {
+                        loop_points_and_mids_all(lp, |p| {
+                            outers.iter().any(|o| point_in_contour(p, o))
+                                && outer_k0.iter().any(|o| point_in_contour(p, o))
+                        })
+                    });
+                } else {
+                    loops.retain(|lp| {
+                        loop_points_and_mids_all(lp, |p| {
+                            holes.iter().all(|h| !point_in_contour(p, h))
+                                && hole_k0.iter().all(|h| !point_in_contour(p, h))
+                        })
+                    });
                 }
                 if loops.is_empty() {
-                    if k == 0 {
-                        loops.push(contour.clone());
-                    } else {
-                        break;
-                    }
+                    break;
                 }
                 for lp in &loops {
                     layer.perimeters.push(lp.clone());
-                    is_outer_perim.push(k == 0);
+                    is_outer_perim.push(false);
                 }
                 last_valid = loops;
             }

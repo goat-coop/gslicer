@@ -1926,3 +1926,55 @@ fn min_layer_time_slows_small_smokestack_layers() {
     let large_l4 = large_gcode.split(";LAYER:4").nth(1).unwrap().split(";LAYER:5").next().unwrap();
     assert!(large_l4.contains("F2100"), "Large layer should stay at full F2100");
 }
+
+#[test]
+fn high_perimeter_count_never_bleeds_hole_past_outer_wall() {
+    // Thin hollow cylinder (outer r = 3.0 mm, inner hole r = 1.5 mm -> 1.5 mm wall = ~3.5 extrusions).
+    // With perimeters = 4, hole outward expansion must never bleed outside the outer_k0 wall (r <= 2.85).
+    use gslicer_core::{Mesh, Triangle, Vec3};
+    use std::f64::consts::TAU;
+    let n = 32usize;
+    let r_out = 3.0_f64;
+    let r_in = 1.5_f64;
+    let h = 4.0_f64;
+    let mut tris = Vec::new();
+    for i in 0..n {
+        let a0 = TAU * (i as f64) / (n as f64);
+        let a1 = TAU * ((i + 1) as f64) / (n as f64);
+        let (ox0, oy0) = (r_out * a0.cos(), r_out * a0.sin());
+        let (ox1, oy1) = (r_out * a1.cos(), r_out * a1.sin());
+        let (ix0, iy0) = (r_in * a0.cos(), r_in * a0.sin());
+        let (ix1, iy1) = (r_in * a1.cos(), r_in * a1.sin());
+        // Outer wall
+        tris.push(Triangle::new(Vec3::new(ox0, oy0, 0.0), Vec3::new(ox1, oy1, 0.0), Vec3::new(ox1, oy1, h)));
+        tris.push(Triangle::new(Vec3::new(ox0, oy0, 0.0), Vec3::new(ox1, oy1, h), Vec3::new(ox0, oy0, h)));
+        // Inner hole wall
+        tris.push(Triangle::new(Vec3::new(ix0, iy0, 0.0), Vec3::new(ix1, iy1, h), Vec3::new(ix1, iy1, 0.0)));
+        tris.push(Triangle::new(Vec3::new(ix0, iy0, 0.0), Vec3::new(ix0, iy0, h), Vec3::new(ix1, iy1, h)));
+        // Top & bottom caps
+        tris.push(Triangle::new(Vec3::new(ox0, oy0, h), Vec3::new(ox1, oy1, h), Vec3::new(ix1, iy1, h)));
+        tris.push(Triangle::new(Vec3::new(ox0, oy0, h), Vec3::new(ix1, iy1, h), Vec3::new(ix0, iy0, h)));
+        tris.push(Triangle::new(Vec3::new(ox0, oy0, 0.0), Vec3::new(ix1, iy1, 0.0), Vec3::new(ox1, oy1, 0.0)));
+        tris.push(Triangle::new(Vec3::new(ox0, oy0, 0.0), Vec3::new(ix0, iy0, 0.0), Vec3::new(ix1, iy1, 0.0)));
+    }
+    let mut mesh = Mesh::new("thin_tube");
+    mesh.triangles = tris;
+    let mut settings = SliceSettings::default();
+    settings.perimeters = 4;
+    settings.layer_height = 1.0;
+    settings.first_layer_height = 1.0;
+    settings.adhesion_type = AdhesionType::None;
+    let layers = Slicer::slice_mesh(&mesh, &settings);
+    for layer in &layers {
+        for p in &layer.perimeters {
+            for &pt in &p.points {
+                let r = (pt.x * pt.x + pt.y * pt.y).sqrt();
+                assert!(
+                    r <= 2.85 && r >= 1.65,
+                    "Layer {} perimeter bled past tube wall bounds (r={r:.3}): {pt:?}",
+                    layer.index
+                );
+            }
+        }
+    }
+}

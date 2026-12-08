@@ -29,6 +29,10 @@ pub fn has_wasm() -> bool {
 /// let boot = lookup("/boot.js?v=1").expect("boot.js is embedded");
 /// assert_eq!(boot.content_type, "application/javascript; charset=utf-8");
 ///
+/// let logo = lookup("/assets/goat.svg").expect("goat.svg is embedded");
+/// assert_eq!(logo.content_type, "image/svg+xml");
+/// assert!(!logo.bytes.is_empty());
+///
 /// assert!(lookup("/nonexistent").is_none());
 /// ```
 pub fn lookup(path: &str) -> Option<EmbeddedAsset> {
@@ -48,6 +52,11 @@ pub fn lookup(path: &str) -> Option<EmbeddedAsset> {
             bytes: EMBEDDED_BOOT,
             content_type: "application/javascript; charset=utf-8",
             gzip: EMBEDDED_BOOT_GZIP,
+        }),
+        "/assets/goat.svg" | "/goat.svg" => Some(EmbeddedAsset {
+            bytes: EMBEDDED_GOAT_SVG,
+            content_type: "image/svg+xml",
+            gzip: EMBEDDED_GOAT_SVG_GZIP,
         }),
         "/gslicer.wasm" if has_wasm() => Some(EmbeddedAsset {
             bytes: EMBEDDED_WASM,
