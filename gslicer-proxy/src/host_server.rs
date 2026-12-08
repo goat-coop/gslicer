@@ -624,6 +624,8 @@ fn handle_client_message(
             current_file,
             nozzle_temp,
             nozzle_target,
+            nozzle_temp_t1,
+            nozzle_target_t1,
             bed_temp,
             bed_target,
             progress_bytes,
@@ -631,12 +633,14 @@ fn handle_client_message(
             done_needs_clear,
             error,
         } => {
-            let res = hub.lock().unwrap().apply_status_report(
+            let res = hub.lock().unwrap().apply_status_report_with_t1(
                 &printer_id,
                 &machine_status,
                 &current_file,
                 nozzle_temp,
                 nozzle_target,
+                nozzle_temp_t1,
+                nozzle_target_t1,
                 bed_temp,
                 bed_target,
                 progress_bytes,

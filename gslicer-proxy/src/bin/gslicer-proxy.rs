@@ -111,6 +111,8 @@ fn parse_printer_spec(spec: &str) -> Option<PrinterEntry> {
         phase: PrinterPhase::Ready,
         nozzle_temp: 0,
         nozzle_target: 0,
+        nozzle_temp_t1: 0,
+        nozzle_target_t1: 0,
         bed_temp: 0,
         bed_target: 0,
         active_file: String::new(),

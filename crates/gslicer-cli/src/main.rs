@@ -57,6 +57,14 @@ fn print_usage() {
     println!("  --material <preset>          Material preset: petg, pla, tpu, abs, asa");
     println!("  --fan <pct>                  Fan speed percent 0-100 after layer 4 (default: 50)");
     println!("  --first-layer-speed <mm/s>   First layer print & travel speed in mm/s (default: 5)");
+    println!("  --model-tool <0|1>           Primary extruder for model (default: 0)");
+    println!("  --support-tool <0|1>         Extruder for supports and raft (default: model tool)");
+    println!("  --swap-layer <n>             Layer index to swap model to opposite tool (0=off)");
+    println!("  --t1-temp <C>                Secondary extruder (T1) target temperature in C");
+    println!("  --no-prime-tower             Disable dual-extruder prime tower");
+    println!("  --prime-tower-size <mm>      Prime tower XY footprint in mm (default: 15)");
+    println!("  --tool-retract <mm>          Park retract distance on tool change (default: 6)");
+    println!("  --standby-drop <C>           Cooldown drop for idle nozzle during dual prints");
 }
 
 fn run(args: &[String]) -> Result<(), String> {
@@ -83,6 +91,7 @@ fn run(args: &[String]) -> Result<(), String> {
     let mut retract_pause_override: Option<u32> = None;
     let mut retract_dwell_override: Option<u32> = None;
     let mut flow_override: Option<f64> = None;
+    let mut t1_temp_override: Option<i32> = None;
     let mut rot_x_deg: f64 = 0.0;
     let mut rot_y_deg: f64 = 0.0;
     let mut rot_z_deg: f64 = 0.0;
@@ -324,6 +333,61 @@ fn run(args: &[String]) -> Result<(), String> {
                         .map_err(|_| format!("Invalid first layer speed: {raw}"))?,
                 );
             }
+            "--model-tool" => {
+                i += 1;
+                let raw = args.get(i).ok_or("Missing value for --model-tool")?;
+                settings.model_tool = raw
+                    .parse()
+                    .map_err(|_| format!("Invalid --model-tool: {raw}"))?;
+            }
+            "--support-tool" => {
+                i += 1;
+                let raw = args.get(i).ok_or("Missing value for --support-tool")?;
+                let t: u8 = raw
+                    .parse()
+                    .map_err(|_| format!("Invalid --support-tool: {raw}"))?;
+                settings.support_tool = Some(t);
+            }
+            "--swap-layer" => {
+                i += 1;
+                let raw = args.get(i).ok_or("Missing value for --swap-layer")?;
+                let n: usize = raw
+                    .parse()
+                    .map_err(|_| format!("Invalid --swap-layer: {raw}"))?;
+                settings.swap_at_layer = (n > 0).then_some(n);
+            }
+            "--t1-temp" => {
+                i += 1;
+                let raw = args.get(i).ok_or("Missing value for --t1-temp")?;
+                t1_temp_override = Some(
+                    raw.parse()
+                        .map_err(|_| format!("Invalid --t1-temp: {raw}"))?,
+                );
+            }
+            "--no-prime-tower" => {
+                settings.prime_tower = false;
+            }
+            "--prime-tower-size" => {
+                i += 1;
+                let raw = args.get(i).ok_or("Missing value for --prime-tower-size")?;
+                settings.prime_tower_size = raw
+                    .parse()
+                    .map_err(|_| format!("Invalid --prime-tower-size: {raw}"))?;
+            }
+            "--tool-retract" => {
+                i += 1;
+                let raw = args.get(i).ok_or("Missing value for --tool-retract")?;
+                settings.tool_change_retract = raw
+                    .parse()
+                    .map_err(|_| format!("Invalid --tool-retract: {raw}"))?;
+            }
+            "--standby-drop" => {
+                i += 1;
+                let raw = args.get(i).ok_or("Missing value for --standby-drop")?;
+                settings.tool_standby_temp_drop = raw
+                    .parse()
+                    .map_err(|_| format!("Invalid --standby-drop: {raw}"))?;
+            }
             unknown => return Err(format!("Unknown argument: {unknown}")),
         }
         i += 1;
@@ -393,9 +457,12 @@ fn run(args: &[String]) -> Result<(), String> {
     if let Some(flow) = flow_override {
         settings.flow_multiplier = flow;
     }
+    if let Some(t1) = t1_temp_override {
+        profile.second_hotend_temp = t1;
+    }
 
-    if !settings.validate() {
-        return Err("Invalid slice settings".into());
+    if !settings.validate() || !profile.validate() {
+        return Err("Invalid slice settings or printer profile".into());
     }
 
     if retract_test {

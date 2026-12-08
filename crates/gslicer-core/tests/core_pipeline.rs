@@ -2191,3 +2191,146 @@ fn solid_infill_chains_adjacent_passes_without_travel() {
         "Expected continuous solid turnaround connectors with <= 4 travels, got {infill_travels}"
     );
 }
+
+#[test]
+fn dual_extruder_supports_emit_prime_tower_tool_switches_and_standby() {
+    let mesh = build_overhang_l_bracket();
+    let mut settings = SliceSettings::default();
+    settings.layer_height = 0.5;
+    settings.first_layer_height = 0.5;
+    settings.support_type = SupportType::Normal;
+    settings.adhesion_type = AdhesionType::None;
+    settings.purge_line = false;
+    settings.model_tool = 0;
+    settings.support_tool = Some(1);
+    settings.prime_tower = true;
+    settings.tool_change_retract = 6.0;
+    settings.tool_standby_temp_drop = 30;
+
+    let layers = Slicer::slice_mesh(&mesh, &settings);
+    let tower_layers = layers
+        .iter()
+        .filter(|l| l.toolpaths.iter().any(|tp| tp.kind == MoveKind::PrimeTower))
+        .count();
+    assert!(tower_layers > 0, "Expected MoveKind::PrimeTower across dual layers");
+
+    // 1. FlashForge Dreamer-like dual profile
+    let mut ff = PrinterProfile::default();
+    ff.extruder_count = 2;
+    ff.dialect = "flashforge-gx".into();
+    ff.use_g1_for_travel = true;
+    ff.hotend_temp = 240;
+    ff.second_hotend_temp = 205;
+    ff.start_gcode = concat!(
+        "M140 S{bed_temp} T0\n",
+        "M104 S{hotend_temp_t0} T0\n",
+        "M104 S{hotend_temp_t1} T1\n",
+        "M7 T0\n",
+        "{wait_tools_gcode}\n",
+        "M108 T{initial_tool}\n",
+        "G92 E0\n",
+    )
+    .into();
+    ff.end_gcode = "M104 S0 T0\nM104 S0 T1\nM140 S0 T0\n".into();
+
+    let ff_gcode = GCodeEmitter::emit(&layers, &ff, &settings);
+    assert!(ff_gcode.contains("M108 T0"));
+    assert!(ff_gcode.contains("M108 T1"));
+    assert!(ff_gcode.contains("M104 S210 T0"));
+    assert!(ff_gcode.contains("M104 S175 T1"));
+    assert!(ff_gcode.contains("M6 T0"));
+    assert!(ff_gcode.contains("M6 T1"));
+    assert!(!ff_gcode.contains("E-"));
+    let [t0_mm, t1_mm] = GCodeEmitter::estimate_filament_mm_by_tool(&ff_gcode);
+    assert!(t0_mm > 1.0 && t1_mm > 1.0, "Expected filament on both tools: {t0_mm}, {t1_mm}");
+
+    // 2. RepRap / Marlin dual profile
+    let mut marlin = PrinterProfile::default();
+    marlin.extruder_count = 2;
+    marlin.hotend_temp = 240;
+    marlin.second_hotend_temp = 205;
+    let marlin_gcode = GCodeEmitter::emit(&layers, &marlin, &settings);
+    assert!(marlin_gcode.contains("\nT0\n"));
+    assert!(marlin_gcode.contains("\nT1\n"));
+    assert!(marlin_gcode.contains("M109 S240 T0"));
+    assert!(marlin_gcode.contains("M109 S205 T1"));
+}
+
+#[test]
+fn single_tool_t1_on_dual_profile_heats_only_left_nozzle() {
+    let cube = StlParser::build_unit_cube(10.0);
+    let mut settings = SliceSettings::default();
+    settings.layer_height = 1.0;
+    settings.first_layer_height = 1.0;
+    settings.adhesion_type = AdhesionType::None;
+    settings.purge_line = false;
+    settings.model_tool = 1;
+    settings.support_tool = None;
+    settings.swap_at_layer = None;
+
+    let layers = Slicer::slice_mesh(&cube, &settings);
+    assert!(
+        layers
+            .iter()
+            .all(|l| l.toolpaths.iter().all(|tp| tp.kind != MoveKind::PrimeTower)),
+        "Single-tool T1 print must not emit a prime tower"
+    );
+
+    let mut ff = PrinterProfile::default();
+    ff.extruder_count = 2;
+    ff.dialect = "flashforge-gx".into();
+    ff.use_g1_for_travel = true;
+    ff.hotend_temp = 240;
+    ff.second_hotend_temp = 205;
+    ff.start_gcode = concat!(
+        "M104 S{hotend_temp_t0} T0\n",
+        "M104 S{hotend_temp_t1} T1\n",
+        "{wait_tools_gcode}\n",
+        "M108 T{initial_tool}\n",
+    )
+    .into();
+    let gcode = GCodeEmitter::emit(&layers, &ff, &settings);
+    assert!(gcode.contains("M104 S0 T0"));
+    assert!(gcode.contains("M104 S205 T1"));
+    assert!(gcode.contains("M6 T1"));
+    assert!(gcode.contains("M108 T1"));
+    assert!(!gcode.contains("M6 T0"));
+    let [t0_mm, t1_mm] = GCodeEmitter::estimate_filament_mm_by_tool(&gcode);
+    assert_eq!(t0_mm, 0.0);
+    assert!(t1_mm > 5.0);
+}
+
+#[test]
+fn layer_height_swap_switches_tools_and_builds_prime_tower() {
+    let cube = StlParser::build_unit_cube(10.0);
+    let mut settings = SliceSettings::default();
+    settings.layer_height = 1.0;
+    settings.first_layer_height = 1.0;
+    settings.adhesion_type = AdhesionType::None;
+    settings.model_tool = 0;
+    settings.swap_at_layer = Some(5);
+    settings.prime_tower = true;
+
+    let layers = Slicer::slice_mesh(&cube, &settings);
+    assert_eq!(layers.len(), 10);
+    for (idx, layer) in layers.iter().enumerate() {
+        let expected_tool = if idx < 5 { 0 } else { 1 };
+        assert!(
+            layer
+                .toolpaths
+                .iter()
+                .filter(|tp| tp.kind != MoveKind::Travel)
+                .all(|tp| tp.tool == expected_tool),
+            "Layer {idx} had unexpected tool"
+        );
+        let has_tower = layer
+            .toolpaths
+            .iter()
+            .any(|tp| tp.kind == MoveKind::PrimeTower);
+        if idx <= 5 {
+            assert!(has_tower, "Expected prime tower on layer {idx}");
+        } else {
+            assert!(!has_tower, "Prime tower should stop above swap layer at {idx}");
+        }
+    }
+}

@@ -177,6 +177,10 @@ impl AdhesionType {
     }
 }
 
+fn default_extruder_count() -> u8 {
+    1
+}
+
 /// Printer hardware profile and start/end G-code templates.
 ///
 /// Dialect, output format, and transport identifiers are open strings so
@@ -205,6 +209,8 @@ pub struct PrinterProfile {
     pub name: String,
     pub model: String,
     pub driver_id: String,
+    #[serde(default = "default_extruder_count")]
+    pub extruder_count: u8,
     pub bed_width: f64,
     pub bed_depth: f64,
     pub bed_height: f64,
@@ -225,6 +231,8 @@ pub struct PrinterProfile {
     pub nozzle_diameter: f64,
     pub filament_diameter: f64,
     pub hotend_temp: i32,
+    #[serde(default)]
+    pub second_hotend_temp: i32,
     pub bed_temp: i32,
     pub max_hotend_temp: i32,
     pub max_bed_temp: i32,
@@ -239,6 +247,7 @@ impl Default for PrinterProfile {
             name: "RepRapFirmware DIY".into(),
             model: "reprap-generic".into(),
             driver_id: "reprap".into(),
+            extruder_count: 1,
             bed_width: 150.0,
             bed_depth: 150.0,
             bed_height: 150.0,
@@ -257,6 +266,7 @@ impl Default for PrinterProfile {
             nozzle_diameter: 0.4,
             filament_diameter: 1.75,
             hotend_temp: 205,
+            second_hotend_temp: 0,
             bed_temp: 60,
             max_hotend_temp: 300,
             max_bed_temp: 120,
@@ -280,6 +290,9 @@ impl PrinterProfile {
     /// assert!(!p.validate());
     /// ```
     pub fn validate(&self) -> bool {
+        if self.extruder_count < 1 || self.extruder_count > 8 {
+            return false;
+        }
         if self.bed_width <= 0.0 || self.bed_depth <= 0.0 || self.bed_height <= 0.0 {
             return false;
         }
@@ -296,13 +309,37 @@ impl PrinterProfile {
         if self.max_hotend_temp < 0 || self.max_bed_temp < 0 {
             return false;
         }
-        if self.hotend_temp < 0 || self.bed_temp < 0 {
+        if self.hotend_temp < 0 || self.second_hotend_temp < 0 || self.bed_temp < 0 {
             return false;
         }
-        if self.hotend_temp > self.max_hotend_temp || self.bed_temp > self.max_bed_temp {
+        if self.hotend_temp > self.max_hotend_temp
+            || self.second_hotend_temp > self.max_hotend_temp
+            || self.bed_temp > self.max_bed_temp
+        {
             return false;
         }
         true
+    }
+
+    /// Returns the target nozzle temperature for `tool` (`T0` uses `hotend_temp`; `T1+` uses `second_hotend_temp` or inherits `hotend_temp`).
+    ///
+    /// ```
+    /// use gslicer_core::PrinterProfile;
+    /// let mut p = PrinterProfile::default();
+    /// p.hotend_temp = 215;
+    /// assert_eq!(p.effective_tool_temp(0), 215);
+    /// assert_eq!(p.effective_tool_temp(1), 215);
+    /// p.second_hotend_temp = 195;
+    /// assert_eq!(p.effective_tool_temp(1), 195);
+    /// ```
+    pub fn effective_tool_temp(&self, tool: u8) -> i32 {
+        if tool == 0 {
+            self.hotend_temp
+        } else if self.second_hotend_temp > 0 {
+            self.second_hotend_temp
+        } else {
+            self.hotend_temp
+        }
     }
 
     /// Returns true when coordinate `(0, 0)` lies at the center of the bed.
@@ -412,6 +449,39 @@ impl PrinterProfile {
         bound_z: f64,
         exhaust_fan_speed: u8,
     ) -> String {
+        self.format_start_gcode_for_tools(
+            bound_x,
+            bound_y,
+            bound_z,
+            exhaust_fan_speed,
+            self.hotend_temp,
+            0,
+            0,
+            "M6 T0",
+        )
+    }
+
+    /// Formats `start_gcode` substituting bed, dual-tool temperatures, bounds, exhaust fan, initial tool, and wait commands.
+    ///
+    /// ```
+    /// use gslicer_core::PrinterProfile;
+    /// let mut p = PrinterProfile::default();
+    /// p.start_gcode = "T{initial_tool} A={hotend_temp_t0} B={hotend_temp_t1}\n{wait_tools_gcode}".into();
+    /// let g = p.format_start_gcode_for_tools(10.0, 20.0, 5.0, 0, 210, 195, 1, "M6 T1");
+    /// assert_eq!(g, "T1 A=210 B=195\nM6 T1");
+    /// ```
+    #[allow(clippy::too_many_arguments)]
+    pub fn format_start_gcode_for_tools(
+        &self,
+        bound_x: f64,
+        bound_y: f64,
+        bound_z: f64,
+        exhaust_fan_speed: u8,
+        t0_temp: i32,
+        t1_temp: i32,
+        initial_tool: u8,
+        wait_tools_gcode: &str,
+    ) -> String {
         let exhaust_cmd = match exhaust_fan_speed {
             0 => "M652".to_string(),
             255 => "M651".to_string(),
@@ -422,6 +492,10 @@ impl PrinterProfile {
             .replace("{bound_y}", &format!("{bound_y:.2}"))
             .replace("{bound_z}", &format!("{bound_z:.2}"))
             .replace("{exhaust_fan_gcode}", &exhaust_cmd)
+            .replace("{hotend_temp_t0}", &t0_temp.to_string())
+            .replace("{hotend_temp_t1}", &t1_temp.to_string())
+            .replace("{initial_tool}", &initial_tool.to_string())
+            .replace("{wait_tools_gcode}", wait_tools_gcode)
     }
 
     /// Formats `end_gcode` by substituting bed and temperature placeholders.
@@ -493,6 +567,18 @@ fn default_min_layer_time_sec() -> f64 {
     8.0
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_prime_tower_size() -> f64 {
+    15.0
+}
+
+fn default_tool_change_retract() -> f64 {
+    6.0
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SliceSettings {
@@ -536,6 +622,20 @@ pub struct SliceSettings {
     pub support_max_span: f64,
     pub support_density: u32,
     pub support_z_gap: f64,
+    #[serde(default)]
+    pub model_tool: u8,
+    #[serde(default)]
+    pub support_tool: Option<u8>,
+    #[serde(default)]
+    pub swap_at_layer: Option<usize>,
+    #[serde(default = "default_true")]
+    pub prime_tower: bool,
+    #[serde(default = "default_prime_tower_size")]
+    pub prime_tower_size: f64,
+    #[serde(default = "default_tool_change_retract")]
+    pub tool_change_retract: f64,
+    #[serde(default)]
+    pub tool_standby_temp_drop: i32,
 }
 
 impl Default for SliceSettings {
@@ -579,6 +679,13 @@ impl Default for SliceSettings {
             support_max_span: 5.5,
             support_density: 15,
             support_z_gap: 0.2,
+            model_tool: 0,
+            support_tool: None,
+            swap_at_layer: None,
+            prime_tower: true,
+            prime_tower_size: 15.0,
+            tool_change_retract: 6.0,
+            tool_standby_temp_drop: 0,
         }
     }
 }
@@ -640,9 +747,32 @@ impl SliceSettings {
     /// s.min_layer_time_sec = -1.0;
     /// assert!(!s.validate());
     /// s.min_layer_time_sec = 8.0;
+    /// s.model_tool = 8;
+    /// assert!(!s.validate());
+    /// s.model_tool = 1;
+    /// s.prime_tower_size = 2.0;
+    /// assert!(!s.validate());
+    /// s.prime_tower_size = 15.0;
+    /// s.tool_standby_temp_drop = 200;
+    /// assert!(!s.validate());
+    /// s.tool_standby_temp_drop = 25;
     /// assert!(s.validate());
     /// ```
     pub fn validate(&self) -> bool {
+        if self.model_tool >= 8 || self.support_tool.is_some_and(|t| t >= 8) {
+            return false;
+        }
+        if !self.prime_tower_size.is_finite()
+            || self.prime_tower_size < 6.0
+            || self.prime_tower_size > 50.0
+            || !self.tool_change_retract.is_finite()
+            || self.tool_change_retract < 0.0
+            || self.tool_change_retract > 25.0
+            || self.tool_standby_temp_drop < 0
+            || self.tool_standby_temp_drop > 150
+        {
+            return false;
+        }
         if self.layer_height <= 0.0 || self.first_layer_height <= 0.0 {
             return false;
         }

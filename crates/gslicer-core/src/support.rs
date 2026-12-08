@@ -381,6 +381,17 @@ impl SupportPlan {
         Self { per_layer }
     }
 
+    /// Returns true when raw un-trimmed support geometry was planned for `layer_idx`.
+    pub(crate) fn has_raw_supports(&self, layer_idx: usize) -> bool {
+        match self.per_layer.get(layer_idx) {
+            Some(LayerSupportData::Segments(raw)) => !raw.is_empty(),
+            Some(LayerSupportData::TreeRings(rings)) => {
+                rings.iter().any(|r| !r.segments.is_empty())
+            }
+            None => false,
+        }
+    }
+
     /// Returns support segments for `layer_idx`, trimmed away from `model_contours` by `xy_clearance`.
     ///
     /// In `Tree` mode, any cylindrical trunk whose center lies inside the model or loses more than

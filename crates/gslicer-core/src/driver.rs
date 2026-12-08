@@ -126,6 +126,10 @@ pub struct PrinterStatus {
     pub current_file: String,
     pub nozzle_temp: i32,
     pub nozzle_target: i32,
+    #[serde(default)]
+    pub nozzle_temp_t1: i32,
+    #[serde(default)]
+    pub nozzle_target_t1: i32,
     pub bed_temp: i32,
     pub bed_target: i32,
     pub progress_bytes: u64,

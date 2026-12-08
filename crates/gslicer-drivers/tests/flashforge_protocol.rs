@@ -276,3 +276,53 @@ fn retract_dwell_test_packages_to_valid_gx() {
     assert!(extracted.contains("G4 P250"));
     assert!(extracted.contains("G4 P1500"));
 }
+
+#[test]
+fn dreamer_profile_dual_gx_and_m105_t1() {
+    use gslicer_core::{OriginMode, PrinterStatus};
+
+    let reg = DriverRegistry::with_builtin_drivers();
+    let mut profile = reg
+        .create_profile("flashforge-dreamer", "drm-1", "Lab Dreamer", "192.168.1.77", 0)
+        .unwrap();
+    assert_eq!((profile.bed_width, profile.bed_depth, profile.bed_height), (230.0, 150.0, 140.0));
+    assert_eq!(profile.origin_mode, OriginMode::Center);
+    assert_eq!(profile.extruder_count, 2);
+    assert!((profile.default_retract_length - 1.2).abs() < 1.0e-9);
+    assert_eq!(profile.port, 8899);
+    profile.hotend_temp = 205;
+    profile.second_hotend_temp = 195;
+
+    let mut cube = StlParser::build_unit_cube(10.0);
+    cube.center_on_bed_with_origin(profile.bed_width, profile.bed_depth, true);
+    let mut settings = SliceSettings::default();
+    settings.layer_height = 2.0;
+    settings.first_layer_height = 2.0;
+    settings.adhesion_type = AdhesionType::None;
+    settings.swap_at_layer = Some(3);
+    settings.prime_tower = true;
+
+    let layers = Slicer::slice_mesh(&cube, &settings);
+    let gcode = GCodeEmitter::emit(&layers, &profile, &settings);
+    let gx = reg
+        .package_payload(&layers, &gcode, &profile, &settings, Some(&cube))
+        .unwrap();
+    let meta = FlashForge::parse_gx_header(&gx).unwrap();
+    assert_eq!(meta.multi_extruder, 2);
+    assert!(meta.filament_mm_right > 0);
+    assert!(meta.filament_mm_left > 0);
+    assert_eq!(meta.right_temp, 205);
+    assert_eq!(meta.left_temp, 195);
+
+    let extracted = FlashForge::extract_gx_gcode(&gx).unwrap();
+    assert!(extracted.contains("M108 T0"));
+    assert!(extracted.contains("M108 T1"));
+    assert!(!extracted.contains("G0 "));
+    assert!(!extracted.contains("E-"));
+
+    let mut st = PrinterStatus::default();
+    FlashForge::parse_m105_response("CMD M105 Received.\nT0:204 /205 T1:194 /195 B:59/60\nok\n", &mut st);
+    assert_eq!((st.nozzle_temp, st.nozzle_target), (204, 205));
+    assert_eq!((st.nozzle_temp_t1, st.nozzle_target_t1), (194, 195));
+    assert_eq!((st.bed_temp, st.bed_target), (59, 60));
+}

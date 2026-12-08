@@ -66,6 +66,10 @@ struct PrinterEntryView {
     #[serde(default)]
     nozzle_target: i32,
     #[serde(default)]
+    nozzle_temp_t1: i32,
+    #[serde(default)]
+    nozzle_target_t1: i32,
+    #[serde(default)]
     bed_temp: i32,
     #[serde(default)]
     bed_target: i32,
@@ -128,6 +132,8 @@ enum WsClientMsg<'a> {
         current_file: &'a str,
         nozzle_temp: i32,
         nozzle_target: i32,
+        nozzle_temp_t1: i32,
+        nozzle_target_t1: i32,
         bed_temp: i32,
         bed_target: i32,
         progress_bytes: u64,
@@ -1465,6 +1471,8 @@ impl FrontendApp {
                 current_file: &status.current_file,
                 nozzle_temp: status.nozzle_temp,
                 nozzle_target: status.nozzle_target,
+                nozzle_temp_t1: status.nozzle_temp_t1,
+                nozzle_target_t1: status.nozzle_target_t1,
                 bed_temp: status.bed_temp,
                 bed_target: status.bed_target,
                 progress_bytes: status.progress_bytes,
@@ -1483,6 +1491,8 @@ impl FrontendApp {
                 current_file: "",
                 nozzle_temp: 0,
                 nozzle_target: 0,
+                nozzle_temp_t1: 0,
+                nozzle_target_t1: 0,
                 bed_temp: 0,
                 bed_target: 0,
                 progress_bytes: 0,
@@ -1550,6 +1560,7 @@ impl FrontendApp {
         };
         let (hotend, bed) = self.preset_temperatures(preset);
         host.dom_set_value("set-hotend-temp", &hotend.to_string());
+        host.dom_set_value("set-hotend-temp-t1", &hotend.to_string());
         host.dom_set_value("set-bed-temp", &bed.to_string());
         host.dom_set_value("set-print-speed", &preset.print_speed.to_string());
         host.dom_set_value(
@@ -1707,6 +1718,7 @@ impl FrontendApp {
                     profile.bed_height,
                     center,
                 );
+                host.dom_toggle_class("dual-extruder-panel", "hidden", profile.extruder_count <= 1);
                 self.active_profile = Some(profile);
 
                 let cur_mat = host.dom_get_value("set-material");
@@ -1745,10 +1757,22 @@ impl FrontendApp {
             } else {
                 "local / no TCP".into()
             };
-            let temps = format!(
-                "Nozzle: {}/{}°C · Bed: {}/{}°C",
-                p.nozzle_temp, p.nozzle_target, p.bed_temp, p.bed_target
-            );
+            let temps = if p.nozzle_temp_t1 > 0 || p.nozzle_target_t1 > 0 {
+                format!(
+                    "R: {}/{}°C · L: {}/{}°C · Bed: {}/{}°C",
+                    p.nozzle_temp,
+                    p.nozzle_target,
+                    p.nozzle_temp_t1,
+                    p.nozzle_target_t1,
+                    p.bed_temp,
+                    p.bed_target
+                )
+            } else {
+                format!(
+                    "Nozzle: {}/{}°C · Bed: {}/{}°C",
+                    p.nozzle_temp, p.nozzle_target, p.bed_temp, p.bed_target
+                )
+            };
 
             let (badge_class, badge_text, body_html) = match &p.phase {
                 PrinterPhaseView::Uploading {
@@ -1840,8 +1864,10 @@ impl FrontendApp {
                 }
                 PrinterPhaseView::Ready => {
                     let body = if p.nozzle_temp > 0
+                        || p.nozzle_temp_t1 > 0
                         || p.bed_temp > 0
                         || p.nozzle_target > 0
+                        || p.nozzle_target_t1 > 0
                         || p.bed_target > 0
                     {
                         format!("<div class=\"printer-detail\"><span>{temps}</span></div>")
@@ -1968,6 +1994,33 @@ impl FrontendApp {
                 .clamp(0, 5000) as u32;
         let flow_multiplier =
             (parse_f64(&host.dom_get_value("set-flow"), 100.0) / 100.0).clamp(0.2, 3.0);
+        let is_dual = self
+            .active_profile
+            .as_ref()
+            .is_some_and(|p| p.extruder_count > 1);
+        let (model_tool, support_tool, swap_at_layer, prime_tower, tool_change_retract, tool_standby_temp_drop) =
+            if is_dual {
+                let mt = if host.dom_get_value("set-model-tool").trim() == "1" {
+                    1
+                } else {
+                    0
+                };
+                let st = match host.dom_get_value("set-support-tool").trim() {
+                    "0" => Some(0),
+                    "1" => Some(1),
+                    _ => None,
+                };
+                let swap_n = (parse_f64(&host.dom_get_value("set-swap-layer"), 0.0).round() as i64)
+                    .clamp(0, 5000) as usize;
+                let swap = (swap_n > 0).then_some(swap_n);
+                let pt = host.dom_get_value("set-prime-tower").trim() != "off";
+                let tr = parse_f64(&host.dom_get_value("set-tool-retract"), 6.0).clamp(0.0, 20.0);
+                let drop = (parse_f64(&host.dom_get_value("set-standby-drop"), 0.0).round() as i64)
+                    .clamp(0, 100) as i32;
+                (mt, st, swap, pt, tr, drop)
+            } else {
+                (0, None, None, true, 6.0, 0)
+            };
 
         SliceSettings {
             layer_height,
@@ -2008,6 +2061,13 @@ impl FrontendApp {
             support_max_span,
             support_density: 15,
             support_z_gap: layer_height,
+            model_tool,
+            support_tool,
+            swap_at_layer,
+            prime_tower,
+            prime_tower_size: 15.0,
+            tool_change_retract,
+            tool_standby_temp_drop,
         }
     }
 
@@ -2021,6 +2081,14 @@ impl FrontendApp {
         if let Ok(hotend) = host.dom_get_value("set-hotend-temp").trim().parse::<f64>() {
             if hotend.is_finite() {
                 base.hotend_temp = (hotend.round() as i32).clamp(0, base.max_hotend_temp.max(0));
+            }
+        }
+        if base.extruder_count > 1 {
+            if let Ok(hotend1) = host.dom_get_value("set-hotend-temp-t1").trim().parse::<f64>() {
+                if hotend1.is_finite() {
+                    base.second_hotend_temp =
+                        (hotend1.round() as i32).clamp(0, base.max_hotend_temp.max(0));
+                }
             }
         }
         if let Ok(bed) = host.dom_get_value("set-bed-temp").trim().parse::<f64>() {
@@ -2451,5 +2519,73 @@ mod tests {
         let updated = app.read_slice_settings(&mut host);
         assert_eq!(updated.bottom_solid_layers, 5);
         assert_eq!(updated.top_solid_layers, 5);
+    }
+
+    #[test]
+    fn dual_extruder_panel_toggles_with_dreamer_and_reads_dual_settings() {
+        let mut host = MockHost::default();
+        let mut app = FrontendApp::new();
+        app.init(&mut host);
+
+        let is_panel_hidden = |h: &MockHost| {
+            h.classes
+                .get("dual-extruder-panel")
+                .is_some_and(|c| c.iter().any(|cls| cls == "hidden"))
+        };
+        assert!(is_panel_hidden(&host));
+
+        app.on_ws_open(&mut host);
+        let snap = r#"{
+            "type": "printers_snapshot",
+            "printers": [
+                {
+                    "id": "drm1",
+                    "name": "Lab Dreamer",
+                    "model": "flashforge-dreamer",
+                    "driver_id": "flashforge",
+                    "host": "192.168.1.60",
+                    "port": 8899,
+                    "phase": { "state": "ready" },
+                    "nozzle_temp": 205,
+                    "nozzle_target": 205,
+                    "nozzle_temp_t1": 195,
+                    "nozzle_target_t1": 195,
+                    "bed_temp": 60,
+                    "bed_target": 60,
+                    "active_file": ""
+                },
+                {
+                    "id": "adv1",
+                    "name": "Lab Adv3",
+                    "model": "flashforge-adventurer-3-lite",
+                    "driver_id": "flashforge",
+                    "host": "192.168.1.50",
+                    "port": 8899,
+                    "phase": { "state": "ready" }
+                }
+            ]
+        }"#;
+        app.on_ws_text(&mut host, snap);
+        assert!(!is_panel_hidden(&host));
+        assert!(host.htmls.get("printer-list").unwrap().contains("R: 205/205°C · L: 195/195°C"));
+
+        host.values.insert("set-model-tool".into(), "0".into());
+        host.values.insert("set-support-tool".into(), "1".into());
+        host.values.insert("set-hotend-temp-t1".into(), "205".into());
+        host.values.insert("set-swap-layer".into(), "12".into());
+        host.values.insert("set-standby-drop".into(), "25".into());
+        let s = app.read_slice_settings(&mut host);
+        assert_eq!(s.model_tool, 0);
+        assert_eq!(s.support_tool, Some(1));
+        assert_eq!(s.swap_at_layer, Some(12));
+        assert_eq!(s.tool_standby_temp_drop, 25);
+        assert_eq!(app.build_packaging_profile(&mut host).second_hotend_temp, 205);
+
+        app.on_printer_action(&mut host, "select", "adv1");
+        assert!(is_panel_hidden(&host));
+        let single = app.read_slice_settings(&mut host);
+        assert_eq!(single.model_tool, 0);
+        assert_eq!(single.support_tool, None);
+        assert_eq!(single.swap_at_layer, None);
     }
 }

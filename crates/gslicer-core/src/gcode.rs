@@ -390,6 +390,9 @@ impl GCodeEmitter {
             .first()
             .and_then(|l0| Self::compute_purge_line(l0, profile, settings));
 
+        let mut used_t0 = false;
+        let mut used_t1 = false;
+        let mut initial_tool: Option<u8> = None;
         let mut max_abs_x = 0.0_f64;
         let mut max_abs_y = 0.0_f64;
         let mut max_z = 0.0_f64;
@@ -398,6 +401,16 @@ impl GCodeEmitter {
             for s in &layer.toolpaths {
                 max_abs_x = max_abs_x.max(s.start.x.abs()).max(s.end.x.abs());
                 max_abs_y = max_abs_y.max(s.start.y.abs()).max(s.end.y.abs());
+                if s.kind != MoveKind::Travel {
+                    if initial_tool.is_none() {
+                        initial_tool = Some(s.tool.min(7));
+                    }
+                    if s.tool == 0 {
+                        used_t0 = true;
+                    } else if s.tool == 1 {
+                        used_t1 = true;
+                    }
+                }
             }
         }
         if let Some(pts) = purge_pts {
@@ -407,17 +420,73 @@ impl GCodeEmitter {
             }
         }
 
-        let start_gcode = profile.format_start_gcode_with_bounds_and_exhaust(
+        let init_tool = initial_tool.unwrap_or(0);
+        let is_flashforge = profile.dialect.eq_ignore_ascii_case("flashforge-gx");
+        let dual_standby = used_t0 && used_t1 && settings.tool_standby_temp_drop > 0;
+        let start_t0 = if used_t0 {
+            let full = profile.effective_tool_temp(0);
+            if dual_standby && init_tool != 0 {
+                (full - settings.tool_standby_temp_drop).max(120).min(full)
+            } else {
+                full
+            }
+        } else {
+            0
+        };
+        let start_t1 = if used_t1 {
+            let full = profile.effective_tool_temp(1);
+            if dual_standby && init_tool != 1 {
+                (full - settings.tool_standby_temp_drop).max(120).min(full)
+            } else {
+                full
+            }
+        } else {
+            0
+        };
+
+        let mut wait_tools = Vec::new();
+        if is_flashforge {
+            if used_t0 && (!dual_standby || init_tool == 0) {
+                wait_tools.push("M6 T0".to_string());
+            }
+            if used_t1 && (!dual_standby || init_tool == 1) {
+                wait_tools.push("M6 T1".to_string());
+            }
+            if wait_tools.is_empty() {
+                wait_tools.push(format!("M6 T{init_tool}"));
+            }
+        } else {
+            if used_t0 && (!dual_standby || init_tool == 0) {
+                wait_tools.push(format!("M109 S{start_t0} T0"));
+            }
+            if used_t1 && (!dual_standby || init_tool == 1) {
+                wait_tools.push(format!("M109 S{start_t1} T1"));
+            }
+        }
+        let wait_tools_gcode = wait_tools.join("\n");
+
+        let start_gcode = profile.format_start_gcode_for_tools(
             max_abs_x,
             max_abs_y,
             max_z,
             settings.exhaust_fan_speed,
+            start_t0,
+            start_t1,
+            init_tool,
+            &wait_tools_gcode,
         );
         out.push_str(&start_gcode);
         if !start_gcode.is_empty() && !start_gcode.ends_with('\n') {
             out.push('\n');
         }
-        let is_flashforge = profile.dialect.eq_ignore_ascii_case("flashforge-gx");
+        let tool_tag = format!("T{init_tool}");
+        if init_tool != 0 && !start_gcode.contains(&tool_tag) {
+            if is_flashforge {
+                let _ = writeln!(out, "M108 T{init_tool}");
+            } else {
+                let _ = writeln!(out, "T{init_tool}");
+            }
+        }
         // Explicitly assert extruder mode after start_gcode so any G90 in custom start G-code
         // never leaves the printer in absolute E mode when relative_extrusion is enabled (or vice versa).
         // FlashPrint resets E with G92 E0 at every layer change and retraction cycle in M82 mode.
@@ -438,7 +507,10 @@ impl GCodeEmitter {
         let mut prev_extrude_start: Option<Vec2> = None;
         let mut e_residual = 0.0_f64;
         let mut e_since_retract = 0.0_f64;
+        let mut active_tool = init_tool;
         let mut retracted = false;
+        let mut tool_retracted = [false; 8];
+        let mut tool_retract_amt = [0.0_f64; 8];
         let mut z_hopped = false;
         let z_hop = if settings.z_hop.is_finite() && settings.z_hop > 0.0 {
             settings.z_hop
@@ -508,6 +580,8 @@ impl GCodeEmitter {
                     );
                 }
                 retracted = true;
+                tool_retracted[active_tool as usize] = true;
+                tool_retract_amt[active_tool as usize] = settings.retract_length;
                 e_since_retract = 0.0;
                 if settings.retract_pause_ms > 0 {
                     let _ = writeln!(out, "G4 P{}", settings.retract_pause_ms);
@@ -599,6 +673,8 @@ impl GCodeEmitter {
                             );
                         }
                         retracted = true;
+                        tool_retracted[active_tool as usize] = true;
+                        tool_retract_amt[active_tool as usize] = settings.retract_length;
                         e_since_retract = 0.0;
                         if settings.retract_pause_ms > 0 {
                             let _ = writeln!(out, "G4 P{}", settings.retract_pause_ms);
@@ -626,6 +702,72 @@ impl GCodeEmitter {
                     cur_x = s.end.x;
                     cur_y = s.end.y;
                 } else {
+                    let target_tool = s.tool.min(7);
+                    if target_tool != active_tool {
+                        let out_idx = active_tool as usize;
+                        let park_retract = settings.tool_change_retract.max(settings.retract_length);
+                        let already = if retracted {
+                            tool_retract_amt[out_idx]
+                        } else {
+                            0.0
+                        };
+                        let delta = (park_retract - already).max(0.0);
+                        if delta > 1.0e-6 {
+                            if profile.relative_extrusion {
+                                emit_retract(&mut out, -delta, retract_f, is_flashforge, &mut last_f);
+                            } else {
+                                emit_m82_retract(
+                                    &mut out,
+                                    &mut e_pos,
+                                    delta,
+                                    retract_f,
+                                    is_flashforge,
+                                    &mut last_f,
+                                );
+                            }
+                        }
+                        if park_retract > 1.0e-6 {
+                            tool_retracted[out_idx] = true;
+                            tool_retract_amt[out_idx] = park_retract;
+                        }
+                        e_since_retract = 0.0;
+                        prev_extrude_start = None;
+
+                        if z_hop > 0.0 && !z_hopped {
+                            let _ = writeln!(out, "{travel_cmd} Z{:.3} F1200", layer.z + z_hop);
+                            last_f = Some(1200);
+                            z_hopped = true;
+                        }
+                        if settings.tool_standby_temp_drop > 0 {
+                            let active_tgt = profile.effective_tool_temp(active_tool);
+                            let standby = (active_tgt - settings.tool_standby_temp_drop)
+                                .max(120)
+                                .min(active_tgt);
+                            let _ = writeln!(out, "M104 S{standby} T{active_tool}");
+                        }
+                        if is_flashforge {
+                            let _ = writeln!(out, "M108 T{target_tool}");
+                        } else {
+                            let _ = writeln!(out, "T{target_tool}");
+                        }
+                        if !profile.relative_extrusion {
+                            e_pos = 0.0;
+                            let _ = writeln!(out, "G92 E0");
+                        }
+                        e_residual = 0.0;
+                        if settings.tool_standby_temp_drop > 0 {
+                            let new_tgt = profile.effective_tool_temp(target_tool);
+                            let _ = writeln!(out, "M104 S{new_tgt} T{target_tool}");
+                            if is_flashforge {
+                                let _ = writeln!(out, "M6 T{target_tool}");
+                            } else {
+                                let _ = writeln!(out, "M109 S{new_tgt} T{target_tool}");
+                            }
+                        }
+                        active_tool = target_tool;
+                        retracted = tool_retracted[active_tool as usize];
+                    }
+
                     if !Vec2::new(cur_x, cur_y).approx_eq(s.start, 1.0e-4) {
                         emit_travel(&mut out, s.start, layer_travel_f, travel_cmd, is_flashforge, &mut last_f);
                         cur_x = s.start.x;
@@ -636,17 +778,18 @@ impl GCodeEmitter {
                         last_f = Some(1200);
                         z_hopped = false;
                     }
-                    if retracted && settings.retract_length > 0.0 {
+                    let un_amt = tool_retract_amt[active_tool as usize];
+                    if retracted && un_amt > 1.0e-6 {
                         if profile.relative_extrusion {
                             emit_retract(
                                 &mut out,
-                                settings.retract_length,
+                                un_amt,
                                 retract_f,
                                 is_flashforge,
                                 &mut last_f,
                             );
                         } else {
-                            e_pos += settings.retract_length;
+                            e_pos += un_amt;
                             emit_retract(&mut out, e_pos, retract_f, is_flashforge, &mut last_f);
                             e_pos = 0.0;
                             let _ = writeln!(out, "G92 E0");
@@ -655,6 +798,12 @@ impl GCodeEmitter {
                             let _ = writeln!(out, "G4 P{}", settings.retract_resume_dwell_ms);
                         }
                         retracted = false;
+                        tool_retracted[active_tool as usize] = false;
+                        tool_retract_amt[active_tool as usize] = 0.0;
+                    } else if retracted {
+                        retracted = false;
+                        tool_retracted[active_tool as usize] = false;
+                        tool_retract_amt[active_tool as usize] = 0.0;
                     }
                     if s.start.distance_to(s.end) > 1.0e-6 {
                         let seg_f = match s.speed_override {
@@ -812,6 +961,73 @@ impl GCodeEmitter {
             }
         }
         total
+    }
+
+    /// Sums extruded filament in millimeters separately for `[T0, T1]` across `T0`/`T1` and `M108 T0`/`T1` switches.
+    ///
+    /// ```
+    /// use gslicer_core::GCodeEmitter;
+    /// let gcode = "\
+    /// M82\n\
+    /// G92 E0\n\
+    /// M108 T0\n\
+    /// G1 X10 Y0 E2.5000 F1200\n\
+    /// M108 T1\n\
+    /// G92 E0\n\
+    /// G1 X20 Y0 E1.2500 F1200\n";
+    /// let [t0, t1] = GCodeEmitter::estimate_filament_mm_by_tool(gcode);
+    /// assert!((t0 - 2.5).abs() < 1.0e-6);
+    /// assert!((t1 - 1.25).abs() < 1.0e-6);
+    /// ```
+    pub fn estimate_filament_mm_by_tool(gcode: &str) -> [f64; 2] {
+        let mut totals = [0.0_f64; 2];
+        let mut relative = false;
+        let mut active_tool = 0usize;
+        let mut cur_e = [0.0_f64; 2];
+
+        for raw_line in gcode.lines() {
+            let line = raw_line.split(';').next().unwrap_or("").trim();
+            if line.is_empty() {
+                continue;
+            }
+            let mut tokens = line.split_whitespace();
+            let Some(cmd) = tokens.next() else {
+                continue;
+            };
+            match cmd {
+                "M82" => relative = false,
+                "M83" => relative = true,
+                "T0" => active_tool = 0,
+                "T1" => active_tool = 1,
+                "M108" => {
+                    for tok in tokens {
+                        if tok.eq_ignore_ascii_case("T0") {
+                            active_tool = 0;
+                        } else if tok.eq_ignore_ascii_case("T1") {
+                            active_tool = 1;
+                        }
+                    }
+                }
+                "G92" => {
+                    if let Some(val) = parse_e_arg(tokens) {
+                        cur_e[active_tool] = val;
+                    }
+                }
+                "G1" => {
+                    if let Some(val) = parse_e_arg(tokens) {
+                        if relative {
+                            totals[active_tool] += val;
+                            cur_e[active_tool] += val;
+                        } else {
+                            totals[active_tool] += val - cur_e[active_tool];
+                            cur_e[active_tool] = val;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        totals
     }
 }
 

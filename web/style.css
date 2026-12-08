@@ -669,6 +669,21 @@ select:focus {
     grid-column: 1 / -1;
 }
 
+.dual-extruder-section {
+    margin-top: 8px;
+    padding-top: 8px;
+    border-top: 1px solid var(--border);
+}
+
+.dual-section-title {
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--text-muted);
+    margin-bottom: 6px;
+}
+
 .form-grid-3 {
     display: grid;
     grid-template-columns: 1fr 1fr 1fr;

@@ -149,6 +149,7 @@ impl PrinterDriver for CatalogDriver {
             .into(),
             model: m.id.clone(),
             driver_id: self.driver_id().into(),
+            extruder_count: m.tools.unwrap_or(1).clamp(1, 8) as u8,
             bed_width: max_x - min_x,
             bed_depth: max_y - min_y,
             bed_height,

@@ -790,6 +790,8 @@ fn handle_freertos_client_msg(
             current_file,
             nozzle_temp,
             nozzle_target,
+            nozzle_temp_t1,
+            nozzle_target_t1,
             bed_temp,
             bed_target,
             progress_bytes,
@@ -798,12 +800,14 @@ fn handle_freertos_client_msg(
             error,
         } => {
             let res = with_hub(|hub| {
-                hub.apply_status_report(
+                hub.apply_status_report_with_t1(
                     &printer_id,
                     &machine_status,
                     &current_file,
                     nozzle_temp,
                     nozzle_target,
+                    nozzle_temp_t1,
+                    nozzle_target_t1,
                     bed_temp,
                     bed_target,
                     progress_bytes,

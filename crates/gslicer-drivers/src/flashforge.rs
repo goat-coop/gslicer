@@ -64,6 +64,7 @@ impl FlashForge {
     pub const PACKET_PAYLOAD_SIZE: usize = 4096;
     pub const RAW_CHUNK_SIZE: usize = 16384;
     pub const ADVENTURER_3_LITE_MODEL_ID: &'static str = "flashforge-adventurer-3-lite";
+    pub const DREAMER_MODEL_ID: &'static str = "flashforge-dreamer";
 
     /// Builds a configured `PrinterProfile` for the FlashForge Adventurer 3 Lite.
     ///
@@ -178,6 +179,115 @@ impl FlashForge {
         clean == Self::ADVENTURER_3_LITE_MODEL_ID
             || clean == "adventurer-3-lite"
             || clean == "adv3-lite"
+    }
+
+    /// Builds a configured dual-extruder `PrinterProfile` for the FlashForge Dreamer.
+    ///
+    /// ```
+    /// use gslicer_drivers::FlashForge;
+    /// let p = FlashForge::dreamer_profile("drm1", "Lab Dreamer", "192.168.1.60", 8899);
+    /// assert_eq!(p.id, "drm1");
+    /// assert_eq!(p.model, FlashForge::DREAMER_MODEL_ID);
+    /// assert_eq!(p.extruder_count, 2);
+    /// assert_eq!((p.bed_width, p.bed_depth, p.bed_height), (230.0, 150.0, 140.0));
+    /// assert!(p.uses_center_origin());
+    /// assert!(p.use_g1_for_travel);
+    /// assert!(p.binary_fan);
+    /// assert!((p.default_retract_length - 1.2).abs() < 1.0e-9);
+    /// assert_eq!(p.dialect, "flashforge-gx");
+    /// assert_eq!(p.output_format, "gx");
+    /// assert!(p.start_gcode.contains("{hotend_temp_t1}"));
+    /// assert!(p.end_gcode.contains("M104 S0 T1"));
+    /// assert!(p.validate());
+    /// ```
+    pub fn dreamer_profile(
+        id: &str,
+        name: &str,
+        host: &str,
+        port: u16,
+    ) -> PrinterProfile {
+        let mut p = PrinterProfile::default();
+        p.id = if id.trim().is_empty() {
+            "dreamer".into()
+        } else {
+            id.trim().into()
+        };
+        p.name = if name.trim().is_empty() {
+            "FlashForge Dreamer".into()
+        } else {
+            name.trim().into()
+        };
+        p.model = Self::DREAMER_MODEL_ID.into();
+        p.driver_id = Self::DRIVER_ID.into();
+        p.extruder_count = 2;
+        p.bed_width = 230.0;
+        p.bed_depth = 150.0;
+        p.bed_height = 140.0;
+        p.origin_mode = OriginMode::Center;
+        p.use_g1_for_travel = true;
+        p.relative_extrusion = false;
+        p.binary_fan = true;
+        p.default_retract_length = 1.2;
+        p.min_extrusion_step = 0.01;
+        p.dialect = "flashforge-gx".into();
+        p.output_format = "gx".into();
+        p.transport = "flashforge-tcp".into();
+        p.host = host.trim().into();
+        p.port = if port > 0 { port } else { Self::DEFAULT_PORT };
+        p.nozzle_diameter = 0.4;
+        p.filament_diameter = 1.75;
+        p.hotend_temp = 205;
+        p.second_hotend_temp = 205;
+        p.bed_temp = 60;
+        p.max_hotend_temp = 240;
+        p.max_bed_temp = 120;
+        p.start_gcode = concat!(
+            "M118 X{bound_x} Y{bound_y} Z{bound_z} T{initial_tool}\n",
+            "M140 S{bed_temp} T0\n",
+            "M104 S{hotend_temp_t0} T0\n",
+            "M104 S{hotend_temp_t1} T1\n",
+            "M107\n",
+            "G90\n",
+            "M82\n",
+            "G28\n",
+            "M132 X Y Z A B\n",
+            "G1 Z50.00 F400\n",
+            "G161 X Y F3300\n",
+            "M7 T0\n",
+            "{wait_tools_gcode}\n",
+            "{exhaust_fan_gcode}\n",
+            "M907 X100 Y100 Z40 A100 B100\n",
+            "M108 T{initial_tool}\n",
+            "G92 E0\n",
+        )
+        .into();
+        p.end_gcode = concat!(
+            "M104 S0 T0\n",
+            "M104 S0 T1\n",
+            "M140 S0 T0\n",
+            "G162 Z F1800\n",
+            "G28 X Y\n",
+            "M132 X Y A B\n",
+            "M652\n",
+            "M107\n",
+            "G91\n",
+            "M18\n",
+        )
+        .into();
+        p
+    }
+
+    /// Returns true if `model_id` identifies a FlashForge Dreamer alias.
+    ///
+    /// ```
+    /// use gslicer_drivers::FlashForge;
+    /// assert!(FlashForge::is_dreamer_model("flashforge-dreamer"));
+    /// assert!(FlashForge::is_dreamer_model("dreamer"));
+    /// assert!(!FlashForge::is_dreamer_model("flashforge-adventurer-3-lite"));
+    /// ```
+    pub fn is_dreamer_model(model_id: &str) -> bool {
+        let clean = model_id.trim().to_ascii_lowercase();
+        clean == Self::DREAMER_MODEL_ID || clean == "dreamer"
     }
 
     /// Sanitizes a model or file name into a short ASCII `.gx` filename safe for `0:/user/`.
@@ -356,17 +466,28 @@ impl FlashForge {
         profile: &PrinterProfile,
         settings: &SliceSettings,
     ) -> GxMetadata {
+        let [right_mm, left_mm] = GCodeEmitter::estimate_filament_mm_by_tool(gcode);
+        let left_active = left_mm > 0.0 || gcode.contains("M108 T1");
+        let right_active = right_mm > 0.0 || !left_active || gcode.contains("M108 T0");
         GxMetadata {
             print_time_sec: GCodeEmitter::estimate_print_time_sec(layers, settings) as i32,
-            filament_mm_right: GCodeEmitter::estimate_filament_mm(gcode).round() as i32,
-            filament_mm_left: 0,
-            multi_extruder: 1,
+            filament_mm_right: right_mm.round() as i32,
+            filament_mm_left: left_mm.round() as i32,
+            multi_extruder: if left_active { 2 } else { 1 },
             layer_height_um: (settings.layer_height * 1000.0).round() as i16,
             shells: settings.perimeters as i16,
             print_speed: settings.print_speed.round() as i16,
             bed_temp: profile.bed_temp as i16,
-            right_temp: profile.hotend_temp as i16,
-            left_temp: 0,
+            right_temp: if right_active {
+                profile.effective_tool_temp(0) as i16
+            } else {
+                0
+            },
+            left_temp: if left_active {
+                profile.effective_tool_temp(1) as i16
+            } else {
+                0
+            },
         }
     }
 
@@ -619,20 +740,25 @@ impl FlashForge {
         }
     }
 
-    /// Parses a `~M105` temperature response into an existing `PrinterStatus`.
+    /// Parses a `~M105` temperature response (`T0`, optional `T1`, and `B`) into `PrinterStatus`.
     ///
     /// ```
     /// use gslicer_core::PrinterStatus;
     /// use gslicer_drivers::FlashForge;
     /// let mut st = PrinterStatus::default();
-    /// FlashForge::parse_m105_response("CMD M105 Received.\nT0:204 /205 B:59/60\nok\n", &mut st);
+    /// FlashForge::parse_m105_response("CMD M105 Received.\nT0:204 /205 T1:198 /200 B:59/60\nok\n", &mut st);
     /// assert_eq!((st.nozzle_temp, st.nozzle_target), (204, 205));
+    /// assert_eq!((st.nozzle_temp_t1, st.nozzle_target_t1), (198, 200));
     /// assert_eq!((st.bed_temp, st.bed_target), (59, 60));
     /// ```
     pub fn parse_m105_response(text: &str, status: &mut PrinterStatus) {
         if let Some((cur, tgt)) = parse_temp_pair(text, "T0:") {
             status.nozzle_temp = cur;
             status.nozzle_target = tgt;
+        }
+        if let Some((cur, tgt)) = parse_temp_pair(text, "T1:") {
+            status.nozzle_temp_t1 = cur;
+            status.nozzle_target_t1 = tgt;
         }
         if let Some((cur, tgt)) = parse_temp_pair(text, "B:") {
             status.bed_temp = cur;
@@ -799,18 +925,28 @@ impl PrinterDriver for FlashForgeDriver {
     }
 
     fn supported_models(&self) -> Vec<PrinterModelInfo> {
-        vec![PrinterModelInfo::new(
-            FlashForge::ADVENTURER_3_LITE_MODEL_ID,
-            "FlashForge Adventurer 3 Lite",
-            "FlashForge",
-            "150x150x150 mm center-origin, .gx format, TCP port 8899",
-            FlashForge::DEFAULT_PORT,
-            FlashForge::DRIVER_ID,
-        )]
+        vec![
+            PrinterModelInfo::new(
+                FlashForge::ADVENTURER_3_LITE_MODEL_ID,
+                "FlashForge Adventurer 3 Lite",
+                "FlashForge",
+                "150x150x150 mm center-origin, .gx format, TCP port 8899",
+                FlashForge::DEFAULT_PORT,
+                FlashForge::DRIVER_ID,
+            ),
+            PrinterModelInfo::new(
+                FlashForge::DREAMER_MODEL_ID,
+                "FlashForge Dreamer",
+                "FlashForge",
+                "230x150x140 mm center-origin, dual extruder, .gx format, TCP port 8899",
+                FlashForge::DEFAULT_PORT,
+                FlashForge::DRIVER_ID,
+            ),
+        ]
     }
 
     fn supports_model(&self, model_id: &str) -> bool {
-        FlashForge::is_adventurer_3_lite_model(model_id)
+        FlashForge::is_adventurer_3_lite_model(model_id) || FlashForge::is_dreamer_model(model_id)
     }
 
     fn create_profile(
@@ -821,12 +957,15 @@ impl PrinterDriver for FlashForgeDriver {
         host: &str,
         port: u16,
     ) -> Result<PrinterProfile, DriverError> {
-        if !self.supports_model(model_id) {
-            return Err(DriverError::ModelNotFound(format!(
+        if FlashForge::is_adventurer_3_lite_model(model_id) {
+            Ok(FlashForge::adventurer_3_lite_profile(id, name, host, port))
+        } else if FlashForge::is_dreamer_model(model_id) {
+            Ok(FlashForge::dreamer_profile(id, name, host, port))
+        } else {
+            Err(DriverError::ModelNotFound(format!(
                 "Unsupported FlashForge printer model: {model_id}"
-            )));
+            )))
         }
-        Ok(FlashForge::adventurer_3_lite_profile(id, name, host, port))
     }
 
     fn matches_output_path(&self, path: &str) -> bool {

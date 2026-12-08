@@ -42,6 +42,10 @@ pub struct PrinterEntry {
     pub phase: PrinterPhase,
     pub nozzle_temp: i32,
     pub nozzle_target: i32,
+    #[serde(default)]
+    pub nozzle_temp_t1: i32,
+    #[serde(default)]
+    pub nozzle_target_t1: i32,
     pub bed_temp: i32,
     pub bed_target: i32,
     pub active_file: String,
@@ -99,6 +103,10 @@ pub enum ClientMessage {
         nozzle_temp: i32,
         #[serde(default)]
         nozzle_target: i32,
+        #[serde(default)]
+        nozzle_temp_t1: i32,
+        #[serde(default)]
+        nozzle_target_t1: i32,
         #[serde(default)]
         bed_temp: i32,
         #[serde(default)]
@@ -259,6 +267,8 @@ impl ProxyStateHub {
             phase: PrinterPhase::Ready,
             nozzle_temp: 0,
             nozzle_target: 0,
+            nozzle_temp_t1: 0,
+            nozzle_target_t1: 0,
             bed_temp: 0,
             bed_target: 0,
             active_file: String::new(),
@@ -370,6 +380,41 @@ impl ProxyStateHub {
         done_needs_clear: bool,
         error: Option<&str>,
     ) -> Result<PrinterEntry, String> {
+        self.apply_status_report_with_t1(
+            printer_id,
+            machine_status,
+            current_file,
+            nozzle_temp,
+            nozzle_target,
+            0,
+            0,
+            bed_temp,
+            bed_target,
+            progress_bytes,
+            total_bytes,
+            done_needs_clear,
+            error,
+        )
+    }
+
+    /// Applies a firmware status report including optional secondary extruder (`T1`) temperatures.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_status_report_with_t1(
+        &mut self,
+        printer_id: &str,
+        machine_status: &str,
+        current_file: &str,
+        nozzle_temp: i32,
+        nozzle_target: i32,
+        nozzle_temp_t1: i32,
+        nozzle_target_t1: i32,
+        bed_temp: i32,
+        bed_target: i32,
+        progress_bytes: u64,
+        total_bytes: u64,
+        done_needs_clear: bool,
+        error: Option<&str>,
+    ) -> Result<PrinterEntry, String> {
         let entry = self
             .printers
             .iter_mut()
@@ -378,6 +423,8 @@ impl ProxyStateHub {
 
         entry.nozzle_temp = nozzle_temp;
         entry.nozzle_target = nozzle_target;
+        entry.nozzle_temp_t1 = nozzle_temp_t1;
+        entry.nozzle_target_t1 = nozzle_target_t1;
         entry.bed_temp = bed_temp;
         entry.bed_target = bed_target;
 

@@ -65,6 +65,7 @@
                     <span class="legend-item"><i class="legend-dot" style="background:#f472b6"></i>Top/Bottom</span>
                     <span class="legend-item"><i class="legend-dot" style="background:#33d9f2"></i>Infill</span>
                     <span class="legend-item"><i class="legend-dot" style="background:#59eb73"></i>Support</span>
+                    <span class="legend-item"><i class="legend-dot" style="background:#b873fa"></i>Prime Tower</span>
                     <span class="legend-item"><i class="legend-dot" style="background:#73738c"></i>Travel</span>
                 </div>
                 <div class="layer-scrubber">
@@ -272,6 +273,50 @@
                         <span>Resume Dwell (ms)</span>
                         <input id="set-retract-dwell" type="number" step="50" min="0" max="2000" value="0" title="Optional pause (G4 P<ms>) after resuming from retraction (0 ms recommended)">
                     </label>
+                </div>
+
+                <div id="dual-extruder-panel" class="dual-extruder-section hidden">
+                    <div class="dual-section-title">Dual Extruder</div>
+                    <div class="settings-grid">
+                        <label class="setting-field">
+                            <span>Model Extruder</span>
+                            <select id="set-model-tool">
+                                <option value="0" selected>T0 (Right)</option>
+                                <option value="1">T1 (Left)</option>
+                            </select>
+                        </label>
+                        <label class="setting-field">
+                            <span>Support / Raft Tool</span>
+                            <select id="set-support-tool">
+                                <option value="same" selected>Same as Model</option>
+                                <option value="0">T0 (Right)</option>
+                                <option value="1">T1 (Left)</option>
+                            </select>
+                        </label>
+                        <label class="setting-field">
+                            <span>Left Extruder Temp (°C)</span>
+                            <input id="set-hotend-temp-t1" type="number" step="5" min="0" max="320" value="240" title="Target temperature for left extruder T1">
+                        </label>
+                        <label class="setting-field">
+                            <span>Swap at Layer (0=off)</span>
+                            <input id="set-swap-layer" type="number" step="1" min="0" max="5000" value="0" title="Switch filament toolhead starting at this layer (0 disables mid-print swap)">
+                        </label>
+                        <label class="setting-field">
+                            <span>Prime Tower</span>
+                            <select id="set-prime-tower">
+                                <option value="on" selected>On (15 mm)</option>
+                                <option value="off">Off</option>
+                            </select>
+                        </label>
+                        <label class="setting-field">
+                            <span>Tool Retract (mm)</span>
+                            <input id="set-tool-retract" type="number" step="0.5" min="0" max="20" value="6.0" title="Park retraction distance when switching away from an extruder">
+                        </label>
+                        <label class="setting-field">
+                            <span>Standby Drop (°C)</span>
+                            <input id="set-standby-drop" type="number" step="5" min="0" max="100" value="0" title="Optional temperature drop for idle nozzle during dual prints (0 = keep hot)">
+                        </label>
+                    </div>
                 </div>
             </section>
         </aside>

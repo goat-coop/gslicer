@@ -125,18 +125,22 @@ pub enum MoveKind {
     Infill,
     SolidInfill,
     Support,
+    PrimeTower,
 }
 
-/// Single 2D toolpath move between `start` and `end` with an associated `MoveKind`.
+/// Single 2D toolpath move between `start` and `end` with an associated `MoveKind` and extruder index.
 ///
 /// ```
 /// use gslicer_core::{MoveKind, ToolpathSegment, Vec2};
 /// let tp = ToolpathSegment::new(Vec2::new(1.0, 2.0), Vec2::new(3.0, 4.0), MoveKind::Infill);
 /// assert_eq!(tp.kind, MoveKind::Infill);
 /// assert_eq!(tp.speed_override, None);
+/// assert_eq!(tp.tool, 0);
 ///
-/// let fast = ToolpathSegment::with_speed(Vec2::new(0.0, 0.0), Vec2::new(5.0, 0.0), MoveKind::Perimeter, 35.0);
+/// let fast = ToolpathSegment::with_speed(Vec2::new(0.0, 0.0), Vec2::new(5.0, 0.0), MoveKind::Perimeter, 35.0)
+///     .with_tool(1);
 /// assert_eq!(fast.speed_override, Some(35.0));
+/// assert_eq!(fast.tool, 1);
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct ToolpathSegment {
@@ -144,16 +148,18 @@ pub struct ToolpathSegment {
     pub end: Vec2,
     pub kind: MoveKind,
     pub speed_override: Option<f64>,
+    pub tool: u8,
 }
 
 impl ToolpathSegment {
-    /// Creates a toolpath segment inheriting the layer speed.
+    /// Creates a toolpath segment inheriting the layer speed on tool `0`.
     pub fn new(start: Vec2, end: Vec2, kind: MoveKind) -> Self {
         Self {
             start,
             end,
             kind,
             speed_override: None,
+            tool: 0,
         }
     }
 
@@ -164,7 +170,14 @@ impl ToolpathSegment {
             end,
             kind,
             speed_override: Some(speed_mm_s),
+            tool: 0,
         }
+    }
+
+    /// Assigns an extruder tool index (`0` = primary/right, `1` = secondary/left).
+    pub fn with_tool(mut self, tool: u8) -> Self {
+        self.tool = tool;
+        self
     }
 }
 
@@ -252,14 +265,20 @@ impl SliceLayer {
             if !include_travel && tp.kind == MoveKind::Travel {
                 continue;
             }
-            let (r, g, b) = match tp.kind {
-                MoveKind::Skirt => (0.98f32, 0.80f32, 0.15f32),
-                MoveKind::Perimeter => (1.0f32, 0.55f32, 0.1f32),
-                MoveKind::OuterPerimeter => (1.0f32, 0.48f32, 0.08f32),
-                MoveKind::Infill => (0.2f32, 0.85f32, 0.95f32),
-                MoveKind::SolidInfill => (0.96f32, 0.45f32, 0.71f32),
-                MoveKind::Support => (0.35f32, 0.92f32, 0.45f32),
-                MoveKind::Travel => (0.45f32, 0.45f32, 0.55f32),
+            let (r, g, b) = match (tp.kind, tp.tool) {
+                (MoveKind::Travel, _) => (0.45f32, 0.45f32, 0.55f32),
+                (MoveKind::PrimeTower, _) => (0.72f32, 0.45f32, 0.98f32),
+                (MoveKind::Skirt, 0) => (0.98f32, 0.80f32, 0.15f32),
+                (MoveKind::Perimeter, 0) => (1.0f32, 0.55f32, 0.1f32),
+                (MoveKind::OuterPerimeter, 0) => (1.0f32, 0.48f32, 0.08f32),
+                (MoveKind::Infill, 0) => (0.2f32, 0.85f32, 0.95f32),
+                (MoveKind::SolidInfill, 0) => (0.96f32, 0.45f32, 0.71f32),
+                (MoveKind::Support, 0) => (0.35f32, 0.92f32, 0.45f32),
+                (MoveKind::Skirt, _) => (0.95f32, 0.62f32, 0.20f32),
+                (MoveKind::Perimeter | MoveKind::OuterPerimeter, _) => (0.25f32, 0.68f32, 1.0f32),
+                (MoveKind::Infill, _) => (0.15f32, 0.72f32, 0.78f32),
+                (MoveKind::SolidInfill, _) => (0.58f32, 0.48f32, 1.0f32),
+                (MoveKind::Support, _) => (0.18f32, 0.88f32, 0.72f32),
             };
             buf.push(tp.start.x as f32);
             buf.push(tp.start.y as f32);
@@ -955,6 +974,7 @@ impl Slicer {
         if settings.raft_layers == 0 || !outline.closed || outline.points.len() < 3 || ew <= 0.0 {
             return Vec::new();
         }
+        let raft_tool = settings.support_tool.unwrap_or(settings.model_tool);
         let mut layers = Vec::with_capacity(settings.raft_layers);
         for r in 0..settings.raft_layers {
             let layer_h = if r == 0 {
@@ -984,9 +1004,15 @@ impl Slicer {
             layer.skirt = loops;
             let mut cur_pos: Option<Vec2> = None;
             for poly in &layer.skirt {
-                append_polyline(&mut layer.toolpaths, poly, MoveKind::Skirt, &mut cur_pos);
+                append_polyline(&mut layer.toolpaths, poly, MoveKind::Skirt, raft_tool, &mut cur_pos);
             }
-            append_segments_serpentine(&mut layer.toolpaths, &fill, MoveKind::Skirt, &mut cur_pos);
+            append_segments_serpentine(
+                &mut layer.toolpaths,
+                &fill,
+                MoveKind::Skirt,
+                raft_tool,
+                &mut cur_pos,
+            );
             layers.push(layer);
         }
         layers
@@ -1318,6 +1344,8 @@ impl Slicer {
         layer_h: f64,
         settings: &SliceSettings,
     ) -> SliceLayer {
+        let model_tool = model_tool_for(index, settings);
+        let support_tool = settings.support_tool.unwrap_or(model_tool);
         Self::slice_layer_with_supports(
             triangles,
             None,
@@ -1331,6 +1359,11 @@ impl Slicer {
             layer_h,
             settings,
             None,
+            model_tool,
+            support_tool,
+            model_tool,
+            None,
+            false,
         )
     }
 
@@ -1348,6 +1381,11 @@ impl Slicer {
         layer_h: f64,
         settings: &SliceSettings,
         support_plan: Option<&SupportPlan>,
+        model_tool: u8,
+        support_tool: u8,
+        start_tool: u8,
+        prime_tower_rect: Option<(f64, f64, f64, f64)>,
+        emit_tower_shell: bool,
     ) -> SliceLayer {
         let mut layer = SliceLayer::new(output_index, print_z, layer_h);
         let owned_segs;
@@ -1632,9 +1670,32 @@ impl Slicer {
             solid_start,
             solid_spacing * 1.75,
             &depths,
+            model_tool,
+            support_tool,
+            start_tool,
+            prime_tower_rect,
+            emit_tower_shell,
+            settings.extrusion_width,
         );
         layer
     }
+}
+
+fn model_tool_for(model_idx: usize, settings: &SliceSettings) -> u8 {
+    if settings.swap_at_layer.is_some_and(|s| s > 0 && model_idx >= s) {
+        if settings.model_tool == 0 { 1 } else { 0 }
+    } else {
+        settings.model_tool
+    }
+}
+
+fn last_extrude_tool(layer: &SliceLayer, fallback: u8) -> u8 {
+    layer
+        .toolpaths
+        .iter()
+        .rev()
+        .find(|tp| tp.kind != MoveKind::Travel)
+        .map_or(fallback, |tp| tp.tool)
 }
 
 /// Incremental Z-binned slicer job suited for yielding between layers in browser `requestAnimationFrame` loops.
@@ -1665,6 +1726,9 @@ pub struct SliceJob {
     raft_layers: Vec<SliceLayer>,
     raft_z_offset: f64,
     shadow_area: f64,
+    prime_tower_rect: Option<(f64, f64, f64, f64)>,
+    prime_tower_max_output_layer: usize,
+    prev_tool: u8,
     layers: Vec<SliceLayer>,
     current_index: usize,
 }
@@ -1683,6 +1747,9 @@ impl SliceJob {
             raft_layers: Vec::new(),
             raft_z_offset: 0.0,
             shadow_area: 0.0,
+            prime_tower_rect: None,
+            prime_tower_max_output_layer: 0,
+            prev_tool: settings.model_tool,
             layers: Vec::new(),
             current_index: 0,
         };
@@ -1776,6 +1843,58 @@ impl SliceJob {
             }
         }
 
+        let raft_len = job.raft_layers.len();
+        let support_tool = settings.support_tool.unwrap_or(settings.model_tool);
+        let mut last_dual: Option<usize> = None;
+        if raft_len > 0 && support_tool != model_tool_for(0, settings) {
+            last_dual = Some(raft_len);
+        }
+        for m_idx in 0..total {
+            let mt = model_tool_for(m_idx, settings);
+            if settings.support_type != SupportType::None
+                && support_tool != mt
+                && job.support_plan.has_raw_supports(m_idx)
+            {
+                let out_idx = raft_len + m_idx;
+                last_dual = Some(last_dual.map_or(out_idx, |p| p.max(out_idx)));
+            }
+            if m_idx > 0 && mt != model_tool_for(m_idx - 1, settings) {
+                let out_idx = raft_len + m_idx;
+                last_dual = Some(last_dual.map_or(out_idx, |p| p.max(out_idx)));
+            }
+        }
+
+        if let Some(max_out) = last_dual {
+            job.prime_tower_max_output_layer = max_out;
+            if settings.prime_tower {
+                let size = settings.prime_tower_size;
+                let rect = if (b.max.x - b.min.x) < 160.0 {
+                    (b.max.x + 6.0, b.min.y, b.max.x + 6.0 + size, b.min.y + size)
+                } else {
+                    (b.min.x, b.max.y + 6.0, b.min.x + size, b.max.y + 6.0 + size)
+                };
+                job.prime_tower_rect = Some(rect);
+                for (r_idx, r_layer) in job.raft_layers.iter_mut().enumerate() {
+                    let mut cur_pos = r_layer.toolpaths.last().map(|s| s.end);
+                    append_prime_tower(
+                        &mut r_layer.toolpaths,
+                        rect,
+                        false,
+                        r_idx == 0,
+                        settings.extrusion_width,
+                        support_tool,
+                        &mut cur_pos,
+                    );
+                }
+            }
+        }
+
+        job.prev_tool = if raft_len > 0 {
+            support_tool
+        } else {
+            model_tool_for(0, settings)
+        };
+
         job
     }
 
@@ -1844,6 +1963,10 @@ impl SliceJob {
             .collect();
 
         let plan = (self.settings.support_type != SupportType::None).then_some(&self.support_plan);
+        let model_tool = model_tool_for(model_idx, &self.settings);
+        let support_tool = self.settings.support_tool.unwrap_or(model_tool);
+        let emit_tower_shell =
+            self.prime_tower_rect.is_some() && output_idx <= self.prime_tower_max_output_layer;
         let layer = Slicer::slice_layer_with_supports(
             &self.bins[model_idx],
             self.raw_slices[model_idx].as_deref(),
@@ -1857,7 +1980,13 @@ impl SliceJob {
             self.layer_heights[model_idx],
             &self.settings,
             plan,
+            model_tool,
+            support_tool,
+            self.prev_tool,
+            self.prime_tower_rect,
+            emit_tower_shell,
         );
+        self.prev_tool = last_extrude_tool(&layer, self.prev_tool);
         self.layers.push(layer);
         if model_idx >= self.settings.bottom_solid_layers {
             self.raw_slices[model_idx - self.settings.bottom_solid_layers] = None;
@@ -3219,6 +3348,7 @@ fn append_polylines_nearest(
     toolpaths: &mut Vec<ToolpathSegment>,
     polys: &[&Polyline2D],
     kind: MoveKind,
+    tool: u8,
     cur_pos: &mut Option<Vec2>,
 ) {
     if polys.is_empty() {
@@ -3255,21 +3385,93 @@ fn append_polylines_nearest(
             break;
         };
         used[idx] = true;
-        append_polyline(toolpaths, polys[idx], kind, cur_pos);
+        append_polyline(toolpaths, polys[idx], kind, tool, cur_pos);
     }
 }
 
-fn build_layer_toolpaths(
+fn rect_polyline(x0: f64, y0: f64, x1: f64, y1: f64) -> Polyline2D {
+    Polyline2D {
+        points: vec![
+            Vec2::new(x0, y0),
+            Vec2::new(x1, y0),
+            Vec2::new(x1, y1),
+            Vec2::new(x0, y1),
+        ],
+        closed: true,
+    }
+}
+
+fn append_prime_tower(
+    toolpaths: &mut Vec<ToolpathSegment>,
+    rect: (f64, f64, f64, f64),
+    dense: bool,
+    first_layer: bool,
+    ew: f64,
+    tool: u8,
+    cur_pos: &mut Option<Vec2>,
+) {
+    let (rx0, ry0, rx1, ry1) = rect;
+    let w = rx1 - rx0;
+    let d = ry1 - ry0;
+    if w < ew * 4.0 || d < ew * 4.0 || ew <= 0.0 {
+        return;
+    }
+
+    let p0 = 0.5 * ew;
+    let outer = rect_polyline(rx0 + p0, ry0 + p0, rx1 - p0, ry1 - p0);
+    append_polyline(toolpaths, &outer, MoveKind::PrimeTower, tool, cur_pos);
+
+    if dense || first_layer {
+        let p1 = 1.5 * ew;
+        let inner = rect_polyline(rx0 + p1, ry0 + p1, rx1 - p1, ry1 - p1);
+        append_polyline(toolpaths, &inner, MoveKind::PrimeTower, tool, cur_pos);
+
+        let spacing = ew * 0.95;
+        let angle = if (tool % 2 == 0) ^ first_layer { 0.0 } else { 90.0 };
+        let fill_bounds = rect_polyline(rx0 + ew * 2.0, ry0 + ew * 2.0, rx1 - ew * 2.0, ry1 - ew * 2.0);
+        let fill = Slicer::generate_rectilinear_infill(&[fill_bounds], spacing, angle);
+        append_segments_serpentine_with_connect(
+            toolpaths,
+            &fill,
+            MoveKind::PrimeTower,
+            tool,
+            cur_pos,
+            0.0,
+            &[],
+            &[],
+        );
+    } else {
+        let mid_x = 0.5 * (rx0 + rx1);
+        let mid_y = 0.5 * (ry0 + ry1);
+        let braces = [
+            Segment2D::new(Vec2::new(rx0 + ew, mid_y), Vec2::new(rx1 - ew, mid_y)),
+            Segment2D::new(Vec2::new(mid_x, ry0 + ew), Vec2::new(mid_x, ry1 - ew)),
+        ];
+        append_segments_serpentine_with_connect(
+            toolpaths,
+            &braces,
+            MoveKind::PrimeTower,
+            tool,
+            cur_pos,
+            0.0,
+            &[],
+            &[],
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_model_layer_moves(
     layer: &mut SliceLayer,
     is_outer_perim: &[bool],
     solid_start: usize,
     solid_connect_max: f64,
     depths: &[usize],
+    model_tool: u8,
+    cur_pos: &mut Option<Vec2>,
 ) {
-    let mut cur_pos: Option<Vec2> = None;
-
     for poly in &layer.skirt {
-        append_polyline(&mut layer.toolpaths, poly, MoveKind::Skirt, &mut cur_pos);
+        append_polyline(&mut layer.toolpaths, poly, MoveKind::Skirt, model_tool, cur_pos);
     }
     let inner_perims: Vec<&Polyline2D> = layer
         .perimeters
@@ -3277,7 +3479,13 @@ fn build_layer_toolpaths(
         .enumerate()
         .filter_map(|(idx, poly)| (!is_outer_perim.get(idx).copied().unwrap_or(false)).then_some(poly))
         .collect();
-    append_polylines_nearest(&mut layer.toolpaths, &inner_perims, MoveKind::Perimeter, &mut cur_pos);
+    append_polylines_nearest(
+        &mut layer.toolpaths,
+        &inner_perims,
+        MoveKind::Perimeter,
+        model_tool,
+        cur_pos,
+    );
 
     let outer_perims: Vec<&Polyline2D> = layer
         .perimeters
@@ -3289,7 +3497,8 @@ fn build_layer_toolpaths(
         &mut layer.toolpaths,
         &outer_perims,
         MoveKind::OuterPerimeter,
-        &mut cur_pos,
+        model_tool,
+        cur_pos,
     );
 
     let split = solid_start.min(layer.infill.len());
@@ -3297,7 +3506,8 @@ fn build_layer_toolpaths(
         &mut layer.toolpaths,
         &layer.infill[..split],
         MoveKind::Infill,
-        &mut cur_pos,
+        model_tool,
+        cur_pos,
         0.0,
         &[],
         &[],
@@ -3306,23 +3516,144 @@ fn build_layer_toolpaths(
         &mut layer.toolpaths,
         &layer.infill[split..],
         MoveKind::SolidInfill,
-        &mut cur_pos,
+        model_tool,
+        cur_pos,
         solid_connect_max,
         &layer.contours,
         depths,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_layer_toolpaths(
+    layer: &mut SliceLayer,
+    is_outer_perim: &[bool],
+    solid_start: usize,
+    solid_connect_max: f64,
+    depths: &[usize],
+    model_tool: u8,
+    support_tool: u8,
+    start_tool: u8,
+    prime_tower_rect: Option<(f64, f64, f64, f64)>,
+    emit_tower_shell: bool,
+    ew: f64,
+) {
+    let mut cur_pos: Option<Vec2> = None;
+    let first_layer = layer.index == 0;
+    let dual_in_layer = !layer.supports.is_empty() && support_tool != model_tool;
+
+    if dual_in_layer {
+        if start_tool == support_tool {
+            append_support_segments_chained(
+                &mut layer.toolpaths,
+                &layer.supports,
+                MoveKind::Support,
+                support_tool,
+                &mut cur_pos,
+            );
+            if let Some(rect) = prime_tower_rect {
+                append_prime_tower(
+                    &mut layer.toolpaths,
+                    rect,
+                    true,
+                    first_layer,
+                    ew,
+                    model_tool,
+                    &mut cur_pos,
+                );
+            }
+            append_model_layer_moves(
+                layer,
+                is_outer_perim,
+                solid_start,
+                solid_connect_max,
+                depths,
+                model_tool,
+                &mut cur_pos,
+            );
+        } else {
+            append_model_layer_moves(
+                layer,
+                is_outer_perim,
+                solid_start,
+                solid_connect_max,
+                depths,
+                model_tool,
+                &mut cur_pos,
+            );
+            if let Some(rect) = prime_tower_rect {
+                append_prime_tower(
+                    &mut layer.toolpaths,
+                    rect,
+                    true,
+                    first_layer,
+                    ew,
+                    support_tool,
+                    &mut cur_pos,
+                );
+            }
+            append_support_segments_chained(
+                &mut layer.toolpaths,
+                &layer.supports,
+                MoveKind::Support,
+                support_tool,
+                &mut cur_pos,
+            );
+        }
+        return;
+    }
+
+    if let Some(rect) = prime_tower_rect {
+        if start_tool != model_tool {
+            append_prime_tower(
+                &mut layer.toolpaths,
+                rect,
+                true,
+                first_layer,
+                ew,
+                model_tool,
+                &mut cur_pos,
+            );
+        }
+    }
+
+    append_model_layer_moves(
+        layer,
+        is_outer_perim,
+        solid_start,
+        solid_connect_max,
+        depths,
+        model_tool,
+        &mut cur_pos,
     );
     append_support_segments_chained(
         &mut layer.toolpaths,
         &layer.supports,
         MoveKind::Support,
+        support_tool,
         &mut cur_pos,
     );
+
+    if let Some(rect) = prime_tower_rect {
+        if start_tool == model_tool && emit_tower_shell {
+            append_prime_tower(
+                &mut layer.toolpaths,
+                rect,
+                false,
+                first_layer,
+                ew,
+                model_tool,
+                &mut cur_pos,
+            );
+        }
+    }
 }
 
 fn append_polyline(
     toolpaths: &mut Vec<ToolpathSegment>,
     poly: &Polyline2D,
     kind: MoveKind,
+    tool: u8,
     cur_pos: &mut Option<Vec2>,
 ) {
     let n = poly.points.len();
@@ -3349,7 +3680,7 @@ fn append_polyline(
         let mut prev = p0;
         for step in 1..=n {
             let next = poly.points[(start_idx + step) % n];
-            toolpaths.push(ToolpathSegment::new(prev, next, kind));
+            toolpaths.push(ToolpathSegment::new(prev, next, kind).with_tool(tool));
             prev = next;
         }
         *cur_pos = Some(p0);
@@ -3371,12 +3702,14 @@ fn append_polyline(
     }
     if reverse {
         for i in (1..n).rev() {
-            toolpaths.push(ToolpathSegment::new(poly.points[i], poly.points[i - 1], kind));
+            toolpaths.push(
+                ToolpathSegment::new(poly.points[i], poly.points[i - 1], kind).with_tool(tool),
+            );
         }
         *cur_pos = Some(poly.points[0]);
     } else {
         for w in poly.points.windows(2) {
-            toolpaths.push(ToolpathSegment::new(w[0], w[1], kind));
+            toolpaths.push(ToolpathSegment::new(w[0], w[1], kind).with_tool(tool));
         }
         *cur_pos = poly.points.last().copied();
     }
@@ -3386,15 +3719,27 @@ fn append_segments_serpentine(
     toolpaths: &mut Vec<ToolpathSegment>,
     segments: &[Segment2D],
     kind: MoveKind,
+    tool: u8,
     cur_pos: &mut Option<Vec2>,
 ) {
-    append_segments_serpentine_with_connect(toolpaths, segments, kind, cur_pos, 0.0, &[], &[]);
+    append_segments_serpentine_with_connect(
+        toolpaths,
+        segments,
+        kind,
+        tool,
+        cur_pos,
+        0.0,
+        &[],
+        &[],
+    );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn append_segments_serpentine_with_connect(
     toolpaths: &mut Vec<ToolpathSegment>,
     segments: &[Segment2D],
     kind: MoveKind,
+    tool: u8,
     cur_pos: &mut Option<Vec2>,
     connect_max: f64,
     solid_contours: &[Polyline2D],
@@ -3439,19 +3784,18 @@ fn append_segments_serpentine_with_connect(
             let dist = pos.distance_to(start);
             if dist > 1.0e-4 {
                 let mid = Vec2::new((pos.x + start.x) * 0.5, (pos.y + start.y) * 0.5);
-                let move_kind = if connect_max > 0.0
+                if connect_max > 0.0
                     && dist <= connect_max
                     && !solid_contours.is_empty()
                     && point_in_layered_contours(mid, solid_contours, depths)
                 {
-                    kind
+                    toolpaths.push(ToolpathSegment::new(pos, start, kind).with_tool(tool));
                 } else {
-                    MoveKind::Travel
-                };
-                toolpaths.push(ToolpathSegment::new(pos, start, move_kind));
+                    toolpaths.push(ToolpathSegment::new(pos, start, MoveKind::Travel));
+                }
             }
         }
-        toolpaths.push(ToolpathSegment::new(start, end, kind));
+        toolpaths.push(ToolpathSegment::new(start, end, kind).with_tool(tool));
         *cur_pos = Some(end);
     }
 }
@@ -3464,6 +3808,7 @@ fn append_support_segments_chained(
     toolpaths: &mut Vec<ToolpathSegment>,
     segments: &[Segment2D],
     kind: MoveKind,
+    tool: u8,
     cur_pos: &mut Option<Vec2>,
 ) {
     if segments.is_empty() {
@@ -3542,7 +3887,7 @@ fn append_support_segments_chained(
             let mut prev = start_pt;
             for step in 1..=n {
                 let next = cpts[(best_start + step) % n];
-                toolpaths.push(ToolpathSegment::new(prev, next, kind));
+                toolpaths.push(ToolpathSegment::new(prev, next, kind).with_tool(tool));
                 prev = next;
             }
             *cur_pos = Some(start_pt);
@@ -3554,7 +3899,7 @@ fn append_support_segments_chained(
                 }
             }
             for w in cpts.windows(2).rev() {
-                toolpaths.push(ToolpathSegment::new(w[1], w[0], kind));
+                toolpaths.push(ToolpathSegment::new(w[1], w[0], kind).with_tool(tool));
             }
             *cur_pos = Some(cpts[0]);
         } else {
@@ -3565,7 +3910,7 @@ fn append_support_segments_chained(
                 }
             }
             for w in cpts.windows(2) {
-                toolpaths.push(ToolpathSegment::new(w[0], w[1], kind));
+                toolpaths.push(ToolpathSegment::new(w[0], w[1], kind).with_tool(tool));
             }
             *cur_pos = cpts.last().copied();
         }
