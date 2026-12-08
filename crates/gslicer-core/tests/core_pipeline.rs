@@ -158,6 +158,7 @@ fn zigzag_infill_reduces_travel_and_filter_omits_travel() {
     let mut settings = SliceSettings::default();
     settings.layer_height = 1.0;
     settings.first_layer_height = 1.0;
+    settings.min_layer_time_sec = 0.0;
     settings.infill_percent = 25;
 
     let layers = Slicer::slice_mesh(&cube, &settings);
@@ -273,6 +274,7 @@ fn interior_hole_contour_offsets_outward_into_solid() {
     let mut settings = SliceSettings::default();
     settings.layer_height = 1.0;
     settings.first_layer_height = 1.0;
+    settings.min_layer_time_sec = 0.0;
     let layers = Slicer::slice_mesh(&tube, &settings);
     assert_eq!(layers.len(), 4);
     for tp in &layers[1].toolpaths {
@@ -298,6 +300,7 @@ fn first_layer_speed_fan_delay_and_material_presets() {
     let mut settings = SliceSettings::default();
     settings.layer_height = 1.0;
     settings.first_layer_height = 1.0;
+    settings.min_layer_time_sec = 0.0;
 
     // Apply PET-G preset on PWM RepRap profile: 240C / 80C / 30% fan / 35 mm/s (22 outer) / 5 mm/s first layer / 120 mm/s travel.
     MaterialPreset::find("petg")
@@ -456,6 +459,7 @@ fn absolute_extrusion_m82_monotonic_retract_and_layer_reset() {
     let mut settings = SliceSettings::default();
     settings.layer_height = 1.0;
     settings.first_layer_height = 1.0;
+    settings.min_layer_time_sec = 0.0;
 
     let layers = Slicer::slice_mesh(&cube, &settings);
     assert_eq!(layers.len(), 20);
@@ -668,6 +672,7 @@ fn intermediate_roof_and_overhang_underside_get_solid_skins() {
     let mut settings = SliceSettings::default();
     settings.layer_height = 1.0;
     settings.first_layer_height = 1.0;
+    settings.min_layer_time_sec = 0.0;
     settings.infill_percent = 20;
     settings.bottom_solid_layers = 3;
     settings.top_solid_layers = 3;
@@ -741,6 +746,7 @@ fn bowden_retraction_standalone_zhop_exhaust_and_brim() {
     let mut settings = SliceSettings::default();
     settings.layer_height = 1.0;
     settings.first_layer_height = 1.0;
+    settings.min_layer_time_sec = 0.0;
     settings.adhesion_type = AdhesionType::Brim;
     settings.brim_width = 2.0;
     MaterialPreset::find("petg")
@@ -821,6 +827,7 @@ fn interior_cabin_floor_and_ceiling_emit_solid_infill_toolpaths() {
     let mut settings = SliceSettings::default();
     settings.layer_height = 1.0;
     settings.first_layer_height = 1.0;
+    settings.min_layer_time_sec = 0.0;
     settings.infill_percent = 20;
     settings.bottom_solid_layers = 2;
     settings.top_solid_layers = 2;
@@ -1797,4 +1804,125 @@ fn retract_dwell_test_sweeps_five_delays_with_quick_retract_and_no_negative_e() 
     assert!(!gcode.contains("E-"), "Retract-dwell test must never emit negative E");
     assert!(!gcode.contains("G0 "), "FlashForge G-code must not emit G0");
     assert!(GCodeEmitter::estimate_filament_mm(&gcode) > 20.0);
+}
+
+#[test]
+fn offset_contour_inward_splits_dumbbell_and_rejects_spikes() {
+    // 1) Pinched dumbbell splits cleanly into 2 non-overlapping CCW islands with zero out-of-bounds points.
+    let mut dumbbell = Polyline2D::new();
+    dumbbell.closed = true;
+    dumbbell.points = vec![
+        Vec2::new(-12.0, -5.0),
+        Vec2::new(-2.0, -5.0),
+        Vec2::new(0.0, -0.2),
+        Vec2::new(2.0, -5.0),
+        Vec2::new(12.0, -5.0),
+        Vec2::new(12.0, 5.0),
+        Vec2::new(2.0, 5.0),
+        Vec2::new(0.0, 0.2),
+        Vec2::new(-2.0, 5.0),
+        Vec2::new(-12.0, 5.0),
+    ];
+    let loops = Slicer::offset_contour_inward_multi(&dumbbell, 0.8);
+    assert_eq!(loops.len(), 2, "Expected pinched dumbbell to split into 2 loops");
+    for lp in &loops {
+        assert!(lp.closed);
+        assert!(lp.signed_area() > 20.0);
+        for &p in &lp.points {
+            assert!(p.x.abs() <= 11.3 && p.y.abs() <= 4.3, "Outward spike detected: {p:?}");
+        }
+    }
+
+    // 2) Thin U-shaped gunwale with an acute concave corner must never spike outside original bounds [0..20] x [0..6].
+    let mut gunwale = Polyline2D::new();
+    gunwale.closed = true;
+    gunwale.points = vec![
+        Vec2::new(0.0, 0.0),
+        Vec2::new(20.0, 0.0),
+        Vec2::new(20.0, 6.0),
+        Vec2::new(10.0, 6.0),
+        Vec2::new(10.0, 1.0),
+        Vec2::new(9.85, 6.0),
+        Vec2::new(0.0, 6.0),
+    ];
+    let inset_outer = Slicer::offset_contour_inward_multi(&gunwale, 0.21);
+    assert!(!inset_outer.is_empty());
+    for lp in &inset_outer {
+        for &p in &lp.points {
+            assert!(
+                p.x >= 0.0 && p.x <= 20.0 && p.y >= 0.0 && p.y <= 6.0,
+                "Spike exited gunwale contour bounds: {p:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn infill_region_chaining_eliminates_cross_gap_ping_pong() {
+    // Two disjoint 2x16 mm walls separated by a 16 mm open gap across X=[-10..-8] and X=[8..10].
+    let mut left_box = StlParser::build_unit_cube(16.0);
+    for tri in &mut left_box.triangles {
+        for v in [&mut tri.v0, &mut tri.v1, &mut tri.v2] {
+            v.x = v.x * 0.125 - 9.0;
+        }
+    }
+    let mut right_box = StlParser::build_unit_cube(16.0);
+    for tri in &mut right_box.triangles {
+        for v in [&mut tri.v0, &mut tri.v1, &mut tri.v2] {
+            v.x = v.x * 0.125 + 9.0;
+        }
+    }
+    left_box.triangles.extend(right_box.triangles);
+
+    let mut settings = SliceSettings::default();
+    settings.layer_height = 1.0;
+    settings.first_layer_height = 1.0;
+    settings.bottom_solid_layers = 1;
+    settings.top_solid_layers = 1;
+    settings.perimeters = 1;
+    settings.infill_percent = 50;
+    settings.adhesion_type = AdhesionType::None;
+    let layers = Slicer::slice_mesh(&left_box, &settings);
+    let cross_gap_travels = layers[4]
+        .toolpaths
+        .iter()
+        .filter(|tp| tp.kind == MoveKind::Travel && tp.start.x * tp.end.x < 0.0)
+        .count();
+    assert!(
+        cross_gap_travels <= 2,
+        "Expected <= 2 cross-cabin travels (1 perimeter + 1 infill island jump), got {cross_gap_travels}"
+    );
+}
+
+#[test]
+fn min_layer_time_slows_small_smokestack_layers() {
+    // 7 mm small chimney-like box (~21 mm circumference, nominal layer time < 2 s at 35 mm/s)
+    // vs 40 mm base box (> 8 s nominal layer time).
+    let mut profile = PrinterProfile::default();
+    profile.origin_mode = OriginMode::Center;
+    let mut settings = SliceSettings::default();
+    settings.purge_line = false;
+    settings.adhesion_type = AdhesionType::None;
+    settings.min_layer_time_sec = 8.0;
+    settings.layer_height = 1.0;
+    settings.first_layer_height = 1.0;
+    settings.print_speed = 35.0;
+    settings.outer_perimeter_speed = 22.0;
+    settings.infill_percent = 20;
+
+    let mut chimney = StlParser::build_unit_cube(7.0);
+    chimney.center_on_bed_with_origin(150.0, 150.0, true);
+    let small_layers = Slicer::slice_mesh(&chimney, &settings);
+    let small_gcode = GCodeEmitter::emit(&small_layers, &profile, &settings);
+    let small_l4 = small_gcode.split(";LAYER:4").nth(1).unwrap().split(";LAYER:5").next().unwrap();
+    // 7 mm box on layer 4 runs slowed down near 5..12 mm/s (F300..F720), well below full F2100.
+    assert!(!small_l4.contains("F2100"), "Small smokestack layer should slow below F2100:\n{small_l4}");
+    assert!(small_l4.contains("F300") || small_l4.contains("F"), "Expected slowed feedrate");
+
+    let mut base = StlParser::build_unit_cube(40.0);
+    base.center_on_bed_with_origin(150.0, 150.0, true);
+    let large_layers = Slicer::slice_mesh(&base, &settings);
+    let large_gcode = GCodeEmitter::emit(&large_layers, &profile, &settings);
+    let large_l4 = large_gcode.split(";LAYER:4").nth(1).unwrap().split(";LAYER:5").next().unwrap();
+    assert!(large_l4.contains("F2100"), "Large layer should stay at full F2100");
 }

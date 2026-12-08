@@ -1978,6 +1978,7 @@ impl FrontendApp {
             outer_perimeter_speed: self.selected_outer_perimeter_speed.clamp(1.0, print_speed),
             first_layer_speed,
             travel_speed,
+            min_layer_time_sec: 8.0,
             fan_speed_percent,
             fan_disable_layers: 4,
             exhaust_fan_speed: self.selected_exhaust_fan_speed,

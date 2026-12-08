@@ -464,6 +464,7 @@ impl PrinterProfile {
 /// assert_eq!(s.retract_pause_ms, 0);
 /// assert_eq!(s.retract_resume_dwell_ms, 0);
 /// assert!((s.flow_multiplier - 1.0).abs() < 1.0e-9);
+/// assert!((s.min_layer_time_sec - 8.0).abs() < 1.0e-9);
 /// assert!((s.retract_min_travel - 1.5).abs() < 1.0e-9);
 /// assert!((s.retract_min_extrusion - 0.25).abs() < 1.0e-9);
 /// assert!((s.z_hop - 0.35).abs() < 1.0e-9);
@@ -488,6 +489,10 @@ fn default_flow_multiplier() -> f64 {
     1.0
 }
 
+fn default_min_layer_time_sec() -> f64 {
+    8.0
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SliceSettings {
@@ -501,6 +506,8 @@ pub struct SliceSettings {
     pub outer_perimeter_speed: f64,
     pub first_layer_speed: f64,
     pub travel_speed: f64,
+    #[serde(default = "default_min_layer_time_sec")]
+    pub min_layer_time_sec: f64,
     pub fan_speed_percent: u32,
     pub fan_disable_layers: usize,
     pub exhaust_fan_speed: u8,
@@ -544,6 +551,7 @@ impl Default for SliceSettings {
             outer_perimeter_speed: 22.0,
             first_layer_speed: 5.0,
             travel_speed: 120.0,
+            min_layer_time_sec: 8.0,
             fan_speed_percent: 50,
             fan_disable_layers: 4,
             exhaust_fan_speed: 0,
@@ -629,6 +637,10 @@ impl SliceSettings {
     /// assert!(!s.validate());
     /// s.flow_multiplier = 1.35;
     /// assert!(s.validate());
+    /// s.min_layer_time_sec = -1.0;
+    /// assert!(!s.validate());
+    /// s.min_layer_time_sec = 8.0;
+    /// assert!(s.validate());
     /// ```
     pub fn validate(&self) -> bool {
         if self.layer_height <= 0.0 || self.first_layer_height <= 0.0 {
@@ -644,6 +656,9 @@ impl SliceSettings {
             || self.first_layer_speed <= 0.0
             || !self.travel_speed.is_finite()
             || self.travel_speed <= 0.0
+            || !self.min_layer_time_sec.is_finite()
+            || self.min_layer_time_sec < 0.0
+            || self.min_layer_time_sec > 120.0
         {
             return false;
         }

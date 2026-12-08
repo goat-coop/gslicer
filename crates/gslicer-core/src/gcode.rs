@@ -90,6 +90,51 @@ impl GCodeEmitter {
         ramp_speed(layer_index, first_v, outer_v)
     }
 
+    /// Computes a cooling speed scale factor in `(0.1..=1.0]` when a layer's nominal extrusion
+    /// time falls below `settings.min_layer_time_sec`.
+    ///
+    /// ```
+    /// use gslicer_core::{GCodeEmitter, MoveKind, SliceLayer, SliceSettings, ToolpathSegment, Vec2};
+    /// let mut layer = SliceLayer::new(5, 1.0, 0.2);
+    /// layer.toolpaths.push(ToolpathSegment::new(Vec2::new(0.0, 0.0), Vec2::new(35.0, 0.0), MoveKind::Perimeter));
+    /// let s = SliceSettings::default(); // min_layer_time_sec = 8.0; 35 mm @ 35 mm/s = 1.0 s
+    /// let scale = GCodeEmitter::layer_cooling_scale(&layer, 35.0, 22.0, &s);
+    /// assert!((scale - 0.125).abs() < 1.0e-6);
+    /// ```
+    pub fn layer_cooling_scale(
+        layer: &SliceLayer,
+        layer_print_v: f64,
+        layer_outer_v: f64,
+        settings: &SliceSettings,
+    ) -> f64 {
+        if !settings.min_layer_time_sec.is_finite() || settings.min_layer_time_sec <= 0.0 {
+            return 1.0;
+        }
+        let mut est_sec = 0.0_f64;
+        for seg in &layer.toolpaths {
+            if seg.kind == MoveKind::Travel {
+                continue;
+            }
+            let dist = seg.start.distance_to(seg.end);
+            if dist <= 1.0e-9 {
+                continue;
+            }
+            let v = match seg.speed_override {
+                Some(ov) if ov > 0.0 => ov,
+                _ if seg.kind == MoveKind::OuterPerimeter => layer_outer_v,
+                _ => layer_print_v,
+            };
+            if v > 0.0 {
+                est_sec += dist / v;
+            }
+        }
+        if est_sec > 1.0e-6 && est_sec < settings.min_layer_time_sec {
+            (est_sec / settings.min_layer_time_sec).clamp(0.1, 1.0)
+        } else {
+            1.0
+        }
+    }
+
     /// Computes a collision-free three-row bed-edge purge line for layer 0, if enabled and space allows.
     ///
     /// Returns `[p0, p1, p2, p3, p4, p5]` representing three parallel extrusion passes along the
@@ -511,8 +556,16 @@ impl GCodeEmitter {
             } else {
                 layer.index
             };
-            let (layer_print_v, layer_travel_v) = Self::layer_speeds(speed_layer_idx, settings);
-            let layer_outer_v = Self::layer_outer_perimeter_speed(speed_layer_idx, settings);
+            let (base_print_v, layer_travel_v) = Self::layer_speeds(speed_layer_idx, settings);
+            let base_outer_v = Self::layer_outer_perimeter_speed(speed_layer_idx, settings);
+            let cool_scale = if layer.index > 0 {
+                Self::layer_cooling_scale(layer, base_print_v, base_outer_v, settings)
+            } else {
+                1.0
+            };
+            let min_cool_v = 5.0_f64.min(base_print_v);
+            let layer_print_v = (base_print_v * cool_scale).max(min_cool_v);
+            let layer_outer_v = (base_outer_v * cool_scale).max(5.0_f64.min(base_outer_v));
             let layer_print_f = (layer_print_v * 60.0).round() as i32;
             let layer_outer_f = (layer_outer_v * 60.0).round() as i32;
             let layer_travel_f = (layer_travel_v * 60.0).round() as i32;
@@ -662,8 +715,15 @@ impl GCodeEmitter {
             } else {
                 layer.index
             };
-            let (layer_v, layer_travel_v) = Self::layer_speeds(speed_layer_idx, settings);
-            let layer_outer_v = Self::layer_outer_perimeter_speed(speed_layer_idx, settings);
+            let (base_v, layer_travel_v) = Self::layer_speeds(speed_layer_idx, settings);
+            let base_outer_v = Self::layer_outer_perimeter_speed(speed_layer_idx, settings);
+            let cool_scale = if layer.index > 0 {
+                Self::layer_cooling_scale(layer, base_v, base_outer_v, settings)
+            } else {
+                1.0
+            };
+            let layer_v = (base_v * cool_scale).max(5.0_f64.min(base_v));
+            let layer_outer_v = (base_outer_v * cool_scale).max(5.0_f64.min(base_outer_v));
             for seg in &layer.toolpaths {
                 let dist = seg.start.distance_to(seg.end);
                 match seg.kind {

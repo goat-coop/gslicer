@@ -513,7 +513,10 @@ impl Slicer {
         }
     }
 
-    /// Offsets a closed contour inward by `distance` using clamped mitered bisectors.
+    /// Offsets a closed contour inward by `distance`, returning the largest valid loop.
+    ///
+    /// Self-intersecting pinch regions are split into clean non-overlapping loops and collapsed ears
+    /// are discarded automatically (use [`Slicer::offset_contour_inward_multi`] to retain all islands).
     ///
     /// ```
     /// use gslicer_core::{Polyline2D, Slicer, Vec2};
@@ -531,7 +534,27 @@ impl Slicer {
     /// assert!(Slicer::offset_contour_inward(&sq, 6.0).is_none());
     /// ```
     pub fn offset_contour_inward(contour: &Polyline2D, distance: f64) -> Option<Polyline2D> {
-        offset_contour_directed(contour, distance, false)
+        offset_contour_directed_multi(contour, distance, false).into_iter().next()
+    }
+
+    /// Offsets a closed contour inward by `distance`, returning all surviving non-self-intersecting CCW islands sorted largest-first.
+    ///
+    /// ```
+    /// use gslicer_core::{Polyline2D, Slicer, Vec2};
+    /// // A 24x10 dumbbell pinched to a 0.4 mm waist splits into 2 clean loops when inset by 1.0 mm.
+    /// let mut dumbbell = Polyline2D::new();
+    /// dumbbell.closed = true;
+    /// dumbbell.points = vec![
+    ///     Vec2::new(-12.0, -5.0), Vec2::new(-2.0, -5.0), Vec2::new(0.0, -0.2), Vec2::new(2.0, -5.0),
+    ///     Vec2::new(12.0, -5.0),  Vec2::new(12.0, 5.0),  Vec2::new(2.0, 5.0),  Vec2::new(0.0, 0.2),
+    ///     Vec2::new(-2.0, 5.0),   Vec2::new(-12.0, 5.0),
+    /// ];
+    /// let loops = Slicer::offset_contour_inward_multi(&dumbbell, 1.0);
+    /// assert_eq!(loops.len(), 2);
+    /// assert!(loops.iter().all(|lp| lp.closed && lp.signed_area() > 20.0));
+    /// ```
+    pub fn offset_contour_inward_multi(contour: &Polyline2D, distance: f64) -> Vec<Polyline2D> {
+        offset_contour_directed_multi(contour, distance, false)
     }
 
     /// Offsets a closed contour outward by `distance` (used to expand interior hole walls into the solid).
@@ -551,7 +574,24 @@ impl Slicer {
     /// assert!((expanded.signed_area() - 16.0).abs() < 1.0e-6);
     /// ```
     pub fn offset_contour_outward(contour: &Polyline2D, distance: f64) -> Option<Polyline2D> {
-        offset_contour_directed(contour, distance, true)
+        offset_contour_directed_multi(contour, distance, true).into_iter().next()
+    }
+
+    /// Offsets a closed contour outward by `distance`, returning all valid non-self-intersecting CCW loops sorted largest-first.
+    ///
+    /// ```
+    /// use gslicer_core::{Polyline2D, Slicer, Vec2};
+    /// let mut hole = Polyline2D::new();
+    /// hole.closed = true;
+    /// hole.points = vec![
+    ///     Vec2::new(4.0, 4.0), Vec2::new(6.0, 4.0), Vec2::new(6.0, 6.0), Vec2::new(4.0, 6.0),
+    /// ];
+    /// let loops = Slicer::offset_contour_outward_multi(&hole, 1.0);
+    /// assert_eq!(loops.len(), 1);
+    /// assert!((loops[0].signed_area() - 16.0).abs() < 1.0e-6);
+    /// ```
+    pub fn offset_contour_outward_multi(contour: &Polyline2D, distance: f64) -> Vec<Polyline2D> {
+        offset_contour_directed_multi(contour, distance, true)
     }
 
     /// Computes the 2D convex hull of `points` as a CCW closed `Polyline2D` using Andrew's monotone chain.
@@ -1341,30 +1381,48 @@ impl Slicer {
             })
             .collect();
 
+        let holes: Vec<&Polyline2D> = layer
+            .contours
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| (is_hole[i] && c.closed).then_some(c))
+            .collect();
+        let outers: Vec<&Polyline2D> = layer
+            .contours
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| (!is_hole[i] && c.closed).then_some(c))
+            .collect();
+
         let mut infill_bounds = Vec::new();
         let mut is_outer_perim = Vec::new();
         for (idx_c, contour) in layer.contours.iter().enumerate() {
             let hole = is_hole[idx_c];
-            let offset_fn = if hole {
-                Self::offset_contour_outward
-            } else {
-                Self::offset_contour_inward
-            };
-            let current = offset_fn(contour, 0.5 * settings.extrusion_width)
-                .unwrap_or_else(|| contour.clone());
-            layer.perimeters.push(current.clone());
-            is_outer_perim.push(true);
-
-            let mut last_valid = current;
-            for _ in 1..settings.perimeters {
-                let Some(next_p) = offset_fn(&last_valid, settings.extrusion_width) else {
-                    break;
-                };
-                last_valid = next_p.clone();
-                layer.perimeters.push(next_p);
-                is_outer_perim.push(false);
+            let mut last_valid: Vec<Polyline2D> = Vec::new();
+            for k in 0..settings.perimeters {
+                let offset_dist = (0.5 + k as f64) * settings.extrusion_width;
+                let mut loops = offset_contour_directed_multi(contour, offset_dist, hole);
+                if k > 0 {
+                    if hole {
+                        loops.retain(|lp| loop_points_and_mids_all(lp, |p| outers.iter().any(|o| point_in_contour(p, o))));
+                    } else {
+                        loops.retain(|lp| loop_points_and_mids_all(lp, |p| holes.iter().all(|h| !point_in_contour(p, h))));
+                    }
+                }
+                if loops.is_empty() {
+                    if k == 0 {
+                        loops.push(contour.clone());
+                    } else {
+                        break;
+                    }
+                }
+                for lp in &loops {
+                    layer.perimeters.push(lp.clone());
+                    is_outer_perim.push(k == 0);
+                }
+                last_valid = loops;
             }
-            infill_bounds.push(last_valid);
+            infill_bounds.extend(last_valid);
         }
 
         let is_bottom_solid = model_index < settings.bottom_solid_layers;
@@ -1789,87 +1847,457 @@ fn normalized_ccw_points(contour: &Polyline2D, reverse_order: bool) -> Vec<Vec2>
     clean
 }
 
-fn offset_contour_directed(
+fn clean_ccw_ring(pts_in: Vec<Vec2>) -> Vec<Vec2> {
+    let mut pts = pts_in;
+    // Strip zero-length stubs and tiny hairpin teeth (< 0.1 mm reversal) that destabilize normals.
+    for _ in 0..pts.len().max(1) {
+        if pts.len() < 4 {
+            break;
+        }
+        let n = pts.len();
+        let mut remove_idx: Option<usize> = None;
+        for i in 0..n {
+            let prev = pts[(i + n - 1) % n];
+            let curr = pts[i];
+            let next = pts[(i + 1) % n];
+            let e1 = curr.sub(prev);
+            let e2 = next.sub(curr);
+            let l1 = e1.length();
+            let l2 = e2.length();
+            if l1 <= 1.0e-5 || l2 <= 1.0e-5 {
+                remove_idx = Some(i);
+                break;
+            }
+            let dot = (e1.x * e2.x + e1.y * e2.y) / (l1 * l2);
+            if dot < -0.996 && l1.min(l2) < 0.1 {
+                remove_idx = Some(i);
+                break;
+            }
+        }
+        if let Some(idx) = remove_idx {
+            pts.remove(idx);
+        } else {
+            break;
+        }
+    }
+    pts
+}
+
+fn build_offset_candidate_ring(pts: &[Vec2], distance: f64, outward: bool) -> Vec<Vec2> {
+    let n = pts.len();
+    let sign = if outward { -1.0 } else { 1.0 };
+    struct EdgeOffset {
+        u: Vec2,
+        n: Vec2,
+        a: Vec2,
+        b: Vec2,
+    }
+    let mut edges: Vec<EdgeOffset> = Vec::with_capacity(n);
+    for i in 0..n {
+        let p0 = pts[i];
+        let p1 = pts[(i + 1) % n];
+        let d = p1.sub(p0);
+        let len = d.length();
+        if len <= 1.0e-12 {
+            continue;
+        }
+        let u = Vec2::new(d.x / len, d.y / len);
+        let nv = Vec2::new((-u.y) * sign, u.x * sign);
+        edges.push(EdgeOffset {
+            u,
+            n: nv,
+            a: p0.add(nv.scale(distance)),
+            b: p1.add(nv.scale(distance)),
+        });
+    }
+    let m = edges.len();
+    if m < 3 {
+        return Vec::new();
+    }
+
+    let mut candidate: Vec<Vec2> = Vec::with_capacity(m * 2);
+    let mut push_unique = |pt: Vec2| {
+        if candidate
+            .last()
+            .map(|last| last.distance_to(pt) > 1.0e-7)
+            .unwrap_or(true)
+        {
+            candidate.push(pt);
+        }
+    };
+
+    for i in 0..m {
+        let prev = &edges[(i + m - 1) % m];
+        let curr = &edges[i];
+        let vertex = pts[i % n];
+        let cross = prev.u.x * curr.u.y - prev.u.y * curr.u.x;
+        let diverging = cross * sign < -1.0e-9;
+        let bisector = prev.n.add(curr.n);
+        let b_len = bisector.length();
+        let miter = if b_len > 1.0e-9 {
+            let b_unit = Vec2::new(bisector.x / b_len, bisector.y / b_len);
+            let denom = b_unit.dot(prev.n);
+            (denom >= 0.7070).then(|| vertex.add(b_unit.scale(distance / denom)))
+        } else {
+            None
+        };
+
+        if let Some(m_pt) = miter {
+            push_unique(m_pt);
+        } else if diverging {
+            // Sharp diverging corner (> 90 deg): arc-bevel strictly at radius `distance` to prevent miter spikes.
+            push_unique(prev.b);
+            let a0 = prev.n.y.atan2(prev.n.x);
+            let a1 = curr.n.y.atan2(curr.n.x);
+            let mut sweep = a1 - a0;
+            if sign > 0.0 {
+                while sweep > 0.0 {
+                    sweep -= 2.0 * PI;
+                }
+                if sweep < -PI - 1.0e-6 {
+                    sweep += 2.0 * PI;
+                }
+            } else {
+                while sweep < 0.0 {
+                    sweep += 2.0 * PI;
+                }
+                if sweep > PI + 1.0e-6 {
+                    sweep -= 2.0 * PI;
+                }
+            }
+            let steps = ((sweep.abs() / (PI / 3.0)).ceil() as usize).clamp(1, 3);
+            for s in 1..steps {
+                let theta = a0 + sweep * (s as f64) / (steps as f64);
+                push_unique(vertex.add(Vec2::new(theta.cos(), theta.sin()).scale(distance)));
+            }
+            push_unique(curr.a);
+        } else {
+            // Acute converging corner (> 90 deg): emit shifted endpoints so exact intersection trimming resolves the corner without miter spikes.
+            push_unique(prev.b);
+            push_unique(curr.a);
+        }
+    }
+
+    if candidate.len() >= 2 && candidate[0].distance_to(*candidate.last().unwrap()) <= 1.0e-7 {
+        candidate.pop();
+    }
+    candidate
+}
+
+fn segment_intersection_params(p: Vec2, q: Vec2, r: Vec2, s: Vec2) -> Option<(f64, f64)> {
+    let d1 = q.sub(p);
+    let d2 = s.sub(r);
+    let denom = d1.x * d2.y - d1.y * d2.x;
+    if denom.abs() <= 1.0e-12 {
+        return None;
+    }
+    let rp = r.sub(p);
+    let t = (rp.x * d2.y - rp.y * d2.x) / denom;
+    let u = (rp.x * d1.y - rp.y * d1.x) / denom;
+    if t >= -1.0e-7 && t <= 1.0 + 1.0e-7 && u >= -1.0e-7 && u <= 1.0 + 1.0e-7 {
+        Some((t.clamp(0.0, 1.0), u.clamp(0.0, 1.0)))
+    } else {
+        None
+    }
+}
+
+fn split_and_extract_ccw_loops(ring: &[Vec2]) -> Vec<Vec<Vec2>> {
+    let m = ring.len();
+    if m < 3 {
+        return Vec::new();
+    }
+    let mut aabbs = Vec::with_capacity(m);
+    for i in 0..m {
+        let a = ring[i];
+        let b = ring[(i + 1) % m];
+        aabbs.push((
+            a.x.min(b.x) - 1.0e-6,
+            a.x.max(b.x) + 1.0e-6,
+            a.y.min(b.y) - 1.0e-6,
+            a.y.max(b.y) + 1.0e-6,
+        ));
+    }
+
+    let mut splits: Vec<Vec<f64>> = vec![Vec::new(); m];
+    let mut any_split = false;
+    for i in 0..m {
+        let p = ring[i];
+        let q = ring[(i + 1) % m];
+        let (ax0, ax1, ay0, ay1) = aabbs[i];
+        for j in (i + 2)..m {
+            if i == 0 && j + 1 == m {
+                continue;
+            }
+            let (bx0, bx1, by0, by1) = aabbs[j];
+            if ax1 < bx0 || bx1 < ax0 || ay1 < by0 || by1 < ay0 {
+                continue;
+            }
+            if let Some((t, u)) = segment_intersection_params(p, q, ring[j], ring[(j + 1) % m]) {
+                if t > 1.0e-7 && t < 1.0 - 1.0e-7 {
+                    splits[i].push(t);
+                    any_split = true;
+                }
+                if u > 1.0e-7 && u < 1.0 - 1.0e-7 {
+                    splits[j].push(u);
+                    any_split = true;
+                }
+            }
+        }
+    }
+
+    if !any_split {
+        return vec![ring.to_vec()];
+    }
+
+    // Weld points within 1e-5 mm into canonical vertex indices and emit directed planar edges.
+    let mut verts: Vec<Vec2> = Vec::with_capacity(m * 2);
+    fn intern_vertex(verts: &mut Vec<Vec2>, pt: Vec2) -> usize {
+        for (vi, &v) in verts.iter().enumerate() {
+            if v.distance_to(pt) <= 1.0e-5 {
+                return vi;
+            }
+        }
+        verts.push(pt);
+        verts.len() - 1
+    }
+
+    let mut edges: Vec<(usize, usize, Vec2)> = Vec::with_capacity(m * 2);
+    for i in 0..m {
+        let p = ring[i];
+        let q = ring[(i + 1) % m];
+        let d = q.sub(p);
+        let ts = &mut splits[i];
+        ts.sort_by(|a, b| a.total_cmp(b));
+        let mut clean_t = Vec::with_capacity(ts.len() + 2);
+        clean_t.push(0.0_f64);
+        for &t in ts.iter() {
+            if t - *clean_t.last().unwrap() > 1.0e-7 && 1.0 - t > 1.0e-7 {
+                clean_t.push(t);
+            }
+        }
+        clean_t.push(1.0_f64);
+
+        let mut prev_vid = intern_vertex(&mut verts, p);
+        for &t in &clean_t[1..] {
+            let pt = if (t - 1.0).abs() <= 1.0e-12 {
+                q
+            } else {
+                p.add(d.scale(t))
+            };
+            let vid = intern_vertex(&mut verts, pt);
+            if vid != prev_vid {
+                let dir = verts[vid].sub(verts[prev_vid]);
+                let len = dir.length();
+                if len > 1.0e-9 {
+                    edges.push((prev_vid, vid, Vec2::new(dir.x / len, dir.y / len)));
+                    prev_vid = vid;
+                }
+            }
+        }
+    }
+
+    let edge_count = edges.len();
+    if edge_count < 3 {
+        return Vec::new();
+    }
+    let mut out_adj: Vec<Vec<usize>> = vec![Vec::new(); verts.len()];
+    for (ei, &(u, _, _)) in edges.iter().enumerate() {
+        out_adj[u].push(ei);
+    }
+
+    let mut used = vec![false; edge_count];
+    let mut loops = Vec::new();
+    for start_edge in 0..edge_count {
+        if used[start_edge] {
+            continue;
+        }
+        let mut path_edges: Vec<usize> = vec![start_edge];
+        let mut path_verts: Vec<usize> = vec![edges[start_edge].0, edges[start_edge].1];
+        let mut in_path = vec![false; edge_count];
+        in_path[start_edge] = true;
+
+        for _ in 0..(edge_count + 2) {
+            let cur_edge = *path_edges.last().unwrap();
+            let cur_v = *path_verts.last().unwrap();
+            if cur_v == path_verts[0] {
+                for &ei in &path_edges {
+                    used[ei] = true;
+                }
+                let poly_pts: Vec<Vec2> = path_verts[..path_verts.len() - 1]
+                    .iter()
+                    .map(|&vi| verts[vi])
+                    .collect();
+                if poly_pts.len() >= 3 {
+                    loops.push(poly_pts);
+                }
+                break;
+            }
+
+            let in_dir = edges[cur_edge].2;
+            let mut best_next: Option<usize> = None;
+            let mut best_turn = f64::NEG_INFINITY;
+            for &cand in &out_adj[cur_v] {
+                if used[cand] || in_path[cand] {
+                    continue;
+                }
+                let out_dir = edges[cand].2;
+                let cross = in_dir.x * out_dir.y - in_dir.y * out_dir.x;
+                let dot = in_dir.x * out_dir.x + in_dir.y * out_dir.y;
+                let mut turn = cross.atan2(dot);
+                if (turn.abs() - PI).abs() < 1.0e-5 {
+                    turn = -PI;
+                }
+                if turn > best_turn {
+                    best_turn = turn;
+                    best_next = Some(cand);
+                }
+            }
+
+            let Some(next_e) = best_next else {
+                break;
+            };
+            let next_v = edges[next_e].1;
+            if let Some(loop_pos) = path_verts.iter().position(|&v| v == next_v) {
+                if loop_pos > 0 {
+                    // Extract elementary closed sub-cycle without consuming the stem before `loop_pos`,
+                    // then rewind to `next_v` to finish tracing the stem's own cycle.
+                    let sub_pts: Vec<Vec2> = path_verts[loop_pos..].iter().map(|&vi| verts[vi]).collect();
+                    if sub_pts.len() >= 3 {
+                        loops.push(sub_pts);
+                    }
+                    for &ei in &path_edges[loop_pos..] {
+                        used[ei] = true;
+                        in_path[ei] = false;
+                    }
+                    used[next_e] = true;
+                    path_edges.truncate(loop_pos);
+                    path_verts.truncate(loop_pos + 1);
+                    continue;
+                }
+            }
+            path_edges.push(next_e);
+            path_verts.push(next_v);
+            in_path[next_e] = true;
+        }
+        used[start_edge] = true;
+    }
+
+    loops
+}
+
+fn point_seg_dist_sq(p: Vec2, a: Vec2, b: Vec2) -> f64 {
+    let ab = b.sub(a);
+    let len2 = ab.x * ab.x + ab.y * ab.y;
+    if len2 <= 1.0e-18 {
+        let d = p.sub(a);
+        return d.x * d.x + d.y * d.y;
+    }
+    let ap = p.sub(a);
+    let t = ((ap.x * ab.x + ap.y * ab.y) / len2).clamp(0.0, 1.0);
+    let proj = a.add(ab.scale(t));
+    let d = p.sub(proj);
+    d.x * d.x + d.y * d.y
+}
+
+fn loop_points_and_mids_all(poly: &Polyline2D, mut pred: impl FnMut(Vec2) -> bool) -> bool {
+    let n = poly.points.len();
+    if n < 3 {
+        return false;
+    }
+    for i in 0..n {
+        let a = poly.points[i];
+        let b = poly.points[(i + 1) % n];
+        if !pred(a) || !pred(Vec2::new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5)) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_valid_offset_loop(
+    poly: &Polyline2D,
+    orig: &Polyline2D,
+    orig_aabbs: &[(Vec2, Vec2, f64, f64, f64, f64)],
+    distance: f64,
+    outward: bool,
+) -> bool {
+    if !poly.closed || poly.points.len() < 3 || poly.signed_area() <= 1.0e-3 {
+        return false;
+    }
+    let min_d = distance * 0.72;
+    let min_d2 = min_d * min_d;
+    loop_points_and_mids_all(poly, |p| {
+        let inside = point_in_contour(p, orig);
+        if outward {
+            if inside {
+                return false;
+            }
+        } else if !inside {
+            return false;
+        }
+        for &(a, b, x0, x1, y0, y1) in orig_aabbs {
+            if p.x >= x0 - min_d && p.x <= x1 + min_d && p.y >= y0 - min_d && p.y <= y1 + min_d {
+                if point_seg_dist_sq(p, a, b) < min_d2 {
+                    return false;
+                }
+            }
+        }
+        true
+    })
+}
+
+fn offset_contour_directed_multi(
     contour: &Polyline2D,
     distance: f64,
     outward: bool,
-) -> Option<Polyline2D> {
+) -> Vec<Polyline2D> {
     if !contour.closed || contour.points.len() < 3 || distance <= 0.0 {
-        return None;
+        return Vec::new();
     }
     let area = contour.signed_area();
     if area.abs() <= 1.0e-9 {
-        return None;
+        return Vec::new();
     }
-    let pts = normalized_ccw_points(contour, area < 0.0);
-    let n = pts.len();
-    if n < 3 {
-        return None;
+    let pts = clean_ccw_ring(normalized_ccw_points(contour, area < 0.0));
+    if pts.len() < 3 {
+        return Vec::new();
     }
-
-    let mut result = Polyline2D::new();
-    result.closed = true;
-    let max_miter = 2.0 * distance;
-    let sign = if outward { -1.0 } else { 1.0 };
-
-    for i in 0..n {
-        let prev_pt = pts[(i + n - 1) % n];
-        let curr_pt = pts[i];
-        let next_pt = pts[(i + 1) % n];
-
-        let e1 = curr_pt.sub(prev_pt);
-        let e2 = next_pt.sub(curr_pt);
-        let l1 = e1.length();
-        let l2 = e2.length();
-        if l1 <= 1.0e-12 || l2 <= 1.0e-12 {
-            return None;
-        }
-
-        // For a CCW polygon, the inward normal lies to the left; outward flips the sign.
-        let n1 = Vec2::new((-e1.y / l1) * sign, (e1.x / l1) * sign);
-        let n2 = Vec2::new((-e2.y / l2) * sign, (e2.x / l2) * sign);
-
-        let bisector = n1.add(n2);
-        let b_len = bisector.length();
-        let offset_vec = if b_len <= 1.0e-12 {
-            n1.scale(distance)
-        } else {
-            let b_unit = Vec2::new(bisector.x / b_len, bisector.y / b_len);
-            let denom = b_unit.dot(n1);
-            let miter_len = if denom > 1.0e-6 {
-                (distance / denom).min(max_miter)
-            } else {
-                max_miter
-            };
-            b_unit.scale(miter_len)
-        };
-        result.points.push(curr_pt.add(offset_vec));
-    }
-
-    let result_area = result.signed_area();
-    let valid_area = if outward {
-        result_area > area.abs() + 1.0e-4
-    } else {
-        result_area > 1.0e-4 && result_area < area.abs()
+    let orig = Polyline2D {
+        points: pts.clone(),
+        closed: true,
     };
-    if !valid_area {
-        return None;
+    let orig_aabbs: Vec<(Vec2, Vec2, f64, f64, f64, f64)> = (0..pts.len())
+        .map(|i| {
+            let a = pts[i];
+            let b = pts[(i + 1) % pts.len()];
+            (a, b, a.x.min(b.x), a.x.max(b.x), a.y.min(b.y), a.y.max(b.y))
+        })
+        .collect();
+
+    let candidate = build_offset_candidate_ring(&pts, distance, outward);
+    if candidate.len() < 3 {
+        return Vec::new();
     }
 
-    // Reject inside-out double inversions where all edges reverse direction.
-    let mut dot_sum = 0.0;
-    for i in 0..n {
-        let orig_dir = pts[(i + 1) % n].sub(pts[i]);
-        let orig_len = orig_dir.length();
-        if orig_len > 1.0e-12 {
-            let new_edge = result.points[(i + 1) % n].sub(result.points[i]);
-            dot_sum += (orig_dir.x * new_edge.x + orig_dir.y * new_edge.y) / orig_len;
-        }
-    }
-    if dot_sum <= 1.0e-6 {
-        return None;
-    }
-    Some(result)
+    let raw_loops = split_and_extract_ccw_loops(&candidate);
+    let mut valid: Vec<Polyline2D> = raw_loops
+        .into_iter()
+        .filter_map(|loop_pts| {
+            let poly = Polyline2D {
+                points: loop_pts,
+                closed: true,
+            };
+            if poly.signed_area() <= 1.0e-3 {
+                return None;
+            }
+            let simplified = Slicer::simplify_contour(&poly, 0.005);
+            is_valid_offset_loop(&simplified, &orig, &orig_aabbs, distance, outward)
+                .then_some(simplified)
+        })
+        .collect();
+
+    valid.sort_by(|a, b| b.signed_area().total_cmp(&a.signed_area()));
+    valid
 }
 
 fn slice_bin_segments(triangles: &[Triangle], z: f64) -> Vec<Segment2D> {
@@ -2206,27 +2634,77 @@ fn offset_convex_ccw_rounded(hull: &Polyline2D, radius: f64) -> Option<Polyline2
     })
 }
 
+fn append_polylines_nearest(
+    toolpaths: &mut Vec<ToolpathSegment>,
+    polys: &[&Polyline2D],
+    kind: MoveKind,
+    cur_pos: &mut Option<Vec2>,
+) {
+    if polys.is_empty() {
+        return;
+    }
+    let mut used = vec![false; polys.len()];
+    for _ in 0..polys.len() {
+        let chosen = if let Some(pos) = *cur_pos {
+            let mut best_i = None;
+            let mut best_d = f64::INFINITY;
+            for (i, poly) in polys.iter().enumerate() {
+                if used[i] || poly.points.len() < 2 {
+                    continue;
+                }
+                let d = if poly.closed {
+                    poly.points
+                        .iter()
+                        .map(|&p| pos.distance_to(p))
+                        .fold(f64::INFINITY, f64::min)
+                } else {
+                    pos.distance_to(poly.points[0])
+                        .min(pos.distance_to(*poly.points.last().unwrap()))
+                };
+                if d < best_d {
+                    best_d = d;
+                    best_i = Some(i);
+                }
+            }
+            best_i
+        } else {
+            used.iter().position(|&u| !u)
+        };
+        let Some(idx) = chosen else {
+            break;
+        };
+        used[idx] = true;
+        append_polyline(toolpaths, polys[idx], kind, cur_pos);
+    }
+}
+
 fn build_layer_toolpaths(layer: &mut SliceLayer, is_outer_perim: &[bool], solid_start: usize) {
     let mut cur_pos: Option<Vec2> = None;
 
     for poly in &layer.skirt {
         append_polyline(&mut layer.toolpaths, poly, MoveKind::Skirt, &mut cur_pos);
     }
-    for (idx, poly) in layer.perimeters.iter().enumerate() {
-        if !is_outer_perim.get(idx).copied().unwrap_or(false) {
-            append_polyline(&mut layer.toolpaths, poly, MoveKind::Perimeter, &mut cur_pos);
-        }
-    }
-    for (idx, poly) in layer.perimeters.iter().enumerate() {
-        if is_outer_perim.get(idx).copied().unwrap_or(true) {
-            append_polyline(
-                &mut layer.toolpaths,
-                poly,
-                MoveKind::OuterPerimeter,
-                &mut cur_pos,
-            );
-        }
-    }
+    let inner_perims: Vec<&Polyline2D> = layer
+        .perimeters
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, poly)| (!is_outer_perim.get(idx).copied().unwrap_or(false)).then_some(poly))
+        .collect();
+    append_polylines_nearest(&mut layer.toolpaths, &inner_perims, MoveKind::Perimeter, &mut cur_pos);
+
+    let outer_perims: Vec<&Polyline2D> = layer
+        .perimeters
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, poly)| is_outer_perim.get(idx).copied().unwrap_or(true).then_some(poly))
+        .collect();
+    append_polylines_nearest(
+        &mut layer.toolpaths,
+        &outer_perims,
+        MoveKind::OuterPerimeter,
+        &mut cur_pos,
+    );
+
     let split = solid_start.min(layer.infill.len());
     append_segments_serpentine(
         &mut layer.toolpaths,
@@ -2254,9 +2732,37 @@ fn append_polyline(
     kind: MoveKind,
     cur_pos: &mut Option<Vec2>,
 ) {
-    if poly.points.len() < 2 {
+    let n = poly.points.len();
+    if n < 2 {
         return;
     }
+    if poly.closed {
+        let start_idx = match *cur_pos {
+            Some(pos) => poly
+                .points
+                .iter()
+                .enumerate()
+                .min_by(|(_, a), (_, b)| pos.distance_to(**a).total_cmp(&pos.distance_to(**b)))
+                .map(|(i, _)| i)
+                .unwrap_or(0),
+            None => 0,
+        };
+        let p0 = poly.points[start_idx];
+        if let Some(pos) = *cur_pos {
+            if pos.distance_to(p0) > 1.0e-4 {
+                toolpaths.push(ToolpathSegment::new(pos, p0, MoveKind::Travel));
+            }
+        }
+        let mut prev = p0;
+        for step in 1..=n {
+            let next = poly.points[(start_idx + step) % n];
+            toolpaths.push(ToolpathSegment::new(prev, next, kind));
+            prev = next;
+        }
+        *cur_pos = Some(p0);
+        return;
+    }
+
     let p0 = poly.points[0];
     if let Some(pos) = *cur_pos {
         if pos.distance_to(p0) > 1.0e-4 {
@@ -2266,13 +2772,7 @@ fn append_polyline(
     for w in poly.points.windows(2) {
         toolpaths.push(ToolpathSegment::new(w[0], w[1], kind));
     }
-    if poly.closed {
-        let last_p = *poly.points.last().unwrap();
-        toolpaths.push(ToolpathSegment::new(last_p, p0, kind));
-        *cur_pos = Some(p0);
-    } else {
-        *cur_pos = poly.points.last().copied();
-    }
+    *cur_pos = poly.points.last().copied();
 }
 
 fn append_segments_serpentine(
@@ -2281,11 +2781,41 @@ fn append_segments_serpentine(
     kind: MoveKind,
     cur_pos: &mut Option<Vec2>,
 ) {
-    for &seg in segments {
-        let (start, end) = match *cur_pos {
-            Some(pos) if pos.distance_to(seg.b) < pos.distance_to(seg.a) => (seg.b, seg.a),
-            _ => (seg.a, seg.b),
+    if segments.is_empty() {
+        return;
+    }
+    // Nearest-neighbor island chaining keeps each contiguous region together instead of
+    // ping-ponging across open gaps on every scanline row.
+    let mut used = vec![false; segments.len()];
+    for _ in 0..segments.len() {
+        let chosen = if let Some(pos) = *cur_pos {
+            let mut best_idx = None;
+            let mut best_dist = f64::INFINITY;
+            let mut best_rev = false;
+            for (i, &seg) in segments.iter().enumerate() {
+                if used[i] {
+                    continue;
+                }
+                let da = pos.distance_to(seg.a);
+                let db = pos.distance_to(seg.b);
+                let (d, rev) = if db < da { (db, true) } else { (da, false) };
+                if d < best_dist {
+                    best_dist = d;
+                    best_idx = Some(i);
+                    best_rev = rev;
+                }
+            }
+            best_idx.map(|i| (i, best_rev))
+        } else {
+            used.iter().position(|&u| !u).map(|i| (i, false))
         };
+
+        let Some((idx, rev)) = chosen else {
+            break;
+        };
+        used[idx] = true;
+        let seg = segments[idx];
+        let (start, end) = if rev { (seg.b, seg.a) } else { (seg.a, seg.b) };
         if let Some(pos) = *cur_pos {
             if pos.distance_to(start) > 1.0e-4 {
                 toolpaths.push(ToolpathSegment::new(pos, start, MoveKind::Travel));
