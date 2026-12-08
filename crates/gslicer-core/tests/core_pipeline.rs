@@ -2334,3 +2334,157 @@ fn layer_height_swap_switches_tools_and_builds_prime_tower() {
         }
     }
 }
+
+fn add_extruded_ccw_prism(mesh: &mut Mesh, pts: &[Vec2], z0: f64, z1: f64) {
+    let n = pts.len();
+    for i in 1..(n - 1) {
+        let p0 = pts[0];
+        let p1 = pts[i];
+        let p2 = pts[i + 1];
+        // Star fan works cleanly because the notches only indent slightly along X=0 inside a convex box.
+        mesh.add_triangle(Triangle::new(
+            Vec3::new(p0.x, p0.y, z0),
+            Vec3::new(p2.x, p2.y, z0),
+            Vec3::new(p1.x, p1.y, z0),
+        ));
+        mesh.add_triangle(Triangle::new(
+            Vec3::new(p0.x, p0.y, z1),
+            Vec3::new(p1.x, p1.y, z1),
+            Vec3::new(p2.x, p2.y, z1),
+        ));
+    }
+    for i in 0..n {
+        let a = pts[i];
+        let b = pts[(i + 1) % n];
+        let a0 = Vec3::new(a.x, a.y, z0);
+        let b0 = Vec3::new(b.x, b.y, z0);
+        let b1 = Vec3::new(b.x, b.y, z1);
+        let a1 = Vec3::new(a.x, a.y, z1);
+        mesh.add_triangle(Triangle::new(a0, b0, b1));
+        mesh.add_triangle(Triangle::new(a0, b1, a1));
+    }
+}
+
+#[test]
+fn offset_and_slice_shallow_stern_notches_without_bulge_or_infill_spill() {
+    // Hull [0..40] x [0..24] with shallow 0.107 mm deep, 0.208 mm wide stern notches along X=0,
+    // including slightly obtuse (~90.2 deg) shoulders matching 3DBenchy's recessed stern text.
+    let mut notched_hull = Polyline2D::new();
+    notched_hull.closed = true;
+    notched_hull.points = vec![
+        Vec2::new(0.0, 0.0),
+        Vec2::new(40.0, 0.0),
+        Vec2::new(40.0, 24.0),
+        Vec2::new(0.0, 24.0),
+        Vec2::new(0.0, 16.0),
+        Vec2::new(0.107, 15.999),
+        Vec2::new(0.107, 15.792),
+        Vec2::new(0.0, 15.791),
+        Vec2::new(0.0, 12.0),
+        Vec2::new(0.107, 11.999),
+        Vec2::new(0.107, 11.792),
+        Vec2::new(0.0, 11.791),
+        Vec2::new(0.0, 8.0),
+        Vec2::new(0.107, 7.999),
+        Vec2::new(0.107, 7.792),
+        Vec2::new(0.0, 7.791),
+    ];
+
+    let mut prev_area = notched_hull.signed_area();
+    for d in [0.21, 0.63, 1.05, 1.47] {
+        let loops = Slicer::offset_contour_inward_multi(&notched_hull, d);
+        assert_eq!(
+            loops.len(),
+            1,
+            "Expected single clean inset loop at d={d}, got {}",
+            loops.len()
+        );
+        let area = loops[0].signed_area();
+        assert!(
+            area < prev_area && area > 500.0,
+            "Expected monotonic hull area decrease at d={d}: prev={prev_area}, area={area}"
+        );
+        prev_area = area;
+        for &p in &loops[0].points {
+            assert!(
+                p.x >= d - 0.02
+                    && p.x <= 40.0 - (d - 0.02)
+                    && p.y >= d - 0.02
+                    && p.y <= 24.0 - (d - 0.02),
+                "Offset point exited inset hull bounds at d={d}: {p:?}"
+            );
+        }
+    }
+
+    // Build a 3 mm tall hull: smooth base (0..1), notched middle band (1..2), smooth top (2..3),
+    // plus a small upper step (2..4 on x=[10..30], y=[6..18]) so solid skin regions are generated in 1..2.
+    let mut mesh = Mesh::new("stern_notch_hull");
+    add_box(&mut mesh, Vec3::new(0.0, 0.0, 0.0), Vec3::new(40.0, 24.0, 1.0));
+    add_extruded_ccw_prism(&mut mesh, &notched_hull.points, 1.0, 2.0);
+    add_box(&mut mesh, Vec3::new(0.0, 0.0, 2.0), Vec3::new(40.0, 24.0, 3.0));
+    add_box(&mut mesh, Vec3::new(10.0, 6.0, 3.0), Vec3::new(30.0, 18.0, 4.0));
+
+    for perimeters in [2u32, 4u32] {
+        let mut settings = SliceSettings::default();
+        settings.layer_height = 0.2;
+        settings.first_layer_height = 0.2;
+        settings.extrusion_width = 0.42;
+        settings.perimeters = perimeters;
+        settings.infill_percent = 15;
+        settings.bottom_solid_layers = 6;
+        settings.top_solid_layers = 4;
+        settings.adhesion_type = AdhesionType::None;
+
+        let layers = Slicer::slice_mesh(&mesh, &settings);
+        // Check layers inside the notched middle band (z = 1.1..1.9, layer indices 5..9).
+        for layer_idx in 5..=9 {
+            let layer = &layers[layer_idx];
+            assert_eq!(
+                layer.perimeters.len(),
+                perimeters as usize,
+                "Layer {layer_idx} (perimeters={perimeters}) lost inner perimeters: got {}",
+                layer.perimeters.len()
+            );
+
+            let mut min_x = f64::INFINITY;
+            let mut max_x = f64::NEG_INFINITY;
+            let mut min_y = f64::INFINITY;
+            let mut max_y = f64::NEG_INFINITY;
+            for tp in layer
+                .toolpaths
+                .iter()
+                .filter(|tp| tp.kind == MoveKind::OuterPerimeter)
+            {
+                min_x = min_x.min(tp.start.x).min(tp.end.x);
+                max_x = max_x.max(tp.start.x).max(tp.end.x);
+                min_y = min_y.min(tp.start.y).min(tp.end.y);
+                max_y = max_y.max(tp.start.y).max(tp.end.y);
+            }
+            assert!(
+                min_x >= 0.19 && max_x <= 39.81 && min_y >= 0.19 && max_y <= 23.81,
+                "Layer {layer_idx} (perimeters={perimeters}) bulged to raw contour: [{min_x:.3}..{max_x:.3}] x [{min_y:.3}..{max_y:.3}]"
+            );
+
+            let infill_segments: Vec<&ToolpathSegment> = layer
+                .toolpaths
+                .iter()
+                .filter(|tp| tp.kind == MoveKind::Infill || tp.kind == MoveKind::SolidInfill)
+                .collect();
+            assert!(
+                !infill_segments.is_empty(),
+                "Layer {layer_idx} (perimeters={perimeters}) lost infill"
+            );
+            for tp in infill_segments {
+                for pt in [tp.start, tp.end] {
+                    assert!(
+                        pt.x > min_x + 0.05
+                            && pt.x < max_x - 0.05
+                            && pt.y > min_y + 0.05
+                            && pt.y < max_y - 0.05,
+                        "Layer {layer_idx} (perimeters={perimeters}) infill/skin leaked toward or past outer wall: pt={pt:?}, outer=[{min_x:.3}..{max_x:.3}]x[{min_y:.3}..{max_y:.3}]"
+                    );
+                }
+            }
+        }
+    }
+}
