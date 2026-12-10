@@ -21,6 +21,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
+use core::time::Duration as CoreDuration;
 use embassy_executor::Spawner;
 use embassy_futures::select::{select, select4, Either, Either4};
 use embassy_net::tcp::TcpSocket;
@@ -32,15 +33,15 @@ use embassy_net::{
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::pubsub::{PubSubBehavior, PubSubChannel, WaitResult};
-use embassy_time::{with_timeout, Duration, Timer};
+use embassy_time::{with_timeout, Duration, Instant, Timer};
 use esp_backtrace as _;
 use esp_hal::interrupt::software::SoftwareInterruptControl;
 use esp_hal::rng::Rng;
 use esp_hal::timer::timg::TimerGroup;
 use esp_println::println;
 use esp_radio::wifi::{
-    AccessPointConfig, AuthMethod, ClientConfig, ModeConfig, ScanConfig, WifiController,
-    WifiDevice, WifiEvent,
+    AccessPointConfig, AuthMethod, ClientConfig, ModeConfig, ScanConfig, ScanMethod,
+    ScanTypeConfig, WifiController, WifiDevice, WifiEvent,
 };
 use gslicer_proxy::dhcp::{
     DhcpServer, DEFAULT_AP_IP, DEFAULT_LEASE_SECS, DEFAULT_POOL_START, DEFAULT_SUBNET_MASK,
@@ -312,12 +313,23 @@ async fn wifi_task(mut controller: WifiController<'static>) {
         AuthMethod::Wpa
     };
 
+    let make_sta_config = |channel: Option<u8>| {
+        let mut cfg = ClientConfig::default()
+            .with_ssid(WIFI_SSID.to_string())
+            .with_password(WIFI_PASS.to_string())
+            .with_auth_method(sta_auth)
+            .with_scan_method(ScanMethod::AllChannels)
+            .with_beacon_timeout(30)
+            .with_failure_retry_cnt(5);
+        if let Some(ch) = channel {
+            cfg = cfg.with_channel(ch);
+        }
+        cfg
+    };
+
     loop {
         if !matches!(controller.is_started(), Ok(true)) {
-            let sta_config = ClientConfig::default()
-                .with_ssid(WIFI_SSID.to_string())
-                .with_password(WIFI_PASS.to_string())
-                .with_auth_method(sta_auth);
+            let sta_config = make_sta_config(None);
             if let Err(err) =
                 controller.set_config(&ModeConfig::ApSta(sta_config, ap_config.clone()))
             {
@@ -336,33 +348,77 @@ async fn wifi_task(mut controller: WifiController<'static>) {
             );
         }
 
-        println!("Connecting to Wi-Fi SSID '{}' (30s timeout)...", WIFI_SSID);
-        match with_timeout(Duration::from_secs(30), controller.connect_async()).await {
-            Ok(Ok(())) => {
-                println!("Wi-Fi STA connected");
-                controller.wait_for_event(WifiEvent::StaDisconnected).await;
-                println!("Wi-Fi STA disconnected; retrying in 3s");
-                Timer::after_secs(3).await;
-            }
-            Ok(Err(err)) => {
-                println!("Wi-Fi STA connect failed: {:?}; scanning 2.4 GHz APs...", err);
-                if let Ok(aps) = controller
-                    .scan_with_config_async(ScanConfig::default().with_max(8))
-                    .await
-                {
-                    for ap in aps {
-                        println!(
-                            "  AP: '{}' ch={} rssi={} auth={:?}",
-                            ap.ssid, ap.channel, ap.signal_strength, ap.auth_method
-                        );
+        println!("Connecting to Wi-Fi SSID '{}' (30s window)...", WIFI_SSID);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut connected = false;
+        let mut last_aps = Vec::new();
+        let mut tried_blind_connect = false;
+
+        while Instant::now() < deadline {
+            // Dwell 150-350 ms per channel so we catch beacons (102.4 ms interval) even on busy channels.
+            let scan_cfg = ScanConfig::default()
+                .with_show_hidden(true)
+                .with_scan_type(ScanTypeConfig::Active {
+                    min: CoreDuration::from_millis(150),
+                    max: CoreDuration::from_millis(350),
+                })
+                .with_max(16);
+
+            let mut matched_channel: Option<u8> = None;
+            if let Ok(aps) = controller.scan_with_config_async(scan_cfg).await {
+                let mut best_rssi = i8::MIN;
+                for ap in &aps {
+                    if ap.ssid == WIFI_SSID && ap.signal_strength >= best_rssi {
+                        best_rssi = ap.signal_strength;
+                        matched_channel = Some(ap.channel);
                     }
                 }
-                Timer::after_secs(3).await;
+                last_aps = aps;
             }
-            Err(_) => {
-                println!("Wi-Fi STA connect timed out after 30s; retrying in 3s");
-                Timer::after_secs(3).await;
+
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.as_millis() == 0 {
+                break;
             }
+
+            if let Some(ch) = matched_channel {
+                let sta_config = make_sta_config(Some(ch));
+                let _ = controller.set_config(&ModeConfig::ApSta(sta_config, ap_config.clone()));
+            } else if tried_blind_connect || remaining > Duration::from_secs(10) {
+                // Keep waiting/scanning for the SSID beacon instead of failing fast.
+                Timer::after_secs(1).await;
+                continue;
+            } else {
+                tried_blind_connect = true;
+            }
+
+            match with_timeout(remaining, controller.connect_async()).await {
+                Ok(Ok(())) => {
+                    println!("Wi-Fi STA connected");
+                    connected = true;
+                    break;
+                }
+                Ok(Err(err)) => {
+                    println!("Wi-Fi STA connect attempt returned {:?}; continuing 30s wait...", err);
+                    Timer::after_secs(1).await;
+                }
+                Err(_) => break,
+            }
+        }
+
+        if connected {
+            controller.wait_for_event(WifiEvent::StaDisconnected).await;
+            println!("Wi-Fi STA disconnected; retrying in 3s");
+            Timer::after_secs(3).await;
+        } else {
+            println!("Wi-Fi STA connect timed out after 30s; visible 2.4 GHz APs:");
+            for ap in &last_aps {
+                println!(
+                    "  AP: '{}' ch={} rssi={} auth={:?}",
+                    ap.ssid, ap.channel, ap.signal_strength, ap.auth_method
+                );
+            }
+            Timer::after_secs(3).await;
         }
     }
 }
