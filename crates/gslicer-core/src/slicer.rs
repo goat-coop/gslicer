@@ -1432,7 +1432,30 @@ impl Slicer {
         }
 
         let mut is_outer_perim = Vec::new();
-        let mut last_unclipped = perim_k0.clone();
+        let mut perim_levels: Vec<Vec<(Polyline2D, usize)>> = Vec::with_capacity(
+            (settings.perimeters as usize).max(1),
+        );
+        if settings.perimeters == 0 {
+            perim_levels.push(
+                layer
+                    .contours
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| (c.clone(), depths[i]))
+                    .collect(),
+            );
+        } else {
+            perim_levels.push(
+                perim_k0
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(i, loops)| {
+                        let depth = depths[i];
+                        loops.iter().map(move |lp| (lp.clone(), depth))
+                    })
+                    .collect(),
+            );
+        }
         let mut outer_alive = vec![true; layer.contours.len()];
         if settings.perimeters > 0 {
             for loops in &perim_k0 {
@@ -1462,12 +1485,23 @@ impl Slicer {
                 }
             }
 
+            let level_k: Vec<(Polyline2D, usize)> = raw_k
+                .iter()
+                .enumerate()
+                .flat_map(|(i, loops)| {
+                    let depth = depths[i];
+                    loops.iter().map(move |lp| (lp.clone(), depth))
+                })
+                .collect();
+            if !level_k.is_empty() {
+                perim_levels.push(level_k);
+            }
+
             for idx_c in 0..layer.contours.len() {
                 if raw_k[idx_c].is_empty() {
                     continue;
                 }
                 let d = depths[idx_c];
-                let mut emitted_for_contour = false;
                 if d % 2 == 0 {
                     let mut child_holes: Vec<&Polyline2D> = Vec::new();
                     for (j, depth_j) in depths.iter().enumerate() {
@@ -1487,7 +1521,6 @@ impl Slicer {
                         for cp in clipped {
                             layer.perimeters.push(cp);
                             is_outer_perim.push(false);
-                            emitted_for_contour = true;
                         }
                     }
                 } else {
@@ -1526,14 +1559,8 @@ impl Slicer {
                         for cp in clipped {
                             layer.perimeters.push(cp);
                             is_outer_perim.push(false);
-                            emitted_for_contour = true;
                         }
                     }
-                }
-                // Only advance the infill boundary when this perimeter ring actually survived clipping;
-                // otherwise crossed-over thin-wall rings (e.g. smokestack/cargo rims) wipe out gap fill.
-                if emitted_for_contour {
-                    last_unclipped[idx_c] = raw_k[idx_c].clone();
                 }
             }
         }
@@ -1545,36 +1572,21 @@ impl Slicer {
             && model_index >= model_total_layers.saturating_sub(settings.top_solid_layers);
         let is_solid_layer = is_bottom_solid || is_top_solid;
 
-        let infill_bounds_layered: Vec<(Polyline2D, usize)> = if layer.perimeters.is_empty() {
-            layer
-                .contours
-                .iter()
-                .enumerate()
-                .map(|(i, c)| (c.clone(), depths[i]))
-                .collect()
-        } else {
-            last_unclipped
-                .iter()
-                .enumerate()
-                .flat_map(|(i, loops)| {
-                    let depth = depths[i];
-                    loops.iter().map(move |lp| (lp.clone(), depth))
-                })
-                .collect()
-        };
         let solid_spacing = if model_index == 0 {
             settings.extrusion_width * 0.90
         } else {
             settings.extrusion_width * 0.95
         };
+        let min_gap = settings.extrusion_width * 0.75;
         let angle = if model_index % 2 == 0 { 45.0 } else { 135.0 };
         let solid_start = if is_solid_layer {
             layer.infill =
-                generate_rectilinear_infill_layered(&infill_bounds_layered, solid_spacing, angle);
+                generate_rectilinear_infill_layered(&perim_levels, min_gap, solid_spacing, angle);
             0
         } else if !neighbor_slices.is_empty() {
             let (mut sparse, solid) = generate_rectilinear_infill_and_skins_layered(
-                &infill_bounds_layered,
+                &perim_levels,
+                min_gap,
                 neighbor_slices,
                 solid_spacing,
                 settings.infill_spacing(),
@@ -1586,7 +1598,8 @@ impl Slicer {
             split
         } else if settings.infill_percent > 0 {
             layer.infill = generate_rectilinear_infill_layered(
-                &infill_bounds_layered,
+                &perim_levels,
+                min_gap,
                 settings.infill_spacing(),
                 angle,
             );
@@ -2796,28 +2809,98 @@ fn collect_layered_scanline_intervals(
     rows
 }
 
+/// Computes per-scanline infill/skin intervals across progressive perimeter inset levels.
+///
+/// Where a deeper perimeter pass `k` survives inside an interval from `k - 1`, the interval narrows
+/// to `k`. Where `k` crosses past an opposing wall or hole and vanishes, any remaining gap of at
+/// least `min_gap` from `k - 1` is preserved so mixed-thickness parts (like 3DBenchy's cargo box)
+/// still fill thin wall rims even when deeper perimeters survive on thicker walls.
+fn collect_perim_level_scanline_rows(
+    levels: &[Vec<(Polyline2D, usize)>],
+    cos_a: f64,
+    sin_a: f64,
+    spacing: f64,
+    min_gap: f64,
+) -> (Vec<Vec<(f64, f64)>>, f64, f64) {
+    if levels.is_empty() || spacing <= 0.0 {
+        return (Vec::new(), 0.0, 0.0);
+    }
+    let (polys0, max_depth0, min_y, max_y) =
+        prepare_rotated_depth_polys(&levels[0], cos_a, sin_a);
+    if polys0.is_empty() || !min_y.is_finite() || !max_y.is_finite() {
+        return (Vec::new(), 0.0, 0.0);
+    }
+    let y0 = min_y + spacing * 0.5;
+    if y0 >= max_y {
+        return (Vec::new(), y0, max_y);
+    }
+    let num_scans = (((max_y - y0) / spacing).ceil() as usize).max(1);
+    let mut rows = collect_layered_scanline_intervals(&polys0, max_depth0, y0, spacing, num_scans);
+
+    for level in &levels[1..] {
+        let (polys_k, max_depth_k, _, _) = prepare_rotated_depth_polys(level, cos_a, sin_a);
+        if polys_k.is_empty() {
+            break;
+        }
+        let next_rows =
+            collect_layered_scanline_intervals(&polys_k, max_depth_k, y0, spacing, num_scans);
+        for row_idx in 0..rows.len() {
+            if rows[row_idx].is_empty() {
+                continue;
+            }
+            let next_row = &next_rows[row_idx];
+            let nbr_start = row_idx.saturating_sub(2);
+            let nbr_end = (row_idx + 2).min(next_rows.len().saturating_sub(1));
+            let mut updated = Vec::with_capacity(rows[row_idx].len());
+            for &(a, b) in &rows[row_idx] {
+                let mut overlapped = false;
+                for &(na, nb) in next_row {
+                    let lo = a.max(na);
+                    let hi = b.min(nb);
+                    if hi - lo > 1.0e-5 {
+                        updated.push((lo, hi));
+                        overlapped = true;
+                    }
+                }
+                if !overlapped && b - a >= min_gap {
+                    // Only keep an uncovered interval if `level_k` isn't right next to it within 2
+                    // scanlines (which happens on 90-deg corners of wide walls).
+                    let adj_to_next = (nbr_start..=nbr_end).any(|ri| {
+                        ri != row_idx
+                            && next_rows[ri]
+                                .iter()
+                                .any(|&(na, nb)| b.min(nb) > a.max(na) - spacing)
+                    });
+                    if !adj_to_next {
+                        updated.push((a, b));
+                    }
+                }
+            }
+            rows[row_idx] = updated;
+        }
+    }
+
+    (rows, y0, max_y)
+}
+
 fn generate_rectilinear_infill_layered(
-    contours: &[(Polyline2D, usize)],
+    perim_levels: &[Vec<(Polyline2D, usize)>],
+    min_gap: f64,
     spacing: f64,
     angle_deg: f64,
 ) -> Vec<Segment2D> {
     let mut result = Vec::new();
-    if spacing <= 0.0 || contours.is_empty() {
+    if spacing <= 0.0 || perim_levels.is_empty() {
         return result;
     }
     let rad = angle_deg * PI / 180.0;
     let cos_a = rad.cos();
     let sin_a = rad.sin();
-    let (polys, max_depth, min_y, max_y) = prepare_rotated_depth_polys(contours, cos_a, sin_a);
-    if polys.is_empty() || !min_y.is_finite() || !max_y.is_finite() {
+    let (rows, y0, max_y) =
+        collect_perim_level_scanline_rows(perim_levels, cos_a, sin_a, spacing, min_gap);
+    if rows.is_empty() {
         return result;
     }
-    let y0 = min_y + spacing * 0.5;
-    if y0 >= max_y {
-        return result;
-    }
-    let num_scans = (((max_y - y0) / spacing).ceil() as usize).max(1);
-    let rows = collect_layered_scanline_intervals(&polys, max_depth, y0, spacing, num_scans);
     for (k, ivs) in rows.iter().enumerate() {
         let scan_y = y0 + (k as f64) * spacing;
         if scan_y >= max_y {
@@ -2835,25 +2918,26 @@ fn generate_rectilinear_infill_layered(
 }
 
 fn generate_rectilinear_infill_and_skins_layered(
-    contours: &[(Polyline2D, usize)],
+    perim_levels: &[Vec<(Polyline2D, usize)>],
+    min_gap: f64,
     neighbor_slices: &[&[Segment2D]],
     solid_spacing: f64,
     sparse_spacing: f64,
     angle_deg: f64,
 ) -> (Vec<Segment2D>, Vec<Segment2D>) {
-    if contours.is_empty() || solid_spacing <= 0.0 {
+    if perim_levels.is_empty() || solid_spacing <= 0.0 {
         return (Vec::new(), Vec::new());
     }
     if sparse_spacing > 0.0 && sparse_spacing <= solid_spacing + 1.0e-6 {
         return (
             Vec::new(),
-            generate_rectilinear_infill_layered(contours, solid_spacing, angle_deg),
+            generate_rectilinear_infill_layered(perim_levels, min_gap, solid_spacing, angle_deg),
         );
     }
     if neighbor_slices.is_empty() {
         return if sparse_spacing > 0.0 {
             (
-                generate_rectilinear_infill_layered(contours, sparse_spacing, angle_deg),
+                generate_rectilinear_infill_layered(perim_levels, min_gap, sparse_spacing, angle_deg),
                 Vec::new(),
             )
         } else {
@@ -2864,10 +2948,6 @@ fn generate_rectilinear_infill_and_skins_layered(
     let rad = angle_deg * PI / 180.0;
     let cos_a = rad.cos();
     let sin_a = rad.sin();
-    let (polys, max_depth, min_y, max_y) = prepare_rotated_depth_polys(contours, cos_a, sin_a);
-    if polys.is_empty() || !min_y.is_finite() || !max_y.is_finite() {
-        return (Vec::new(), Vec::new());
-    }
 
     let rotated_neighbors: Vec<Vec<(Vec2, Vec2)>> = neighbor_slices
         .iter()
@@ -2884,24 +2964,18 @@ fn generate_rectilinear_infill_and_skins_layered(
         .collect();
 
     let mut skin_segs = Vec::new();
-    let y0_solid = min_y + solid_spacing * 0.5;
-    if y0_solid < max_y {
-        let num_solid = (((max_y - y0_solid) / solid_spacing).ceil() as usize).max(1);
-        let layer_rows = collect_layered_scanline_intervals(
-            &polys,
-            max_depth,
-            y0_solid,
-            solid_spacing,
-            num_solid,
-        );
+    let (layer_rows_solid, y0_solid, max_y_solid) =
+        collect_perim_level_scanline_rows(perim_levels, cos_a, sin_a, solid_spacing, min_gap);
+    if !layer_rows_solid.is_empty() {
+        let num_solid = layer_rows_solid.len();
         let nbr_rows: Vec<Vec<Vec<f64>>> = rotated_neighbors
             .iter()
             .map(|edges| collect_scanline_crossings(edges, y0_solid, solid_spacing, num_solid))
             .collect();
 
-        for (k, layer_ivs) in layer_rows.iter().enumerate() {
+        for (k, layer_ivs) in layer_rows_solid.iter().enumerate() {
             let scan_y = y0_solid + (k as f64) * solid_spacing;
-            if scan_y >= max_y {
+            if scan_y >= max_y_solid {
                 break;
             }
             if layer_ivs.is_empty() {
@@ -2920,24 +2994,18 @@ fn generate_rectilinear_infill_and_skins_layered(
 
     let mut sparse_segs = Vec::new();
     if sparse_spacing > 0.0 {
-        let y0_sparse = min_y + sparse_spacing * 0.5;
-        if y0_sparse < max_y {
-            let num_sparse = (((max_y - y0_sparse) / sparse_spacing).ceil() as usize).max(1);
-            let layer_rows = collect_layered_scanline_intervals(
-                &polys,
-                max_depth,
-                y0_sparse,
-                sparse_spacing,
-                num_sparse,
-            );
+        let (layer_rows_sparse, y0_sparse, max_y_sparse) =
+            collect_perim_level_scanline_rows(perim_levels, cos_a, sin_a, sparse_spacing, min_gap);
+        if !layer_rows_sparse.is_empty() {
+            let num_sparse = layer_rows_sparse.len();
             let nbr_rows: Vec<Vec<Vec<f64>>> = rotated_neighbors
                 .iter()
                 .map(|edges| collect_scanline_crossings(edges, y0_sparse, sparse_spacing, num_sparse))
                 .collect();
 
-            for (k, layer_ivs) in layer_rows.iter().enumerate() {
+            for (k, layer_ivs) in layer_rows_sparse.iter().enumerate() {
                 let scan_y = y0_sparse + (k as f64) * sparse_spacing;
-                if scan_y >= max_y {
+                if scan_y >= max_y_sparse {
                     break;
                 }
                 if layer_ivs.is_empty() {

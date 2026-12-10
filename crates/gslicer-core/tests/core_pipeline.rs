@@ -2580,4 +2580,71 @@ fn thin_hollow_wall_preserves_solid_top_fill_with_high_perimeters() {
             "Top layer {idx} lost solid rim fill between inner and outer perimeters: got {solid_segs}"
         );
     }
+
+    // Also verify a mixed-thickness box (2.0 mm thin walls + 6.0 mm thick wall in the same contour)
+    // so deeper perimeters surviving on the thick wall never wipe out solid top fill on the thin walls.
+    let mut mixed = Mesh::new("mixed_wall_box");
+    let mh = [
+        Vec2::new(2.0, 2.0),
+        Vec2::new(10.0, 2.0),
+        Vec2::new(10.0, 14.0),
+        Vec2::new(2.0, 14.0),
+    ];
+    for i in 0..4 {
+        let j = (i + 1) % 4;
+        mixed.add_triangle(Triangle::new(
+            Vec3::new(o[i].x, o[i].y, z0),
+            Vec3::new(o[j].x, o[j].y, z0),
+            Vec3::new(o[j].x, o[j].y, z1),
+        ));
+        mixed.add_triangle(Triangle::new(
+            Vec3::new(o[i].x, o[i].y, z0),
+            Vec3::new(o[j].x, o[j].y, z1),
+            Vec3::new(o[i].x, o[i].y, z1),
+        ));
+        mixed.add_triangle(Triangle::new(
+            Vec3::new(mh[i].x, mh[i].y, z0),
+            Vec3::new(mh[j].x, mh[j].y, z1),
+            Vec3::new(mh[j].x, mh[j].y, z0),
+        ));
+        mixed.add_triangle(Triangle::new(
+            Vec3::new(mh[i].x, mh[i].y, z0),
+            Vec3::new(mh[i].x, mh[i].y, z1),
+            Vec3::new(mh[j].x, mh[j].y, z1),
+        ));
+        mixed.add_triangle(Triangle::new(
+            Vec3::new(o[i].x, o[i].y, z0),
+            Vec3::new(mh[i].x, mh[i].y, z0),
+            Vec3::new(o[j].x, o[j].y, z0),
+        ));
+        mixed.add_triangle(Triangle::new(
+            Vec3::new(o[j].x, o[j].y, z0),
+            Vec3::new(mh[i].x, mh[i].y, z0),
+            Vec3::new(mh[j].x, mh[j].y, z0),
+        ));
+        mixed.add_triangle(Triangle::new(
+            Vec3::new(o[i].x, o[i].y, z1),
+            Vec3::new(o[j].x, o[j].y, z1),
+            Vec3::new(mh[i].x, mh[i].y, z1),
+        ));
+        mixed.add_triangle(Triangle::new(
+            Vec3::new(o[j].x, o[j].y, z1),
+            Vec3::new(mh[j].x, mh[j].y, z1),
+            Vec3::new(mh[i].x, mh[i].y, z1),
+        ));
+    }
+    let mixed_layers = Slicer::slice_mesh(&mixed, &settings);
+    for idx in 6..10 {
+        let thin_left_wall_solid = mixed_layers[idx]
+            .toolpaths
+            .iter()
+            .filter(|tp| {
+                tp.kind == MoveKind::SolidInfill && tp.start.x < 2.0 && tp.end.x < 2.0
+            })
+            .count();
+        assert!(
+            thin_left_wall_solid > 5,
+            "Mixed-thickness top layer {idx} lost solid fill on 2.0 mm left wall: got {thin_left_wall_solid}"
+        );
+    }
 }
