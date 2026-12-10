@@ -487,6 +487,21 @@ impl GCodeEmitter {
                 let _ = writeln!(out, "T{init_tool}");
             }
         }
+        if let Some(mix) = settings.cmyk_mix {
+            let sum = mix.iter().sum::<f64>();
+            if sum > 1.0e-6 {
+                let [c, m, y, k] = [mix[0] / sum, mix[1] / sum, mix[2] / sum, mix[3] / sum];
+                if profile.dialect.eq_ignore_ascii_case("reprap") {
+                    let _ = writeln!(out, "M567 P{init_tool} E{c:.3}:{m:.3}:{y:.3}:{k:.3}");
+                } else if !is_flashforge {
+                    let _ = writeln!(out, "M163 S0 P{c:.3}");
+                    let _ = writeln!(out, "M163 S1 P{m:.3}");
+                    let _ = writeln!(out, "M163 S2 P{y:.3}");
+                    let _ = writeln!(out, "M163 S3 P{k:.3}");
+                    let _ = writeln!(out, "M164 S{init_tool}");
+                }
+            }
+        }
         // Explicitly assert extruder mode after start_gcode so any G90 in custom start G-code
         // never leaves the printer in absolute E mode when relative_extrusion is enabled (or vice versa).
         // FlashPrint resets E with G92 E0 at every layer change and retraction cycle in M82 mode.
@@ -646,9 +661,15 @@ impl GCodeEmitter {
             let mut last_f: Option<i32> = Some(1200);
             let e_per_mm = settings.extrusion_per_mm(layer.height, profile.filament_diameter) * flow;
 
-            for s in &layer.toolpaths {
+            for (tp_idx, s) in layer.toolpaths.iter().enumerate() {
                 if s.kind == MoveKind::Travel {
-                    let d = s.start.distance_to(s.end);
+                    let mut d = s.start.distance_to(s.end);
+                    for next_tp in &layer.toolpaths[tp_idx + 1..] {
+                        if next_tp.kind != MoveKind::Travel {
+                            break;
+                        }
+                        d += next_tp.start.distance_to(next_tp.end);
+                    }
                     if !retracted
                         && settings.retract_length > 0.0
                         && d >= min_retract_travel

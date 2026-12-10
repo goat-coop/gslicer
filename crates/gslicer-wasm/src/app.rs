@@ -219,6 +219,7 @@ pub struct FrontendApp {
     add_form_open: bool,
     show_mesh_pref: bool,
     show_travel_pref: bool,
+    combing_pref: bool,
     selected_retract_length: f64,
     selected_outer_perimeter_speed: f64,
     selected_exhaust_fan_speed: u8,
@@ -260,6 +261,7 @@ impl FrontendApp {
             add_form_open: false,
             show_mesh_pref: true,
             show_travel_pref: false,
+            combing_pref: true,
             selected_retract_length: 0.8,
             selected_outer_perimeter_speed: 22.0,
             selected_exhaust_fan_speed: 0,
@@ -365,6 +367,11 @@ impl FrontendApp {
             "btn-pause" => self.start_control_op(host, "pause", "Pause", false),
             "btn-resume" => self.start_control_op(host, "resume", "Resume", false),
             "btn-cancel-print" => self.start_control_op(host, "cancel", "Cancel", false),
+            "tab-btn-basic" => self.select_settings_tab(host, "basic"),
+            "tab-btn-speed" => self.select_settings_tab(host, "speed"),
+            "tab-btn-supports" => self.select_settings_tab(host, "supports"),
+            "tab-btn-tools" => self.select_settings_tab(host, "tools"),
+            "tab-btn-pose" => self.select_settings_tab(host, "pose"),
             "btn-remove-printer" => {
                 if !self.ws_connected {
                     return;
@@ -426,6 +433,18 @@ impl FrontendApp {
             "set-rot-x" | "set-rot-y" | "set-rot-z" | "set-pos-x" | "set-pos-y" => {
                 if self.mesh_loaded && !self.slicing {
                     self.apply_mesh_transform(host);
+                }
+            }
+            "set-combing" => {
+                self.combing_pref = host.dom_get_checked("set-combing");
+            }
+            "set-cmyk-color" => {
+                let hex = host.dom_get_value("set-cmyk-color");
+                if let Some([c, m, y, k]) = SliceSettings::rgb_hex_to_cmyk(&hex) {
+                    host.dom_set_value("set-cmyk-c", &format!("{:.0}", c * 100.0));
+                    host.dom_set_value("set-cmyk-m", &format!("{:.0}", m * 100.0));
+                    host.dom_set_value("set-cmyk-y", &format!("{:.0}", y * 100.0));
+                    host.dom_set_value("set-cmyk-k", &format!("{:.0}", k * 100.0));
                 }
             }
             _ => {}
@@ -1644,14 +1663,21 @@ impl FrontendApp {
             &format!("{:.1}", self.selected_retract_length),
         );
         host.dom_set_value("set-retract-speed", "25");
-        host.dom_set_value("set-retract-pause", "0");
-        host.dom_set_value("set-retract-dwell", "0");
         host.dom_set_value(
             "set-flow",
             &format!("{:.0}", preset.flow_multiplier * 100.0),
         );
         self.selected_outer_perimeter_speed = preset.outer_perimeter_speed;
         self.selected_exhaust_fan_speed = preset.exhaust_fan_speed;
+    }
+
+    fn select_settings_tab(&self, host: &mut impl FrontendHost, active_tab: &str) {
+        const TABS: [&str; 5] = ["basic", "speed", "supports", "tools", "pose"];
+        for tab in TABS {
+            let is_active = tab == active_tab;
+            host.dom_toggle_class(&format!("tab-btn-{tab}"), "active", is_active);
+            host.dom_toggle_class(&format!("tab-pane-{tab}"), "hidden", !is_active);
+        }
     }
 
     fn sync_material_dropdown(&self, host: &mut impl FrontendHost) {
@@ -2094,30 +2120,32 @@ impl FrontendApp {
         )
         .clamp(0.0, 10.0);
         let retract_speed = parse_f64(&host.dom_get_value("set-retract-speed"), 25.0).clamp(5.0, 100.0);
-        let retract_pause_ms =
-            (parse_f64(&host.dom_get_value("set-retract-pause"), 0.0).round() as i64)
-                .clamp(0, 5000) as u32;
-        let retract_resume_dwell_ms =
-            (parse_f64(&host.dom_get_value("set-retract-dwell"), 0.0).round() as i64)
-                .clamp(0, 5000) as u32;
         let flow_multiplier =
             (parse_f64(&host.dom_get_value("set-flow"), 100.0) / 100.0).clamp(0.2, 3.0);
+        let cmyk_mix = if host.dom_get_checked("set-cmyk-enable") {
+            let c = parse_f64(&host.dom_get_value("set-cmyk-c"), 0.0).clamp(0.0, 100.0) / 100.0;
+            let m = parse_f64(&host.dom_get_value("set-cmyk-m"), 0.0).clamp(0.0, 100.0) / 100.0;
+            let y = parse_f64(&host.dom_get_value("set-cmyk-y"), 0.0).clamp(0.0, 100.0) / 100.0;
+            let k = parse_f64(&host.dom_get_value("set-cmyk-k"), 0.0).clamp(0.0, 100.0) / 100.0;
+            let sum = c + m + y + k;
+            (sum > 1.0e-6).then_some([c / sum, m / sum, y / sum, k / sum])
+        } else {
+            None
+        };
         let is_dual = self
             .active_profile
             .as_ref()
             .is_some_and(|p| p.extruder_count > 1);
         let (model_tool, support_tool, swap_at_layer, prime_tower, tool_change_retract, tool_standby_temp_drop) =
             if is_dual {
-                let mt = if host.dom_get_value("set-model-tool").trim() == "1" {
-                    1
-                } else {
-                    0
-                };
-                let st = match host.dom_get_value("set-support-tool").trim() {
-                    "0" => Some(0),
-                    "1" => Some(1),
-                    _ => None,
-                };
+                let mt = host
+                    .dom_get_value("set-model-tool")
+                    .trim()
+                    .parse::<u8>()
+                    .unwrap_or(0)
+                    .min(7);
+                let st_raw = host.dom_get_value("set-support-tool");
+                let st = st_raw.trim().parse::<u8>().ok().filter(|&t| t < 8);
                 let swap_n = (parse_f64(&host.dom_get_value("set-swap-layer"), 0.0).round() as i64)
                     .clamp(0, 5000) as usize;
                 let swap = (swap_n > 0).then_some(swap_n);
@@ -2149,11 +2177,13 @@ impl FrontendApp {
             flow_multiplier,
             retract_length,
             retract_speed,
-            retract_pause_ms,
-            retract_resume_dwell_ms,
+            retract_pause_ms: 0,
+            retract_resume_dwell_ms: 0,
             retract_min_travel: 1.5,
             retract_min_extrusion: 0.25,
             z_hop,
+            combing: self.combing_pref,
+            cmyk_mix,
             purge_line: true,
             adhesion_type,
             skirt_loops: 2,
@@ -2488,13 +2518,9 @@ mod tests {
         assert!(diag_text.contains("; Strip 6:"));
         assert!(!diag_text.contains("E-"));
 
-        // Exercise 5-row Retract & Resume-Dwell Test button + set-retract-pause / set-retract-dwell UI flow.
-        host.values.insert("set-retract-pause".into(), "250".into());
-        assert_eq!(app.read_slice_settings(&mut host).retract_pause_ms, 250);
-        host.values.insert("set-retract-pause".into(), "0".into());
-        host.values.insert("set-retract-dwell".into(), "250".into());
-        assert_eq!(app.read_slice_settings(&mut host).retract_resume_dwell_ms, 250);
-        host.values.insert("set-retract-dwell".into(), "0".into());
+        // Exercise 5-row Retract & Resume-Dwell Test button (pause/dwell inputs removed from settings UI).
+        assert_eq!(app.read_slice_settings(&mut host).retract_pause_ms, 0);
+        assert_eq!(app.read_slice_settings(&mut host).retract_resume_dwell_ms, 0);
         app.on_click(&mut host, "btn-retract-test");
         assert_eq!(app.sliced_layers, 1);
         assert_eq!(host.texts.get("hud-layers").map(String::as_str), Some("Layers: 1"));
@@ -2758,5 +2784,37 @@ mod tests {
         app.on_click(&mut host, "btn-download");
         assert_eq!(host.downloads.len(), 2);
         assert!(host.downloads[1].0.ends_with(".gcode"));
+    }
+
+    #[test]
+    fn mobile_tabs_eight_tools_and_cmyk_mix_update_settings() {
+        let mut app = FrontendApp::new();
+        let mut host = MockHost::default();
+        app.init(&mut host);
+
+        app.on_click(&mut host, "tab-btn-tools");
+        assert!(!host
+            .classes
+            .get("tab-pane-tools")
+            .is_some_and(|c| c.iter().any(|cls| cls == "hidden")));
+        assert!(host
+            .classes
+            .get("tab-pane-basic")
+            .is_some_and(|c| c.iter().any(|cls| cls == "hidden")));
+
+        host.values.insert("standalone-model".into(), "flashforge-dreamer".into());
+        app.on_input(&mut host, "standalone-model");
+        host.values.insert("set-model-tool".into(), "7".into());
+        host.values.insert("set-support-tool".into(), "5".into());
+        host.checked.insert("set-cmyk-enable".into(), true);
+        host.values.insert("set-cmyk-color".into(), "#00ffff".into());
+        app.on_input(&mut host, "set-cmyk-color");
+
+        let settings = app.read_slice_settings(&mut host);
+        assert_eq!(settings.model_tool, 7);
+        assert_eq!(settings.support_tool, Some(5));
+        let mix = settings.cmyk_mix.expect("CMYK mix should be populated");
+        assert!((mix[0] - 1.0).abs() < 1.0e-6);
+        assert!(settings.combing);
     }
 }

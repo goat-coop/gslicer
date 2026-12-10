@@ -607,6 +607,10 @@ pub struct SliceSettings {
     pub retract_min_travel: f64,
     pub retract_min_extrusion: f64,
     pub z_hop: f64,
+    #[serde(default = "default_true")]
+    pub combing: bool,
+    #[serde(default)]
+    pub cmyk_mix: Option<[f64; 4]>,
     pub purge_line: bool,
     pub adhesion_type: AdhesionType,
     pub skirt_loops: u32,
@@ -664,6 +668,8 @@ impl Default for SliceSettings {
             retract_min_travel: 1.5,
             retract_min_extrusion: 0.25,
             z_hop: 0.35,
+            combing: true,
+            cmyk_mix: None,
             purge_line: true,
             adhesion_type: AdhesionType::Skirt,
             skirt_loops: 2,
@@ -762,6 +768,13 @@ impl SliceSettings {
         if self.model_tool >= 8 || self.support_tool.is_some_and(|t| t >= 8) {
             return false;
         }
+        if let Some(mix) = self.cmyk_mix {
+            if mix.iter().any(|&v| !v.is_finite() || v < 0.0)
+                || mix.iter().sum::<f64>() <= 1.0e-6
+            {
+                return false;
+            }
+        }
         if !self.prime_tower_size.is_finite()
             || self.prime_tower_size < 6.0
             || self.prime_tower_size > 50.0
@@ -845,6 +858,39 @@ impl SliceSettings {
             return false;
         }
         true
+    }
+
+    /// Converts a `#RRGGBB` hex color string into normalized `[C, M, Y, K]` weights summing to `1.0`.
+    ///
+    /// ```
+    /// use gslicer_core::SliceSettings;
+    /// let pure_cyan = SliceSettings::rgb_hex_to_cmyk("#00ffff").unwrap();
+    /// assert!((pure_cyan[0] - 1.0).abs() < 1.0e-6);
+    /// assert_eq!(pure_cyan[3], 0.0);
+    /// assert!(SliceSettings::rgb_hex_to_cmyk("bad").is_none());
+    /// ```
+    pub fn rgb_hex_to_cmyk(hex: &str) -> Option<[f64; 4]> {
+        let s = hex.trim().strip_prefix('#').unwrap_or(hex.trim());
+        if s.len() != 6 {
+            return None;
+        }
+        let r = u8::from_str_radix(&s[0..2], 16).ok()? as f64 / 255.0;
+        let g = u8::from_str_radix(&s[2..4], 16).ok()? as f64 / 255.0;
+        let b = u8::from_str_radix(&s[4..6], 16).ok()? as f64 / 255.0;
+        let k = 1.0 - r.max(g).max(b);
+        if k >= 1.0 - 1.0e-6 {
+            return Some([0.0, 0.0, 0.0, 1.0]);
+        }
+        let denom = 1.0 - k;
+        let c = ((1.0 - r - k) / denom).max(0.0);
+        let m = ((1.0 - g - k) / denom).max(0.0);
+        let y = ((1.0 - b - k) / denom).max(0.0);
+        let sum = c + m + y + k;
+        if sum <= 1.0e-6 {
+            Some([0.0, 0.0, 0.0, 1.0])
+        } else {
+            Some([c / sum, m / sum, y / sum, k / sum])
+        }
     }
 
     /// Converts `fan_speed_percent` (`0..=100`) to an 8-bit `M106 S<pwm>` value (`0..=255`).

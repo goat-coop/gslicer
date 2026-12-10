@@ -715,9 +715,73 @@ select:focus {
     flex: 1;
 }
 
+.settings-tabs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    margin-bottom: 10px;
+}
+
+.tab-btn {
+    padding: 5px 9px;
+    font-size: 11px;
+    font-weight: 600;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--bg-input);
+    color: var(--text-muted);
+    cursor: pointer;
+}
+
+.tab-btn.active {
+    background: var(--primary);
+    border-color: var(--primary);
+    color: #fff;
+}
+
+.setting-check {
+    display: flex;
+    flex-direction: row !important;
+    align-items: center;
+    justify-content: space-between;
+    padding: 6px 8px;
+    border-radius: 6px;
+    background: var(--bg-input);
+    border: 1px solid var(--border);
+}
+
+.setting-check input[type="checkbox"] {
+    width: 16px;
+    height: 16px;
+    margin: 0;
+}
+
+.cmyk-section {
+    margin-top: 10px;
+    padding-top: 8px;
+    border-top: 1px solid var(--border);
+}
+
 @media (max-width: 900px) {
+    html,
     body {
+        height: auto;
+        min-height: 100%;
         overflow: auto;
+    }
+
+    .topbar {
+        padding: 6px 10px;
+        gap: 6px;
+    }
+
+    .toolbar {
+        gap: 4px;
+    }
+
+    .toolbar .btn {
+        padding: 5px 8px;
+        font-size: 11px;
     }
 
     .workspace {
@@ -726,8 +790,9 @@ select:focus {
     }
 
     .viewport-wrap {
-        height: 55vh;
-        min-height: 320px;
+        flex: 0 0 auto;
+        height: 46vh;
+        min-height: 260px;
     }
 
     .sidebar {

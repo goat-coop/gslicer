@@ -2648,3 +2648,66 @@ fn thin_hollow_wall_preserves_solid_top_fill_with_high_perimeters() {
         );
     }
 }
+
+#[test]
+fn combing_routes_u_channel_travel_inside_wall_and_cmyk_emits_mix() {
+    let u_pts = [
+        Vec2::new(0.0, 0.0),
+        Vec2::new(30.0, 0.0),
+        Vec2::new(30.0, 20.0),
+        Vec2::new(26.0, 20.0),
+        Vec2::new(26.0, 4.0),
+        Vec2::new(4.0, 4.0),
+        Vec2::new(4.0, 20.0),
+        Vec2::new(0.0, 20.0),
+    ];
+    let mut u_mesh = Mesh::new("u_channel");
+    // Build closed U-shaped prism using 3 boxes so bottom/top caps are exact.
+    add_box(&mut u_mesh, Vec3::new(0.0, 0.0, 0.0), Vec3::new(30.0, 4.0, 2.0));
+    add_box(&mut u_mesh, Vec3::new(0.0, 4.0, 0.0), Vec3::new(4.0, 20.0, 2.0));
+    add_box(&mut u_mesh, Vec3::new(26.0, 4.0, 0.0), Vec3::new(30.0, 20.0, 2.0));
+    let _ = u_pts;
+
+    let mut settings = SliceSettings::default();
+    settings.layer_height = 0.5;
+    settings.first_layer_height = 0.5;
+    settings.perimeters = 1;
+    settings.infill_percent = 50;
+    settings.bottom_solid_layers = 0;
+    settings.top_solid_layers = 0;
+    settings.adhesion_type = AdhesionType::None;
+    settings.combing = true;
+
+    let layers = Slicer::slice_mesh(&u_mesh, &settings);
+    let mid = &layers[1];
+    let open_gap_crossings = mid
+        .toolpaths
+        .iter()
+        .filter(|tp| {
+            tp.kind == MoveKind::Travel
+                && tp.start.y > 6.0
+                && tp.end.y > 6.0
+                && (tp.start.x - tp.end.x).abs() > 12.0
+        })
+        .count();
+    assert_eq!(
+        open_gap_crossings, 0,
+        "Expected combing to avoid crossing open U-channel gap"
+    );
+
+    // Verify CMYK mixing emission in RepRap (M567) and Marlin (M163/M164).
+    let mut mix_settings = settings.clone();
+    mix_settings.cmyk_mix = SliceSettings::rgb_hex_to_cmyk("#00aaff");
+    let mut reprap = PrinterProfile::default();
+    reprap.extruder_count = 4;
+    reprap.dialect = "reprap".into();
+    let g_reprap = GCodeEmitter::emit(&layers, &reprap, &mix_settings);
+    assert!(g_reprap.contains("M567 P0 E"), "Missing RepRap M567 mix command");
+
+    let mut marlin = PrinterProfile::default();
+    marlin.extruder_count = 4;
+    marlin.dialect = "marlin".into();
+    let g_marlin = GCodeEmitter::emit(&layers, &marlin, &mix_settings);
+    assert!(g_marlin.contains("M163 S0 P"), "Missing Marlin M163 mix command");
+    assert!(g_marlin.contains("M164 S0"), "Missing Marlin M164 commit command");
+}

@@ -1696,6 +1696,8 @@ impl Slicer {
             prime_tower_rect,
             emit_tower_shell,
             settings.extrusion_width,
+            settings.combing,
+            &perim_k0,
         );
         layer
     }
@@ -3686,6 +3688,8 @@ fn build_layer_toolpaths(
     prime_tower_rect: Option<(f64, f64, f64, f64)>,
     emit_tower_shell: bool,
     ew: f64,
+    combing: bool,
+    perim_k0: &[Vec<Polyline2D>],
 ) {
     let mut cur_pos: Option<Vec2> = None;
     let first_layer = layer.index == 0;
@@ -3796,6 +3800,174 @@ fn build_layer_toolpaths(
             );
         }
     }
+
+    if combing {
+        apply_combing_to_toolpaths(layer, depths, perim_k0, ew);
+    }
+}
+
+fn segment_stays_inside_layered_contours(
+    a: Vec2,
+    b: Vec2,
+    contours: &[Polyline2D],
+    depths: &[usize],
+) -> bool {
+    const SAMPLES: usize = 8;
+    for i in 1..SAMPLES {
+        let t = (i as f64) / (SAMPLES as f64);
+        let p = Vec2::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t);
+        if !point_in_layered_contours(p, contours, depths) {
+            return false;
+        }
+    }
+    true
+}
+
+fn comb_travel_along_loop(
+    start: Vec2,
+    end: Vec2,
+    lp: &Polyline2D,
+    contours: &[Polyline2D],
+    depths: &[usize],
+    straight_dist: f64,
+) -> Option<Vec<Vec2>> {
+    let n = lp.points.len();
+    if n < 3 {
+        return None;
+    }
+    let mut ia = 0usize;
+    let mut ib = 0usize;
+    let mut da_min = f64::INFINITY;
+    let mut db_min = f64::INFINITY;
+    for (idx, &p) in lp.points.iter().enumerate() {
+        let da = start.distance_to(p);
+        if da < da_min {
+            da_min = da;
+            ia = idx;
+        }
+        let db = end.distance_to(p);
+        if db < db_min {
+            db_min = db;
+            ib = idx;
+        }
+    }
+    if ia == ib {
+        return None;
+    }
+
+    let mut fwd_pts = Vec::new();
+    let mut fwd_len = da_min + db_min;
+    let mut cur = ia;
+    fwd_pts.push(lp.points[cur]);
+    while cur != ib {
+        let next = (cur + 1) % n;
+        fwd_len += lp.points[cur].distance_to(lp.points[next]);
+        cur = next;
+        fwd_pts.push(lp.points[cur]);
+    }
+
+    let mut rev_pts = Vec::new();
+    let mut rev_len = da_min + db_min;
+    cur = ia;
+    rev_pts.push(lp.points[cur]);
+    while cur != ib {
+        let next = (cur + n - 1) % n;
+        rev_len += lp.points[cur].distance_to(lp.points[next]);
+        cur = next;
+        rev_pts.push(lp.points[cur]);
+    }
+
+    let (chosen_pts, chosen_len) = if fwd_len <= rev_len {
+        (fwd_pts, fwd_len)
+    } else {
+        (rev_pts, rev_len)
+    };
+    if chosen_len > straight_dist * 4.0 {
+        return None;
+    }
+    if !segment_stays_inside_layered_contours(start, chosen_pts[0], contours, depths)
+        || !segment_stays_inside_layered_contours(
+            *chosen_pts.last().unwrap(),
+            end,
+            contours,
+            depths,
+        )
+    {
+        return None;
+    }
+    Some(chosen_pts)
+}
+
+/// Reroutes open-air `MoveKind::Travel` segments along `perim_k0` when both endpoints
+/// belong to the same solid contour and the detour stays within 4x straight-line distance.
+fn apply_combing_to_toolpaths(
+    layer: &mut SliceLayer,
+    depths: &[usize],
+    perim_k0: &[Vec<Polyline2D>],
+    ew: f64,
+) {
+    if layer.contours.is_empty() || perim_k0.is_empty() {
+        return;
+    }
+    let comb_loops: Vec<Polyline2D> = perim_k0
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| depths.get(*i).copied().unwrap_or(0) % 2 == 0)
+        .flat_map(|(_, loops)| loops.iter())
+        .filter(|lp| lp.closed && lp.points.len() >= 3)
+        .map(|lp| Slicer::simplify_contour(lp, 0.08))
+        .collect();
+    if comb_loops.is_empty() {
+        return;
+    }
+
+    let max_snap = (ew * 4.0).max(1.5);
+    let mut out = Vec::with_capacity(layer.toolpaths.len());
+    for tp in layer.toolpaths.drain(..) {
+        if tp.kind != MoveKind::Travel {
+            out.push(tp);
+            continue;
+        }
+        let straight = tp.start.distance_to(tp.end);
+        if straight < 1.5
+            || segment_stays_inside_layered_contours(tp.start, tp.end, &layer.contours, depths)
+        {
+            out.push(tp);
+            continue;
+        }
+
+        let mut routed = None;
+        for lp in &comb_loops {
+            let near_start = point_in_contour(tp.start, lp)
+                || lp.points.iter().any(|&p| tp.start.distance_to(p) <= max_snap);
+            let near_end = point_in_contour(tp.end, lp)
+                || lp.points.iter().any(|&p| tp.end.distance_to(p) <= max_snap);
+            if near_start && near_end {
+                if let Some(pts) =
+                    comb_travel_along_loop(tp.start, tp.end, lp, &layer.contours, depths, straight)
+                {
+                    routed = Some(pts);
+                    break;
+                }
+            }
+        }
+
+        if let Some(pts) = routed {
+            let mut prev = tp.start;
+            for pt in pts {
+                if prev.distance_to(pt) > 1.0e-4 {
+                    out.push(ToolpathSegment::new(prev, pt, MoveKind::Travel));
+                    prev = pt;
+                }
+            }
+            if prev.distance_to(tp.end) > 1.0e-4 {
+                out.push(ToolpathSegment::new(prev, tp.end, MoveKind::Travel));
+            }
+        } else {
+            out.push(tp);
+        }
+    }
+    layer.toolpaths = out;
 }
 
 fn append_polyline(
