@@ -39,7 +39,8 @@ use esp_hal::rng::Rng;
 use esp_hal::timer::timg::TimerGroup;
 use esp_println::println;
 use esp_radio::wifi::{
-    AccessPointConfig, AuthMethod, ClientConfig, ModeConfig, WifiController, WifiDevice, WifiEvent,
+    AccessPointConfig, AuthMethod, ClientConfig, ModeConfig, ScanConfig, WifiController,
+    WifiDevice, WifiEvent,
 };
 use gslicer_proxy::dhcp::{
     DhcpServer, DEFAULT_AP_IP, DEFAULT_LEASE_SECS, DEFAULT_POOL_START, DEFAULT_SUBNET_MASK,
@@ -307,7 +308,8 @@ async fn wifi_task(mut controller: WifiController<'static>) {
     let sta_auth = if WIFI_PASS.is_empty() {
         AuthMethod::None
     } else {
-        AuthMethod::Wpa2Personal
+        // Use WPA as the minimum auth threshold so WPA, WPA2, and WPA2/WPA3 mixed APs are all accepted.
+        AuthMethod::Wpa
     };
 
     loop {
@@ -334,16 +336,31 @@ async fn wifi_task(mut controller: WifiController<'static>) {
             );
         }
 
-        println!("Connecting to Wi-Fi SSID '{}'...", WIFI_SSID);
-        match controller.connect_async().await {
-            Ok(()) => {
+        println!("Connecting to Wi-Fi SSID '{}' (30s timeout)...", WIFI_SSID);
+        match with_timeout(Duration::from_secs(30), controller.connect_async()).await {
+            Ok(Ok(())) => {
                 println!("Wi-Fi STA connected");
                 controller.wait_for_event(WifiEvent::StaDisconnected).await;
                 println!("Wi-Fi STA disconnected; retrying in 3s");
                 Timer::after_secs(3).await;
             }
-            Err(err) => {
-                println!("Wi-Fi STA connect failed: {:?}; retrying in 3s", err);
+            Ok(Err(err)) => {
+                println!("Wi-Fi STA connect failed: {:?}; scanning 2.4 GHz APs...", err);
+                if let Ok(aps) = controller
+                    .scan_with_config_async(ScanConfig::default().with_max(8))
+                    .await
+                {
+                    for ap in aps {
+                        println!(
+                            "  AP: '{}' ch={} rssi={} auth={:?}",
+                            ap.ssid, ap.channel, ap.signal_strength, ap.auth_method
+                        );
+                    }
+                }
+                Timer::after_secs(3).await;
+            }
+            Err(_) => {
+                println!("Wi-Fi STA connect timed out after 30s; retrying in 3s");
                 Timer::after_secs(3).await;
             }
         }
