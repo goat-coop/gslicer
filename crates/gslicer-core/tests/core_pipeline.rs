@@ -2488,3 +2488,96 @@ fn offset_and_slice_shallow_stern_notches_without_bulge_or_infill_spill() {
         }
     }
 }
+
+#[test]
+fn thin_hollow_wall_preserves_solid_top_fill_with_high_perimeters() {
+    // Hollow square tube with 2.0 mm walls (outer [0..16], hole [2..14], height 0..2 mm).
+    // With extrusion_width = 0.42 and perimeters = 4, k=0 (0.21) and k=1 (0.63) fit on each wall,
+    // leaving a 0.74 mm center gap (0.63..1.37) while k=2 (1.05) crosses past the midline and clips empty.
+    // The top 4 solid layers must keep the last surviving perimeter bound (k=1) so SolidInfill fills the rim.
+    let mut tube = Mesh::new("thin_hollow_tube");
+    let o = [
+        Vec2::new(0.0, 0.0),
+        Vec2::new(16.0, 0.0),
+        Vec2::new(16.0, 16.0),
+        Vec2::new(0.0, 16.0),
+    ];
+    let h = [
+        Vec2::new(2.0, 2.0),
+        Vec2::new(14.0, 2.0),
+        Vec2::new(14.0, 14.0),
+        Vec2::new(2.0, 14.0),
+    ];
+    let z0 = 0.0;
+    let z1 = 2.0;
+    for i in 0..4 {
+        let j = (i + 1) % 4;
+        tube.add_triangle(Triangle::new(
+            Vec3::new(o[i].x, o[i].y, z0),
+            Vec3::new(o[j].x, o[j].y, z0),
+            Vec3::new(o[j].x, o[j].y, z1),
+        ));
+        tube.add_triangle(Triangle::new(
+            Vec3::new(o[i].x, o[i].y, z0),
+            Vec3::new(o[j].x, o[j].y, z1),
+            Vec3::new(o[i].x, o[i].y, z1),
+        ));
+        tube.add_triangle(Triangle::new(
+            Vec3::new(h[i].x, h[i].y, z0),
+            Vec3::new(h[j].x, h[j].y, z1),
+            Vec3::new(h[j].x, h[j].y, z0),
+        ));
+        tube.add_triangle(Triangle::new(
+            Vec3::new(h[i].x, h[i].y, z0),
+            Vec3::new(h[i].x, h[i].y, z1),
+            Vec3::new(h[j].x, h[j].y, z1),
+        ));
+    }
+    for i in 0..4 {
+        let j = (i + 1) % 4;
+        tube.add_triangle(Triangle::new(
+            Vec3::new(o[i].x, o[i].y, z0),
+            Vec3::new(h[i].x, h[i].y, z0),
+            Vec3::new(o[j].x, o[j].y, z0),
+        ));
+        tube.add_triangle(Triangle::new(
+            Vec3::new(o[j].x, o[j].y, z0),
+            Vec3::new(h[i].x, h[i].y, z0),
+            Vec3::new(h[j].x, h[j].y, z0),
+        ));
+        tube.add_triangle(Triangle::new(
+            Vec3::new(o[i].x, o[i].y, z1),
+            Vec3::new(o[j].x, o[j].y, z1),
+            Vec3::new(h[i].x, h[i].y, z1),
+        ));
+        tube.add_triangle(Triangle::new(
+            Vec3::new(o[j].x, o[j].y, z1),
+            Vec3::new(h[j].x, h[j].y, z1),
+            Vec3::new(h[i].x, h[i].y, z1),
+        ));
+    }
+
+    let mut settings = SliceSettings::default();
+    settings.layer_height = 0.2;
+    settings.first_layer_height = 0.2;
+    settings.extrusion_width = 0.42;
+    settings.perimeters = 4;
+    settings.infill_percent = 15;
+    settings.bottom_solid_layers = 4;
+    settings.top_solid_layers = 4;
+    settings.adhesion_type = AdhesionType::None;
+
+    let layers = Slicer::slice_mesh(&tube, &settings);
+    assert_eq!(layers.len(), 10);
+    for idx in 6..10 {
+        let solid_segs = layers[idx]
+            .toolpaths
+            .iter()
+            .filter(|tp| tp.kind == MoveKind::SolidInfill)
+            .count();
+        assert!(
+            solid_segs > 20,
+            "Top layer {idx} lost solid rim fill between inner and outer perimeters: got {solid_segs}"
+        );
+    }
+}

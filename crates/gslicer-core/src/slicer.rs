@@ -1467,6 +1467,7 @@ impl Slicer {
                     continue;
                 }
                 let d = depths[idx_c];
+                let mut emitted_for_contour = false;
                 if d % 2 == 0 {
                     let mut child_holes: Vec<&Polyline2D> = Vec::new();
                     for (j, depth_j) in depths.iter().enumerate() {
@@ -1486,6 +1487,7 @@ impl Slicer {
                         for cp in clipped {
                             layer.perimeters.push(cp);
                             is_outer_perim.push(false);
+                            emitted_for_contour = true;
                         }
                     }
                 } else {
@@ -1524,10 +1526,15 @@ impl Slicer {
                         for cp in clipped {
                             layer.perimeters.push(cp);
                             is_outer_perim.push(false);
+                            emitted_for_contour = true;
                         }
                     }
                 }
-                last_unclipped[idx_c] = raw_k[idx_c].clone();
+                // Only advance the infill boundary when this perimeter ring actually survived clipping;
+                // otherwise crossed-over thin-wall rings (e.g. smokestack/cargo rims) wipe out gap fill.
+                if emitted_for_contour {
+                    last_unclipped[idx_c] = raw_k[idx_c].clone();
+                }
             }
         }
 
