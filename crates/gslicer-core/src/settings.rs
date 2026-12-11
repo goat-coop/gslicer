@@ -585,6 +585,14 @@ fn default_coast_distance() -> f64 {
     1.0
 }
 
+fn default_fuzzy_skin_thickness() -> f64 {
+    0.3
+}
+
+fn default_fuzzy_skin_point_dist() -> f64 {
+    0.8
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SliceSettings {
@@ -618,6 +626,15 @@ pub struct SliceSettings {
     pub z_hop: f64,
     #[serde(default)]
     pub combing: bool,
+    /// Enable random lateral perturbation along outer perimeters for a textured surface.
+    #[serde(default)]
+    pub fuzzy_skin: bool,
+    /// Maximum lateral displacement (mm) for fuzzy skin outer perimeters.
+    #[serde(default = "default_fuzzy_skin_thickness")]
+    pub fuzzy_skin_thickness: f64,
+    /// Target spacing (mm) between perturbed sample points along fuzzy skin outer perimeters.
+    #[serde(default = "default_fuzzy_skin_point_dist")]
+    pub fuzzy_skin_point_dist: f64,
     #[serde(default)]
     pub cmyk_mix: Option<[f64; 4]>,
     pub purge_line: bool,
@@ -679,6 +696,9 @@ impl Default for SliceSettings {
             coast_distance: 1.0,
             z_hop: 0.35,
             combing: false,
+            fuzzy_skin: false,
+            fuzzy_skin_thickness: 0.3,
+            fuzzy_skin_point_dist: 0.8,
             cmyk_mix: None,
             purge_line: true,
             adhesion_type: AdhesionType::Skirt,
@@ -743,6 +763,12 @@ impl SliceSettings {
     /// s.coast_distance = -0.1;
     /// assert!(!s.validate());
     /// s.coast_distance = 1.0;
+    /// s.fuzzy_skin_thickness = -0.1;
+    /// assert!(!s.validate());
+    /// s.fuzzy_skin_thickness = 0.3;
+    /// s.fuzzy_skin_point_dist = 0.05;
+    /// assert!(!s.validate());
+    /// s.fuzzy_skin_point_dist = 0.8;
     /// s.min_bed_contact_area = -1.0;
     /// assert!(!s.validate());
     /// s.min_bed_contact_area = 64.0;
@@ -839,6 +865,12 @@ impl SliceSettings {
             || self.retract_min_extrusion < 0.0
             || !self.z_hop.is_finite()
             || self.z_hop < 0.0
+            || !self.fuzzy_skin_thickness.is_finite()
+            || self.fuzzy_skin_thickness < 0.0
+            || self.fuzzy_skin_thickness > 2.0
+            || !self.fuzzy_skin_point_dist.is_finite()
+            || self.fuzzy_skin_point_dist < 0.1
+            || self.fuzzy_skin_point_dist > 10.0
         {
             return false;
         }

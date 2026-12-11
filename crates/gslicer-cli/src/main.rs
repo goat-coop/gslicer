@@ -54,6 +54,9 @@ fn print_usage() {
     println!("  --retract-dwell <ms>         Post-resume dwell delay in ms (default: 0)");
     println!("  --flow <pct>                 Extrusion flow multiplier % (default: 100)");
     println!("  --z-hop <mm>                 Travel Z-hop lift in mm (default: 0.35)");
+    println!("  --fuzzy-skin                 Enable fuzzy skin on outer perimeters");
+    println!("  --fuzzy-thickness <mm>       Fuzzy skin max displacement in mm (default: 0.3)");
+    println!("  --fuzzy-point-dist <mm>      Fuzzy skin point spacing in mm (default: 0.8)");
     println!("  --material <preset>          Material preset: petg, pla, tpu, abs, asa");
     println!("  --fan <pct>                  Fan speed percent 0-100 after layer 4 (default: 50)");
     println!("  --first-layer-speed <mm/s>   First layer print & travel speed in mm/s (default: 5)");
@@ -91,6 +94,9 @@ fn run(args: &[String]) -> Result<(), String> {
     let mut retract_pause_override: Option<u32> = None;
     let mut retract_dwell_override: Option<u32> = None;
     let mut flow_override: Option<f64> = None;
+    let mut fuzzy_skin_override: Option<bool> = None;
+    let mut fuzzy_thickness_override: Option<f64> = None;
+    let mut fuzzy_point_dist_override: Option<f64> = None;
     let mut t1_temp_override: Option<i32> = None;
     let mut rot_x_deg: f64 = 0.0;
     let mut rot_y_deg: f64 = 0.0;
@@ -318,6 +324,25 @@ fn run(args: &[String]) -> Result<(), String> {
                 let raw = args.get(i).ok_or("Missing value for --z-hop")?;
                 z_hop_override = Some(raw.parse().map_err(|_| format!("Invalid Z-hop: {raw}"))?);
             }
+            "--fuzzy-skin" => {
+                fuzzy_skin_override = Some(true);
+            }
+            "--fuzzy-thickness" => {
+                i += 1;
+                let raw = args.get(i).ok_or("Missing value for --fuzzy-thickness")?;
+                fuzzy_thickness_override = Some(
+                    raw.parse()
+                        .map_err(|_| format!("Invalid --fuzzy-thickness: {raw}"))?,
+                );
+            }
+            "--fuzzy-point-dist" => {
+                i += 1;
+                let raw = args.get(i).ok_or("Missing value for --fuzzy-point-dist")?;
+                fuzzy_point_dist_override = Some(
+                    raw.parse()
+                        .map_err(|_| format!("Invalid --fuzzy-point-dist: {raw}"))?,
+                );
+            }
             "--fan" => {
                 i += 1;
                 let raw = args.get(i).ok_or("Missing value for --fan")?;
@@ -456,6 +481,15 @@ fn run(args: &[String]) -> Result<(), String> {
     }
     if let Some(flow) = flow_override {
         settings.flow_multiplier = flow;
+    }
+    if let Some(fs) = fuzzy_skin_override {
+        settings.fuzzy_skin = fs;
+    }
+    if let Some(ft) = fuzzy_thickness_override {
+        settings.fuzzy_skin_thickness = ft;
+    }
+    if let Some(fp) = fuzzy_point_dist_override {
+        settings.fuzzy_skin_point_dist = fp;
     }
     if let Some(t1) = t1_temp_override {
         profile.second_hotend_temp = t1;

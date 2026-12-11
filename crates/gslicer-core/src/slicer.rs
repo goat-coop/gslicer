@@ -1697,6 +1697,9 @@ impl Slicer {
             emit_tower_shell,
             settings.extrusion_width,
             settings.combing,
+            settings
+                .fuzzy_skin
+                .then_some((settings.fuzzy_skin_thickness, settings.fuzzy_skin_point_dist)),
             &perim_k0,
         );
         layer
@@ -3611,6 +3614,67 @@ fn append_prime_tower(
     }
 }
 
+/// Deterministic SplitMix64 hash mapped to `[-1.0, 1.0]` for fuzzy skin offsets.
+fn fuzzy_unit_noise(seed: u64, edge_idx: usize, step_idx: usize) -> f64 {
+    let mut x = seed
+        ^ (edge_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (step_idx as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^= x >> 31;
+    let unit = (x >> 11) as f64 / ((1u64 << 53) as f64);
+    unit * 2.0 - 1.0
+}
+
+/// Subdivides an outer perimeter edge-by-edge and offsets intermediate samples along the edge normal.
+fn fuzz_outer_polyline(
+    poly: &Polyline2D,
+    thickness: f64,
+    point_dist: f64,
+    seed: u64,
+) -> Polyline2D {
+    if poly.points.len() < 2 || thickness <= 0.0 || point_dist <= 0.0 {
+        return poly.clone();
+    }
+    let edge_count = if poly.closed {
+        poly.points.len()
+    } else {
+        poly.points.len() - 1
+    };
+    let mut points = Vec::with_capacity(poly.points.len() * 2);
+    for edge_idx in 0..edge_count {
+        let p0 = poly.points[edge_idx];
+        let p1 = poly.points[(edge_idx + 1) % poly.points.len()];
+        points.push(p0);
+        let dx = p1.x - p0.x;
+        let dy = p1.y - p0.y;
+        let len = dx.hypot(dy);
+        if len <= 1.0e-6 {
+            continue;
+        }
+        let nx = -dy / len;
+        let ny = dx / len;
+        let steps = (len / point_dist).ceil().max(1.0) as usize;
+        for step in 1..steps {
+            let u = step as f64 / steps as f64;
+            let offset = fuzzy_unit_noise(seed, edge_idx, step) * thickness;
+            points.push(Vec2::new(
+                p0.x + dx * u + nx * offset,
+                p0.y + dy * u + ny * offset,
+            ));
+        }
+    }
+    if !poly.closed {
+        if let Some(&last) = poly.points.last() {
+            points.push(last);
+        }
+    }
+    Polyline2D {
+        points,
+        closed: poly.closed,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn append_model_layer_moves(
     layer: &mut SliceLayer,
@@ -3619,6 +3683,7 @@ fn append_model_layer_moves(
     solid_connect_max: f64,
     depths: &[usize],
     model_tool: u8,
+    fuzzy_skin: Option<(f64, f64)>,
     cur_pos: &mut Option<Vec2>,
 ) {
     for poly in &layer.skirt {
@@ -3638,12 +3703,24 @@ fn append_model_layer_moves(
         cur_pos,
     );
 
-    let outer_perims: Vec<&Polyline2D> = layer
+    let outer_perims_owned: Vec<Polyline2D> = layer
         .perimeters
         .iter()
         .enumerate()
-        .filter_map(|(idx, poly)| is_outer_perim.get(idx).copied().unwrap_or(true).then_some(poly))
+        .filter_map(|(idx, poly)| {
+            if !is_outer_perim.get(idx).copied().unwrap_or(true) {
+                return None;
+            }
+            Some(match fuzzy_skin {
+                Some((thickness, point_dist)) => {
+                    let seed = ((layer.index as u64) << 32) ^ (idx as u64).wrapping_add(1);
+                    fuzz_outer_polyline(poly, thickness, point_dist, seed)
+                }
+                None => poly.clone(),
+            })
+        })
         .collect();
+    let outer_perims: Vec<&Polyline2D> = outer_perims_owned.iter().collect();
     append_polylines_nearest(
         &mut layer.toolpaths,
         &outer_perims,
@@ -3689,6 +3766,7 @@ fn build_layer_toolpaths(
     emit_tower_shell: bool,
     ew: f64,
     combing: bool,
+    fuzzy_skin: Option<(f64, f64)>,
     perim_k0: &[Vec<Polyline2D>],
 ) {
     let mut cur_pos: Option<Vec2> = None;
@@ -3722,6 +3800,7 @@ fn build_layer_toolpaths(
                 solid_connect_max,
                 depths,
                 model_tool,
+                fuzzy_skin,
                 &mut cur_pos,
             );
         } else {
@@ -3732,6 +3811,7 @@ fn build_layer_toolpaths(
                 solid_connect_max,
                 depths,
                 model_tool,
+                fuzzy_skin,
                 &mut cur_pos,
             );
             if let Some(rect) = prime_tower_rect {
@@ -3777,6 +3857,7 @@ fn build_layer_toolpaths(
         solid_connect_max,
         depths,
         model_tool,
+        fuzzy_skin,
         &mut cur_pos,
     );
     append_support_segments_chained(

@@ -2788,3 +2788,63 @@ fn coasting_stops_extrusion_before_travel_and_layer_end() {
     assert!(no_coast.contains("G1 X10.000 Y0.000 E"));
     assert!(no_coast.contains("G1 X26.200 Y0.000 E"));
 }
+
+#[test]
+fn fuzzy_skin_subdivides_and_perturbs_outer_perimeter_only() {
+    let mut mesh = Mesh::new("fuzzy_box");
+    add_box(&mut mesh, Vec3::new(0.0, 0.0, 0.0), Vec3::new(12.0, 12.0, 4.0));
+    let mut base_settings = SliceSettings::default();
+    base_settings.adhesion_type = AdhesionType::None;
+    base_settings.perimeters = 2;
+
+    let mut fuzzy_settings = base_settings.clone();
+    fuzzy_settings.fuzzy_skin = true;
+    fuzzy_settings.fuzzy_skin_thickness = 0.35;
+    fuzzy_settings.fuzzy_skin_point_dist = 0.8;
+
+    let base_layers = Slicer::slice_mesh(&mesh, &base_settings);
+    let fuzzy_layers = Slicer::slice_mesh(&mesh, &fuzzy_settings);
+    assert_eq!(base_layers.len(), fuzzy_layers.len());
+
+    let base_outer: Vec<_> = base_layers[1]
+        .toolpaths
+        .iter()
+        .filter(|s| s.kind == MoveKind::OuterPerimeter)
+        .collect();
+    let fuzzy_outer: Vec<_> = fuzzy_layers[1]
+        .toolpaths
+        .iter()
+        .filter(|s| s.kind == MoveKind::OuterPerimeter)
+        .collect();
+    assert!(
+        fuzzy_outer.len() > base_outer.len() * 4,
+        "Expected fuzzy skin to subdivide outer perimeter segments (base={}, fuzzy={})",
+        base_outer.len(),
+        fuzzy_outer.len()
+    );
+
+    // Inner perimeters must remain identical.
+    let base_inner: Vec<_> = base_layers[1]
+        .toolpaths
+        .iter()
+        .filter(|s| s.kind == MoveKind::Perimeter)
+        .collect();
+    let fuzzy_inner: Vec<_> = fuzzy_layers[1]
+        .toolpaths
+        .iter()
+        .filter(|s| s.kind == MoveKind::Perimeter)
+        .collect();
+    assert_eq!(base_inner, fuzzy_inner);
+
+    // Outer perimeter points should stay within fuzzy_skin_thickness of the original box walls.
+    let any_displaced = fuzzy_outer.iter().any(|seg| {
+        let min_x = seg.start.x.min(seg.end.x);
+        let max_x = seg.start.x.max(seg.end.x);
+        (min_x - 0.21).abs() > 0.02 && (max_x - 11.79).abs() > 0.02
+    });
+    assert!(any_displaced, "Expected lateral displacement on outer perimeter");
+    for seg in &fuzzy_outer {
+        assert!(seg.start.x >= -0.36 && seg.start.x <= 12.36);
+        assert!(seg.start.y >= -0.36 && seg.start.y <= 12.36);
+    }
+}

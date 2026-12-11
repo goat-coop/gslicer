@@ -229,6 +229,18 @@
                             <span>Combing</span>
                             <input id="set-combing" type="checkbox" title="Route travel moves inside printed walls instead of crossing open air">
                         </label>
+                        <label class="setting-field setting-check">
+                            <span>Fuzzy Skin</span>
+                            <input id="set-fuzzy-skin" type="checkbox" title="Add random lateral jitter to outer perimeters for a textured surface">
+                        </label>
+                        <label class="setting-field">
+                            <span>Fuzzy Thickness (mm)</span>
+                            <input id="set-fuzzy-thickness" type="number" step="0.05" min="0" max="2" value="0.3" title="Maximum lateral displacement in mm for fuzzy skin">
+                        </label>
+                        <label class="setting-field">
+                            <span>Fuzzy Point Dist (mm)</span>
+                            <input id="set-fuzzy-point-dist" type="number" step="0.1" min="0.1" max="10" value="0.8" title="Spacing between fuzzy skin sample points along outer perimeters">
+                        </label>
                     </div>
                 </div>
 
