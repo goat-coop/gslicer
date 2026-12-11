@@ -1,6 +1,6 @@
-# GSlicer USB-Host Bridge (`CH32V203C8T6` + `ESP32-C6-WROOM-1U` + I2C OLED)
+# GSlicer USB-Host Bridge (`CH32V203C8T6` + `ESP32-C6-WROOM-1U`)
 
-A compact, single-sided SMD bridge board connecting USB-only 3D printers to `gslicer-proxy` over Wi-Fi 6, with a local 4-pin I2C OLED status display and a U.FL external antenna connector.
+A compact, single-sided SMD bridge board connecting USB-only 3D printers to `gslicer-proxy` over Wi-Fi 6, with a U.FL external antenna connector.
 
 Designed specifically for **DIY reflow soldering** (0805 passives, perimeter-castellated `ESP32-C6-WROOM-1U`, all SMD parts on `F.Cu` only) and paired with a **3D-printable solder-paste stencil card** (`stencil/stencil_top.stl`).
 
@@ -10,7 +10,7 @@ Designed specifically for **DIY reflow soldering** (0805 passives, perimeter-cas
 
 | Ref | Part | Package | Purpose |
 | :--- | :--- | :--- | :--- |
-| `U1` | `ESP32-C6-WROOM-1U` | Module (18.0 × 19.2 mm, U.FL) | Wi-Fi 6 HTTP/WebSocket proxy (`gslicer-proxy`), OLED UI, native USB-C flashing |
+| `U1` | `ESP32-C6-WROOM-1U` | Module (18.0 × 19.2 mm, U.FL) | Wi-Fi 6 HTTP/WebSocket proxy (`gslicer-proxy`), native USB-C flashing |
 | `U2` | `CH32V203C8T6` | LQFP-48 (7 × 7 mm, 0.5 mm pitch) | RISC-V USB 2.0 Full-Speed Host (`USBFS` on `PB6/PB7`) + 8 MHz HSE crystal |
 | `U3` | `AMS1117-3.3` | SOT-223 | 5V -> 3.3V 1A LDO regulator |
 | `U4` | `SY6280AAC` (or `AP2171WG-7`) | SOT-23-5 | Current-limited 5V VBUS power switch for USB-A printer port (`~1 A` limit via `6.8 kΩ` `R_SET`) |
@@ -18,7 +18,6 @@ Designed specifically for **DIY reflow soldering** (0805 passives, perimeter-cas
 | `Y1` | `8 MHz` Crystal (`±20 ppm`) | SMD 3225 (4-pad) | Precision HSE clock for `CH32V203C8T6` USB Host (`±0.25%` USB 2.0 spec) |
 | `J1` | USB-C 16-pin Receptacle | SMD + 4× THT shield | 5V power input + `ESP32-C6` native USB Serial/JTAG (`GPIO12/13`) |
 | `J2` | USB-A Host Receptacle | THT right-angle | Downstream USB Host port for 3D printer (`CH340`/`CP2102`/`FT232`/CDC-ACM) |
-| `J3` | 4-pin 2.54 mm Header | THT | 0.96"/1.3" I2C OLED (`1:GND`, `2:3V3`, `3:SCL`, `4:SDA`) |
 | `J4` | 4-pin 2.54 mm Header | THT | `CH32V203` SWD programming (`1:3V3`, `2:SWDIO`, `3:SWCLK`, `4:GND`) |
 | `J5` | 3-pin 2.54 mm Header | THT | `ESP32-C6` UART0 debug (`1:TXD0`, `2:RXD0`, `3:GND`) |
 
@@ -44,8 +43,6 @@ Designed specifically for **DIY reflow soldering** (0805 passives, perimeter-cas
 | `16` | `GPIO18` | `D2` Green LED (`1 kΩ` to `GND`) | Status LED |
 | `24` | `U0RXD/GPIO17` | `J5` Pin 2 (`RXD0`) | Optional UART0 debug |
 | `25` | `U0TXD/GPIO16` | `J5` Pin 1 (`TXD0`) | Optional UART0 debug |
-| `26` | `GPIO3` | `J3` Pin 4 (`SDA`) + `4.7 kΩ` pull-up | I2C OLED Data |
-| `27` | `GPIO2` | `J3` Pin 3 (`SCL`) + `4.7 kΩ` pull-up | I2C OLED Clock |
 
 ### `CH32V203C8T6` (`U2`, LQFP-48)
 
@@ -79,4 +76,4 @@ Designed specifically for **DIY reflow soldering** (0805 passives, perimeter-cas
   1. Place the PCB into `stencil_top.stl` and squeegee SnBi or Sn63/Pb37 paste across all SMD pads.
   2. Place all top-side SMD parts (`U1`..`U6`, `Y1`, `J1`, `SW1`, `SW2`, `0805` passives/LEDs).
   3. Reflow in your DIY oven.
-  4. Hand-solder the THT connectors (`J2` USB-A, `J3` OLED header, `J4` SWD, `J5` UART0) and attach the U.FL external antenna pigtail to `U1`.
+  4. Hand-solder the THT connectors (`J2` USB-A, `J4` SWD, `J5` UART0) and attach the U.FL external antenna pigtail to `U1`.

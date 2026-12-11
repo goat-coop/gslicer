@@ -8,7 +8,6 @@ U6,1,USBLC6-2SC6,Package_TO_SOT_SMD:SOT-23-6,C7519,USB ESD protection (USB-A Hos
 Y1,1,8MHz,Crystal:Crystal_SMD_3225-4Pin_3.2x2.5mm,C115962,8 MHz ±20ppm crystal
 J1,1,USB_C_Receptacle_USB2.0,Connector_USB:USB_C_Receptacle_HRO_TYPE-C-31-M-12,C165948,USB-C 5V + ESP32-C6 native USB
 J2,1,USB_A_Host,Connector_USB:USB_A_Horizontal_THT,C2345,USB-A Host port for 3D printer
-J3,1,OLED_I2C_4P,Connector_PinHeader_2.54mm:PinHeader_1x04_P2.54mm_Vertical,,"0.96/1.3in I2C OLED (GND,3V3,SCL,SDA)"
 J4,1,CH32_SWD_4P,Connector_PinHeader_2.54mm:PinHeader_1x04_P2.54mm_Vertical,,"CH32V203 SWD (3V3,SWDIO,SWCLK,GND)"
 J5,1,ESP_UART0_3P,Connector_PinHeader_2.54mm:PinHeader_1x03_P2.54mm_Vertical,,"ESP32-C6 UART0 (TXD0,RXD0,GND)"
 SW1,1,SW_RST,Button_Switch_SMD:SW_SPST_PTS645,,ESP32-C6 Reset
@@ -22,8 +21,6 @@ R6,1,22R,Resistor_SMD:R_0805_2012Metric,,USB Host D+ 22R
 R7,1,10k,Resistor_SMD:R_0805_2012Metric,,ESP32 EN pull-up
 R8,1,10k,Resistor_SMD:R_0805_2012Metric,,ESP32 IO9 pull-up
 R9,1,10k,Resistor_SMD:R_0805_2012Metric,,ESP32 IO8 pull-up
-R10,1,4.7k,Resistor_SMD:R_0805_2012Metric,,I2C SCL pull-up
-R11,1,4.7k,Resistor_SMD:R_0805_2012Metric,,I2C SDA pull-up
 R12,1,33R,Resistor_SMD:R_0805_2012Metric,,UART TX 33R
 R13,1,33R,Resistor_SMD:R_0805_2012Metric,,UART RX 33R
 R14,1,10k,Resistor_SMD:R_0805_2012Metric,,CH32 NRST pull-up

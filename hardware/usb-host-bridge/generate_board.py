@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Generate schematic, PCB, Gerbers, drill, BOM, CPL, STL stencil, and SVG previews
-for the GSlicer USB-Host Bridge (ESP32-C6-WROOM-1U + CH32V203C8T6 + I2C OLED).
+for the GSlicer USB-Host Bridge (ESP32-C6-WROOM-1U + CH32V203C8T6).
 """
 
 import csv
@@ -246,7 +246,7 @@ def build_design() -> List[Component]:
         "1": "GND", "2": "+3V3", "3": "ESP_EN", "4": "CH32_TX_R", "5": "CH32_RX_R",
         "6": "CH32_IRQ", "7": "CH32_NRST", "10": "ESP_IO8",
         "13": "ESP_DN", "14": "ESP_DP", "15": "ESP_BOOT", "16": "ESP_LED",
-        "24": "ESP_RXD0", "25": "ESP_TXD0", "26": "I2C_SDA", "27": "I2C_SCL",
+        "24": "ESP_RXD0", "25": "ESP_TXD0",
         "28": "GND", "29": "GND",
     }
     for p in u1.pads:
@@ -324,13 +324,6 @@ def build_design() -> List[Component]:
         p.net = j2_nets[p.num]
     comps.append(j2)
 
-    j3 = Component("J3", "OLED_I2C_4P", "Connector_PinHeader_2.54mm:PinHeader_1x04_P2.54mm_Vertical",
-                   48.0, 5.5, 0.0, fp_pin_header(4), 10.2, 2.54, smd_only=False,
-                   desc="0.96/1.3in I2C OLED (GND,3V3,SCL,SDA)")
-    for p, n in zip(j3.pads, ["GND", "+3V3", "I2C_SCL", "I2C_SDA"]):
-        p.net = n
-    comps.append(j3)
-
     j4 = Component("J4", "CH32_SWD_4P", "Connector_PinHeader_2.54mm:PinHeader_1x04_P2.54mm_Vertical",
                    52.0, 44.5, 0.0, fp_pin_header(4), 10.2, 2.54, smd_only=False,
                    desc="CH32V203 SWD (3V3,SWDIO,SWCLK,GND)")
@@ -370,8 +363,6 @@ def build_design() -> List[Component]:
     add_0805("R7", "10k", 4.0, 8.0, 0.0, "+3V3", "ESP_EN", "ESP32 EN pull-up")
     add_0805("R8", "10k", 29.5, 10.5, 0.0, "+3V3", "ESP_BOOT", "ESP32 IO9 pull-up")
     add_0805("R9", "10k", 29.5, 13.0, 0.0, "+3V3", "ESP_IO8", "ESP32 IO8 pull-up")
-    add_0805("R10", "4.7k", 38.0, 5.5, 90.0, "+3V3", "I2C_SCL", "I2C SCL pull-up")
-    add_0805("R11", "4.7k", 40.5, 5.5, 90.0, "+3V3", "I2C_SDA", "I2C SDA pull-up")
     add_0805("R12", "33R", 31.0, 15.5, 0.0, "CH32_TX_R", "CH32_TX", "UART TX 33R")
     add_0805("R13", "33R", 31.0, 18.0, 0.0, "CH32_RX_R", "CH32_RX", "UART RX 33R")
     add_0805("R14", "10k", 33.5, 29.0, 0.0, "+3V3", "CH32_NRST", "CH32 NRST pull-up")
