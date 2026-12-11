@@ -10,12 +10,65 @@ use std::sync::{Mutex, OnceLock};
 
 use app::FrontendApp;
 use gslicer_core::{
-    AdhesionType, CalibrationPattern, DriverAction, GCodeEmitter, Mesh, PrinterProfile, SliceJob,
-    SliceLayer, SliceSettings, StlParser,
+    AdhesionType, CalibrationPattern, DriverAction, GCodeEmitter, Mesh, MoveKind, PrinterProfile,
+    SliceJob, SliceLayer, SliceSettings, StlParser, ToolpathSegment, Triangle, Vec2, Vec3,
 };
 use gslicer_drivers::{DriverRegistry, FlashForgeOp, FlashForgeSession};
 use host::WasmHost;
 use serde::{Deserialize, Serialize};
+
+/// Lockstep ABI version shared with `micropython.wasm` (`goat` module).
+pub const GSLICER_ABI_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolpathSegmentDto {
+    pub x0: f64,
+    pub y0: f64,
+    pub x1: f64,
+    pub y1: f64,
+    pub kind: u8,
+    #[serde(default)]
+    pub speed_override: Option<f64>,
+    #[serde(default)]
+    pub tool: u8,
+    #[serde(default)]
+    pub cmyk_mix: Option<[f64; 4]>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LayerHookDto {
+    pub index: usize,
+    pub z: f64,
+    pub height: f64,
+    pub toolpaths: Vec<ToolpathSegmentDto>,
+}
+
+fn move_kind_to_u8(kind: MoveKind) -> u8 {
+    match kind {
+        MoveKind::Travel => 0,
+        MoveKind::Skirt => 1,
+        MoveKind::Perimeter => 2,
+        MoveKind::OuterPerimeter => 3,
+        MoveKind::Infill => 4,
+        MoveKind::SolidInfill => 5,
+        MoveKind::Support => 6,
+        MoveKind::PrimeTower => 7,
+    }
+}
+
+fn move_kind_from_u8(code: u8) -> Result<MoveKind, String> {
+    match code {
+        0 => Ok(MoveKind::Travel),
+        1 => Ok(MoveKind::Skirt),
+        2 => Ok(MoveKind::Perimeter),
+        3 => Ok(MoveKind::OuterPerimeter),
+        4 => Ok(MoveKind::Infill),
+        5 => Ok(MoveKind::SolidInfill),
+        6 => Ok(MoveKind::Support),
+        7 => Ok(MoveKind::PrimeTower),
+        _ => Err(format!("Invalid MoveKind code {code}")),
+    }
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(default)]
@@ -196,6 +249,102 @@ impl WasmRuntime {
         mesh.center_on_bed_with_origin(opts.bed_width, opts.bed_depth, opts.center_origin);
         self.base_mesh = Some(mesh.clone());
         self.store_mesh_and_buffers(mesh)
+    }
+
+    /// Builds a mesh from tightly packed `f32` triangle coordinates (`9 * N` floats),
+    /// centers it on the bed, and prepares WebGL buffers.
+    pub fn load_triangles_f32(
+        &mut self,
+        floats: &[f32],
+        opts: &MeshLoadOpts,
+    ) -> Result<MeshStats, String> {
+        if floats.len() < 9 || floats.len() % 9 != 0 {
+            return Err(format!(
+                "Expected non-empty multiple of 9 floats, got {}",
+                floats.len()
+            ));
+        }
+        let name = if opts.name.trim().is_empty() {
+            "script_mesh"
+        } else {
+            opts.name.trim()
+        };
+        let mut mesh = Mesh::new(name);
+        for chunk in floats.chunks_exact(9) {
+            if chunk.iter().any(|v| !v.is_finite()) {
+                return Err("Triangle coordinate is non-finite".into());
+            }
+            mesh.add_triangle(Triangle::new(
+                Vec3::new(chunk[0] as f64, chunk[1] as f64, chunk[2] as f64),
+                Vec3::new(chunk[3] as f64, chunk[4] as f64, chunk[5] as f64),
+                Vec3::new(chunk[6] as f64, chunk[7] as f64, chunk[8] as f64),
+            ));
+        }
+        mesh.center_on_bed_with_origin(opts.bed_width, opts.bed_depth, opts.center_origin);
+        self.base_mesh = Some(mesh.clone());
+        self.store_mesh_and_buffers(mesh)
+    }
+
+    /// Exports one sliced layer's toolpaths as JSON into `last_result` for batch Python hooks.
+    pub fn export_layer_json(&mut self, layer_idx: usize) -> Result<String, String> {
+        let layer = self
+            .layers
+            .get(layer_idx)
+            .ok_or_else(|| format!("Layer index {layer_idx} out of range"))?;
+        let dto = LayerHookDto {
+            index: layer.index,
+            z: layer.z,
+            height: layer.height,
+            toolpaths: layer
+                .toolpaths
+                .iter()
+                .map(|tp| ToolpathSegmentDto {
+                    x0: tp.start.x,
+                    y0: tp.start.y,
+                    x1: tp.end.x,
+                    y1: tp.end.y,
+                    kind: move_kind_to_u8(tp.kind),
+                    speed_override: tp.speed_override,
+                    tool: tp.tool,
+                    cmyk_mix: tp.cmyk_mix,
+                })
+                .collect(),
+        };
+        let json = serde_json::to_string(&dto).map_err(|e| e.to_string())?;
+        self.last_result = json.as_bytes().to_vec();
+        Ok(json)
+    }
+
+    /// Replaces one sliced layer's toolpaths from a JSON `LayerHookDto` payload.
+    pub fn import_layer_json(&mut self, layer_idx: usize, json: &str) -> Result<usize, String> {
+        let dto: LayerHookDto = serde_json::from_str(json).map_err(|e| e.to_string())?;
+        let mut parsed = Vec::with_capacity(dto.toolpaths.len());
+        for seg in dto.toolpaths {
+            if !seg.x0.is_finite()
+                || !seg.y0.is_finite()
+                || !seg.x1.is_finite()
+                || !seg.y1.is_finite()
+            {
+                return Err("Toolpath coordinates must be finite".into());
+            }
+            let kind = move_kind_from_u8(seg.kind)?;
+            let mut tp = ToolpathSegment::new(Vec2::new(seg.x0, seg.y0), Vec2::new(seg.x1, seg.y1), kind)
+                .with_tool(seg.tool.min(7));
+            tp.speed_override = seg.speed_override.filter(|v| v.is_finite() && *v > 0.0);
+            if let Some(mix) = seg.cmyk_mix {
+                if mix.iter().any(|v| !v.is_finite() || *v < 0.0) {
+                    return Err("CMYK mix values must be finite and >= 0".into());
+                }
+                tp.cmyk_mix = Some(mix);
+            }
+            parsed.push(tp);
+        }
+        let layer = self
+            .layers
+            .get_mut(layer_idx)
+            .ok_or_else(|| format!("Layer index {layer_idx} out of range"))?;
+        layer.toolpaths = parsed;
+        Ok(layer.toolpaths.len())
     }
 
     pub fn load_demo_cube(&mut self, opts: &MeshLoadOpts) -> MeshStats {
@@ -955,6 +1104,107 @@ pub unsafe extern "C" fn gslicer_app_ws_binary(ptr: *const u8, len: usize) {
     app.on_ws_binary(&mut host, bytes);
 }
 
+#[no_mangle]
+pub extern "C" fn gslicer_abi_version() -> u32 {
+    GSLICER_ABI_VERSION
+}
+
+#[no_mangle]
+pub extern "C" fn gslicer_app_result_ptr() -> *const u8 {
+    let app = app().lock().unwrap();
+    app.runtime.last_result.as_ptr()
+}
+
+#[no_mangle]
+pub extern "C" fn gslicer_app_result_len() -> usize {
+    let app = app().lock().unwrap();
+    app.runtime.last_result.len()
+}
+
+#[no_mangle]
+pub extern "C" fn gslicer_app_error_ptr() -> *const u8 {
+    let app = app().lock().unwrap();
+    app.runtime.last_error.as_ptr()
+}
+
+#[no_mangle]
+pub extern "C" fn gslicer_app_error_len() -> usize {
+    let app = app().lock().unwrap();
+    app.runtime.last_error.len()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn gslicer_app_load_triangles_f32(
+    name_ptr: *const u8,
+    name_len: usize,
+    floats_ptr: *const f32,
+    float_len: usize,
+) -> i32 {
+    let name = read_utf8(name_ptr, name_len);
+    let floats = if floats_ptr.is_null() || float_len == 0 {
+        &[]
+    } else {
+        slice::from_raw_parts(floats_ptr, float_len)
+    };
+    let mut app = app().lock().unwrap();
+    let mut host = WasmHost;
+    app.load_triangles_f32(&mut host, name, floats)
+}
+
+#[no_mangle]
+pub extern "C" fn gslicer_app_layer_count() -> usize {
+    let app = app().lock().unwrap();
+    app.runtime.layers.len()
+}
+
+#[no_mangle]
+pub extern "C" fn gslicer_app_export_layer_json(layer_idx: usize) -> i32 {
+    let mut app = app().lock().unwrap();
+    app.runtime.last_error.clear();
+    match app.runtime.export_layer_json(layer_idx) {
+        Ok(_) => 0,
+        Err(msg) => {
+            app.runtime.last_error = msg.into_bytes();
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn gslicer_app_import_layer_json(
+    layer_idx: usize,
+    json_ptr: *const u8,
+    json_len: usize,
+) -> i32 {
+    let json = read_utf8(json_ptr, json_len);
+    let mut app = app().lock().unwrap();
+    app.runtime.last_error.clear();
+    match app.runtime.import_layer_json(layer_idx, json) {
+        Ok(n) => n as i32,
+        Err(msg) => {
+            app.runtime.last_error = msg.into_bytes();
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn gslicer_app_repackage() -> i32 {
+    let mut app = app().lock().unwrap();
+    let mut host = WasmHost;
+    app.repackage_sliced_layers(&mut host)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn gslicer_app_apply_settings_json(
+    json_ptr: *const u8,
+    json_len: usize,
+) -> i32 {
+    let json = read_utf8(json_ptr, json_len);
+    let mut app = app().lock().unwrap();
+    app.apply_settings_overrides(json)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1068,5 +1318,40 @@ mod tests {
         while !rt.slice_step(4).unwrap().finished {}
         let tail = rt.get_toolpath_range(4, -1, false).unwrap();
         assert_eq!(tail.layer_count, 12);
+    }
+
+    #[test]
+    fn abi_version_triangles_and_layer_json_roundtrip() {
+        assert_eq!(gslicer_abi_version(), GSLICER_ABI_VERSION);
+        let mut rt = WasmRuntime::new();
+        let tris: Vec<f32> = vec![
+            0.0, 0.0, 0.0, 10.0, 0.0, 0.0, 10.0, 10.0, 0.0,
+            0.0, 0.0, 0.0, 10.0, 10.0, 0.0, 0.0, 10.0, 0.0,
+            0.0, 0.0, 2.0, 10.0, 10.0, 2.0, 10.0, 0.0, 2.0,
+            0.0, 0.0, 2.0, 0.0, 10.0, 2.0, 10.0, 10.0, 2.0,
+            0.0, 0.0, 0.0, 10.0, 0.0, 0.0, 10.0, 0.0, 2.0,
+            0.0, 0.0, 0.0, 10.0, 0.0, 2.0, 0.0, 0.0, 2.0,
+            10.0, 0.0, 0.0, 10.0, 10.0, 0.0, 10.0, 10.0, 2.0,
+            10.0, 0.0, 0.0, 10.0, 10.0, 2.0, 10.0, 0.0, 2.0,
+            10.0, 10.0, 0.0, 0.0, 10.0, 0.0, 0.0, 10.0, 2.0,
+            10.0, 10.0, 0.0, 0.0, 10.0, 2.0, 10.0, 10.0, 2.0,
+            0.0, 10.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0,
+            0.0, 10.0, 0.0, 0.0, 0.0, 2.0, 0.0, 10.0, 2.0,
+        ];
+        let stats = rt
+            .load_triangles_f32(&tris, &MeshLoadOpts { name: "py_box".into(), ..Default::default() })
+            .unwrap();
+        assert_eq!(stats.triangle_count, 12);
+        let total = rt.slice_begin(&SliceSettings::default()).unwrap();
+        assert!(total > 0);
+        while !rt.slice_step(16).unwrap().finished {}
+        let json = rt.export_layer_json(0).unwrap();
+        let mut dto: LayerHookDto = serde_json::from_str(&json).unwrap();
+        assert!(!dto.toolpaths.is_empty());
+        dto.toolpaths[0].cmyk_mix = Some([0.2, 0.8, 0.0, 0.0]);
+        let patched = serde_json::to_string(&dto).unwrap();
+        let count = rt.import_layer_json(0, &patched).unwrap();
+        assert_eq!(count, dto.toolpaths.len());
+        assert_eq!(rt.layers[0].toolpaths[0].cmyk_mix, Some([0.2, 0.8, 0.0, 0.0]));
     }
 }

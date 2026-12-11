@@ -490,19 +490,12 @@ impl GCodeEmitter {
                 let _ = writeln!(out, "T{init_tool}");
             }
         }
+        let is_reprap = profile.dialect.eq_ignore_ascii_case("reprap");
+        let mut active_cmyk_mix: Option<[f64; 4]> = None;
         if let Some(mix) = settings.cmyk_mix {
-            let sum = mix.iter().sum::<f64>();
-            if sum > 1.0e-6 {
-                let [c, m, y, k] = [mix[0] / sum, mix[1] / sum, mix[2] / sum, mix[3] / sum];
-                if profile.dialect.eq_ignore_ascii_case("reprap") {
-                    let _ = writeln!(out, "M567 P{init_tool} E{c:.3}:{m:.3}:{y:.3}:{k:.3}");
-                } else if !is_flashforge {
-                    let _ = writeln!(out, "M163 S0 P{c:.3}");
-                    let _ = writeln!(out, "M163 S1 P{m:.3}");
-                    let _ = writeln!(out, "M163 S2 P{y:.3}");
-                    let _ = writeln!(out, "M163 S3 P{k:.3}");
-                    let _ = writeln!(out, "M164 S{init_tool}");
-                }
+            if let Some(norm) = normalize_cmyk_mix(mix) {
+                emit_cmyk_mix(&mut out, init_tool, norm, is_reprap, is_flashforge);
+                active_cmyk_mix = Some(norm);
             }
         }
         // Explicitly assert extruder mode after start_gcode so any G90 in custom start G-code
@@ -838,6 +831,25 @@ impl GCodeEmitter {
                     }
                     let seg_len = s.start.distance_to(s.end);
                     if seg_len > 1.0e-6 {
+                        if let Some(raw_mix) = s.cmyk_mix {
+                            if let Some(norm) = normalize_cmyk_mix(raw_mix) {
+                                let changed = active_cmyk_mix.is_none_or(|prev| {
+                                    prev.iter()
+                                        .zip(norm.iter())
+                                        .any(|(a, b)| (a - b).abs() > 1.0e-3)
+                                });
+                                if changed {
+                                    emit_cmyk_mix(
+                                        &mut out,
+                                        active_tool,
+                                        norm,
+                                        is_reprap,
+                                        is_flashforge,
+                                    );
+                                    active_cmyk_mix = Some(norm);
+                                }
+                            }
+                        }
                         let seg_f = match s.speed_override {
                             Some(v) if v > 0.0 => (v * 60.0).round() as i32,
                             _ if s.kind == MoveKind::OuterPerimeter => layer_outer_f,
@@ -1222,6 +1234,36 @@ fn emit_m82_retract(
     }
     *e_pos -= retract_len;
     emit_retract(out, *e_pos, retract_f, is_flashforge, last_f);
+}
+
+fn normalize_cmyk_mix(mix: [f64; 4]) -> Option<[f64; 4]> {
+    if mix.iter().any(|v| !v.is_finite() || *v < 0.0) {
+        return None;
+    }
+    let sum = mix.iter().sum::<f64>();
+    if sum <= 1.0e-6 {
+        return None;
+    }
+    Some([mix[0] / sum, mix[1] / sum, mix[2] / sum, mix[3] / sum])
+}
+
+fn emit_cmyk_mix(
+    out: &mut String,
+    tool: u8,
+    mix: [f64; 4],
+    is_reprap: bool,
+    is_flashforge: bool,
+) {
+    let [c, m, y, k] = mix;
+    if is_reprap {
+        let _ = writeln!(out, "M567 P{tool} E{c:.3}:{m:.3}:{y:.3}:{k:.3}");
+    } else if !is_flashforge {
+        let _ = writeln!(out, "M163 S0 P{c:.3}");
+        let _ = writeln!(out, "M163 S1 P{m:.3}");
+        let _ = writeln!(out, "M163 S2 P{y:.3}");
+        let _ = writeln!(out, "M163 S3 P{k:.3}");
+        let _ = writeln!(out, "M164 S{tool}");
+    }
 }
 
 /// Computes the extruded length for each toolpath segment in a layer, trimming `coast_distance`

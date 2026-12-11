@@ -141,6 +141,7 @@
                     <button id="tab-btn-supports" class="tab-btn" type="button">Supports</button>
                     <button id="tab-btn-tools" class="tab-btn" type="button">Tools / CMYK</button>
                     <button id="tab-btn-pose" class="tab-btn" type="button">Place</button>
+                    <button id="tab-btn-plugins" class="tab-btn" type="button">Plugins</button>
                 </div>
 
                 <div id="tab-pane-basic" class="tab-pane">
@@ -398,6 +399,21 @@
                         <button id="btn-tilt-45" class="btn btn-sm btn-secondary" type="button" disabled>45° Tilt (X+Y)</button>
                         <button id="btn-reset-pose" class="btn btn-sm btn-secondary" type="button" disabled>Reset Pose</button>
                     </div>
+                </div>
+
+                <div id="tab-pane-plugins" class="tab-pane hidden">
+                    <div class="plugin-toolbar">
+                        <label class="btn btn-sm btn-secondary file-btn">
+                            <span>Install .py</span>
+                            <input id="plugin-file-input" type="file" accept=".py" hidden>
+                        </label>
+                        <div class="plugin-url-row">
+                            <input id="plugin-url-input" type="url" placeholder="https://.../plugin.py">
+                            <button id="btn-install-plugin-url" class="btn btn-sm btn-primary" type="button">Install URL</button>
+                        </div>
+                    </div>
+                    <div id="plugin-list" class="plugin-list"></div>
+                    <div id="goat-panels-root" class="goat-panels-root"></div>
                 </div>
             </section>
         </aside>

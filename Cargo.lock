@@ -3,14 +3,6 @@
 version = 4
 
 [[package]]
-name = "gslicer-cli"
-version = "1.0.0"
-dependencies = [
- "gslicer-core",
- "gslicer-drivers",
-]
-
-[[package]]
 name = "gslicer-core"
 version = "1.0.0"
 dependencies = [

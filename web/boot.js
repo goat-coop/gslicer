@@ -1,3 +1,5 @@
+import { deletePlugin, listPlugins, savePlugin, seedStarterPlugins } from "./plugin_store.js";
+
 const dec = new TextDecoder("utf-8"), enc = new TextEncoder();
 const canvas = document.getElementById("viewport-canvas");
 const gl = canvas.getContext("webgl2", { antialias: true, alpha: false }) || canvas.getContext("webgl", { antialias: true, alpha: false });
@@ -34,11 +36,16 @@ const cfg = (typeof window !== "undefined" && window.GSLICER_CONFIG) || {};
 const assetBase = (typeof cfg.assetBase === "string" && cfg.assetBase.trim()
     ? cfg.assetBase.trim()
     : new URL(".", import.meta.url).href).replace(/\/+$/, "");
-const proxyWsUrl = cfg.proxy === true
-    ? `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`
-    : (typeof cfg.proxy === "string" && cfg.proxy.trim() ? cfg.proxy.trim() : null);
+const queryProxy = new URLSearchParams(location.search).get("proxy");
+const proxyWsUrl = queryProxy && queryProxy.trim()
+    ? queryProxy.trim()
+    : cfg.proxy === true
+        ? `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`
+        : (typeof cfg.proxy === "string" && cfg.proxy.trim() ? cfg.proxy.trim() : null);
 
-let exp = null, ws = null, rafPending = false;
+let exp = null, mp = null, ws = null, rafPending = false;
+let pluginCache = [], goatPanels = [];
+
 const str = (p, n) => n ? dec.decode(new Uint8Array(exp.memory.buffer, p, n)) : "";
 const byId = (p, n) => document.getElementById(str(p, n));
 function withBytes(b, fn) {
@@ -46,11 +53,232 @@ function withBytes(b, fn) {
     try { if (n) new Uint8Array(exp.memory.buffer, p, n).set(b); return fn(p, n); }
     finally { if (n) exp.gslicer_dealloc(p, n); }
 }
+function withF32(arr, fn) {
+    const byteLen = arr.byteLength, p = byteLen ? exp.gslicer_alloc(byteLen) : 0;
+    try {
+        if (byteLen) new Float32Array(exp.memory.buffer, p, arr.length).set(arr);
+        return fn(p, arr.length);
+    } finally {
+        if (byteLen) exp.gslicer_dealloc(p, byteLen);
+    }
+}
 const callStr = (fn, a, b) => {
     const ba = enc.encode(a);
     if (b === undefined) return withBytes(ba, (pa, na) => fn(pa, na));
     const bb = enc.encode(b);
     return withBytes(ba, (pa, na) => withBytes(bb, (pb, nb) => fn(pa, na, pb, nb)));
+};
+
+function showToastMsg(msg, isError = false) {
+    const t = document.getElementById("toast-bar");
+    if (!t) return;
+    t.textContent = msg;
+    t.className = isError ? "toast-bar toast-error" : "toast-bar";
+}
+
+function getAllPluginValues() {
+    const out = {};
+    for (const p of pluginCache) out[p.id] = p.values || {};
+    return out;
+}
+
+function renderGoatPanels() {
+    const root = document.getElementById("goat-panels-root");
+    if (!root) return;
+    root.innerHTML = "";
+    for (const panel of goatPanels) {
+        const card = document.createElement("div");
+        card.className = "goat-panel";
+        const title = document.createElement("div");
+        title.className = "goat-panel-title";
+        title.textContent = panel.title || panel.id;
+        card.appendChild(title);
+
+        const pluginRec = pluginCache.find((p) => p.id === panel.plugin);
+        const vals = (pluginRec && pluginRec.values) || {};
+
+        for (const c of panel.controls || []) {
+            const row = document.createElement("div");
+            row.className = "goat-ctrl-row";
+            if (c.type === "button") {
+                const btn = document.createElement("button");
+                btn.type = "button";
+                btn.className = "btn btn-sm btn-primary";
+                btn.textContent = c.label || c.id;
+                btn.addEventListener("click", () => {
+                    if (!mp) return;
+                    const g = mp.pyimport("goat");
+                    g._trigger_action(panel.plugin, c.id);
+                });
+                row.appendChild(btn);
+            } else {
+                const lbl = document.createElement("label");
+                const nameSpan = document.createElement("span");
+                nameSpan.textContent = c.label || c.id;
+                const valSpan = document.createElement("span");
+                const cur = vals[c.id] !== undefined ? vals[c.id] : c.default;
+                lbl.appendChild(nameSpan);
+                lbl.appendChild(valSpan);
+                row.appendChild(lbl);
+
+                let input;
+                if (c.type === "select") {
+                    input = document.createElement("select");
+                    for (const opt of c.options || []) {
+                        const o = document.createElement("option");
+                        o.value = opt;
+                        o.textContent = opt;
+                        if (String(cur) === opt) o.selected = true;
+                        input.appendChild(o);
+                    }
+                } else {
+                    input = document.createElement("input");
+                    if (c.type === "slider") {
+                        input.type = "range";
+                        input.min = String(c.min ?? 0);
+                        input.max = String(c.max ?? 1);
+                        input.step = String(c.step ?? 0.1);
+                        input.value = String(cur ?? 0);
+                        valSpan.textContent = String(input.value);
+                    } else if (c.type === "number") {
+                        input.type = "number";
+                        input.min = String(c.min ?? 0);
+                        input.max = String(c.max ?? 100);
+                        input.step = String(c.step ?? 0.1);
+                        input.value = String(cur ?? 0);
+                    } else if (c.type === "toggle") {
+                        input.type = "checkbox";
+                        input.checked = Boolean(cur);
+                    } else if (c.type === "color") {
+                        input.type = "color";
+                        input.value = String(cur || "#00ffff");
+                    } else if (c.type === "file") {
+                        input.type = "file";
+                        input.accept = c.accept || "*/*";
+                    }
+                }
+
+                input.addEventListener("input", async () => {
+                    if (c.type === "file") return;
+                    const v = c.type === "toggle"
+                        ? input.checked
+                        : (c.type === "slider" || c.type === "number")
+                            ? Number(input.value)
+                            : input.value;
+                    if (c.type === "slider") valSpan.textContent = String(v);
+                    if (pluginRec) {
+                        pluginRec.values = pluginRec.values || {};
+                        pluginRec.values[c.id] = v;
+                        await savePlugin(pluginRec);
+                    }
+                });
+                row.appendChild(input);
+            }
+            card.appendChild(row);
+        }
+        root.appendChild(card);
+    }
+}
+
+async function syncGoatPlugins() {
+    if (!mp) return;
+    goatPanels = [];
+    const g = mp.pyimport("goat");
+    g._reset_registry();
+    for (const p of pluginCache) {
+        if (!p.enabled) continue;
+        try {
+            g._exec_plugin(p.id, p.code);
+        } catch (err) {
+            showToastMsg(`Plugin '${p.name}' error: ${err.message || err}`, true);
+        }
+    }
+    renderGoatPanels();
+}
+
+function renderPluginList() {
+    const listEl = document.getElementById("plugin-list");
+    if (!listEl) return;
+    listEl.innerHTML = "";
+    for (const p of pluginCache) {
+        const row = document.createElement("div");
+        row.className = "plugin-row";
+        const lbl = document.createElement("label");
+        const cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.checked = Boolean(p.enabled);
+        cb.addEventListener("change", async () => {
+            p.enabled = cb.checked;
+            await savePlugin(p);
+            await syncGoatPlugins();
+        });
+        const span = document.createElement("span");
+        span.textContent = p.name || p.id;
+        lbl.appendChild(cb);
+        lbl.appendChild(span);
+        row.appendChild(lbl);
+
+        if (!p.builtin) {
+            const del = document.createElement("button");
+            del.type = "button";
+            del.className = "btn btn-sm btn-danger";
+            del.textContent = "Remove";
+            del.addEventListener("click", async () => {
+                await deletePlugin(p.id);
+                pluginCache = await listPlugins();
+                renderPluginList();
+                await syncGoatPlugins();
+            });
+            row.appendChild(del);
+        }
+        listEl.appendChild(row);
+    }
+}
+
+function runGoatLayerHooks(layerCount) {
+    if (!mp || !layerCount) return;
+    try {
+        const g = mp.pyimport("goat");
+        g._run_layer_hooks(layerCount);
+    } catch (err) {
+        showToastMsg(`Goat layer hook error: ${err.message || err}`, true);
+    }
+}
+
+globalThis.__gslicerGoatHost = {
+    loadTrianglesF32: (name, float32Arr) => {
+        if (!exp) return -1;
+        const nb = enc.encode(name || "script_mesh");
+        return withBytes(nb, (np, nl) => withF32(float32Arr, (fp, fl) => exp.gslicer_app_load_triangles_f32(np, nl, fp, fl)));
+    },
+    layerCount: () => (exp ? exp.gslicer_app_layer_count() >>> 0 : 0),
+    exportLayerJson: (idx) => {
+        if (!exp || exp.gslicer_app_export_layer_json(idx) !== 0) return null;
+        return str(exp.gslicer_app_result_ptr(), exp.gslicer_app_result_len());
+    },
+    importLayerJson: (idx, jsonStr) => {
+        if (!exp) return -1;
+        return callStr((p, n) => exp.gslicer_app_import_layer_json(idx, p, n), jsonStr);
+    },
+    repackage: () => (exp ? exp.gslicer_app_repackage() : -1),
+    applySettingsJson: (jsonStr) => (exp ? callStr((p, n) => exp.gslicer_app_apply_settings_json(p, n), jsonStr) : -1),
+    uiRegister: (schemaJson) => {
+        try {
+            goatPanels = JSON.parse(schemaJson || "[]");
+            renderGoatPanels();
+            return 0;
+        } catch (_) {
+            return -1;
+        }
+    },
+    uiGetValuesJson: () => JSON.stringify(getAllPluginValues()),
+    storeGet: (key) => {
+        try { return localStorage.getItem(`gslicer_goat_kv:${key}`); } catch (_) { return null; }
+    },
+    storeSet: (key, val) => {
+        try { localStorage.setItem(`gslicer_goat_kv:${key}`, val); return 0; } catch (_) { return -1; }
+    },
+    toast: (msg, isError) => showToastMsg(msg, isError),
 };
 
 const env = {
@@ -85,6 +313,7 @@ const env = {
         a.download = str(np, nl); document.body.appendChild(a); a.click(); a.remove(); URL.revokeObjectURL(a.href);
     },
     host_has_proxy: () => (proxyWsUrl ? 1 : 0),
+    host_goat_notify_sliced: (layerCount) => queueMicrotask(() => runGoatLayerHooks(layerCount)),
     host_ws_connect: () => {
         if (!proxyWsUrl) return;
         if (ws && (ws.readyState === 0 || ws.readyState === 1)) return;
@@ -145,16 +374,59 @@ const env = {
     },
 };
 
-async function start() {
+async function loadGslicerWasm() {
     const wasmUrl = `${assetBase}/gslicer.wasm`;
-    let res;
     if (typeof WebAssembly.instantiateStreaming === "function") {
-        try { res = await WebAssembly.instantiateStreaming(fetch(wasmUrl), { env }); }
-        catch (_) { res = await WebAssembly.instantiate(await (await fetch(wasmUrl)).arrayBuffer(), { env }); }
-    } else {
-        res = await WebAssembly.instantiate(await (await fetch(wasmUrl)).arrayBuffer(), { env });
+        try { return await WebAssembly.instantiateStreaming(fetch(wasmUrl), { env }); }
+        catch (_) { return await WebAssembly.instantiate(await (await fetch(wasmUrl)).arrayBuffer(), { env }); }
     }
-    exp = res.instance.exports;
+    return WebAssembly.instantiate(await (await fetch(wasmUrl)).arrayBuffer(), { env });
+}
+
+async function loadMicroPythonWasm() {
+    const mod = await import(`${assetBase}/micropython.mjs`);
+    return mod.loadMicroPython({
+        url: `${assetBase}/micropython.wasm`,
+        stdout: (line) => console.log("[mpy]", line),
+        stderr: (line) => console.error("[mpy]", line),
+    });
+}
+
+function handleModelFile(file) {
+    return file.arrayBuffer().then((ab) => {
+        const bytes = new Uint8Array(ab);
+        if (mp) {
+            try {
+                const g = mp.pyimport("goat");
+                if (g._has_importer(file.name)) {
+                    globalThis.__gslicerGoatHost._pendingFile = bytes;
+                    g._run_importer(file.name);
+                    return;
+                }
+            } catch (err) {
+                showToastMsg(`Plugin loader error: ${err.message || err}`, true);
+                return;
+            }
+        }
+        withBytes(enc.encode(file.name), (np, nl) => withBytes(bytes, (bp, bl) => exp.gslicer_app_load_stl(np, nl, bp, bl)));
+    });
+}
+
+async function start() {
+    const [gsRes, mpInst, plugins] = await Promise.all([
+        loadGslicerWasm(),
+        loadMicroPythonWasm(),
+        seedStarterPlugins(assetBase),
+    ]);
+    exp = gsRes.instance.exports;
+    mp = mpInst;
+    pluginCache = plugins;
+
+    const gsAbi = exp.gslicer_abi_version();
+    const mpAbi = mp.pyimport("goat").abi_version();
+    if (gsAbi !== mpAbi) {
+        throw new Error(`ABI version mismatch: gslicer.wasm=${gsAbi}, micropython.wasm=${mpAbi}`);
+    }
 
     document.addEventListener("click", (e) => {
         const actBtn = e.target.closest("#printer-list button[data-action]");
@@ -169,9 +441,41 @@ async function start() {
     document.addEventListener("change", async (e) => {
         if (e.target?.id === "stl-input") {
             const f = e.target.files?.[0];
-            if (f) { const bytes = new Uint8Array(await f.arrayBuffer()); withBytes(enc.encode(f.name), (np, nl) => withBytes(bytes, (bp, bl) => exp.gslicer_app_load_stl(np, nl, bp, bl))); }
+            if (f) await handleModelFile(f);
+            e.target.value = "";
+        } else if (e.target?.id === "plugin-file-input") {
+            const f = e.target.files?.[0];
+            if (f) {
+                const code = await f.text();
+                const id = f.name.replace(/\.py$/i, "").replace(/[^a-zA-Z0-9_-]/g, "_");
+                await savePlugin({ id, name: f.name, code, enabled: true, values: {}, builtin: false });
+                pluginCache = await listPlugins();
+                renderPluginList();
+                await syncGoatPlugins();
+                showToastMsg(`Installed plugin ${f.name}`);
+            }
             e.target.value = "";
         } else onField(e);
+    });
+    document.getElementById("btn-install-plugin-url")?.addEventListener("click", async () => {
+        const inp = document.getElementById("plugin-url-input");
+        const url = inp?.value.trim();
+        if (!url) return;
+        try {
+            const resp = await fetch(url);
+            if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+            const code = await resp.text();
+            const file = url.split("/").pop() || "plugin.py";
+            const id = file.replace(/\.py$/i, "").replace(/[^a-zA-Z0-9_-]/g, "_");
+            await savePlugin({ id, name: file, code, enabled: true, values: {}, builtin: false, sourceUrl: url });
+            pluginCache = await listPlugins();
+            renderPluginList();
+            await syncGoatPlugins();
+            inp.value = "";
+            showToastMsg(`Installed plugin ${file}`);
+        } catch (err) {
+            showToastMsg(`Install failed: ${err.message}`, true);
+        }
     });
     document.getElementById("add-printer-form").addEventListener("submit", (e) => { e.preventDefault(); exp.gslicer_app_submit_add_printer(); });
 
@@ -183,7 +487,7 @@ async function start() {
     wrap.addEventListener("drop", async (e) => {
         e.preventDefault(); dragDepth = 0; drop.classList.add("hidden");
         const files = Array.from(e.dataTransfer?.files || []), f = files.find((x) => x.name.toLowerCase().endsWith(".stl")) || files[0];
-        if (f) { const bytes = new Uint8Array(await f.arrayBuffer()); withBytes(enc.encode(f.name), (np, nl) => withBytes(bytes, (bp, bl) => exp.gslicer_app_load_stl(np, nl, bp, bl))); }
+        if (f) await handleModelFile(f);
     });
 
     let activePid = null;
@@ -196,9 +500,11 @@ async function start() {
     if (typeof ResizeObserver !== "undefined") new ResizeObserver(() => exp.gslicer_app_resize()).observe(canvas);
 
     exp.gslicer_app_init();
+    renderPluginList();
+    await syncGoatPlugins();
 }
 
 start().catch((err) => {
     const p = document.getElementById("wasm-status"); if (p) { p.textContent = "WASM: Error"; p.className = "pill pill-err"; }
-    const t = document.getElementById("toast-bar"); if (t) { t.textContent = `Failed to load WASM: ${err.message}`; t.className = "toast-bar toast-error"; }
+    showToastMsg(`Failed to load WASM: ${err.message}`, true);
 });

@@ -2,20 +2,20 @@
 
 ## 1. Overview
 
-**GSlicer** is a clean, minimal 3D printer slicer written in **Rust** and compiled to **WebAssembly (`wasm32-unknown-unknown`)** for the browser, paired with **`gslicer-proxy`**, a standalone `#![no_std]` HTTP + WebSocket proxy targeting **ESP32-C6 / FreeRTOS** (with a `host` mode for Linux development and testing).
+**GSlicer** is a clean, minimal 3D printer slicer compiled to two lockstep WebAssembly modules for the browser: **`gslicer.wasm`** (Rust slicing, G-code, drivers, and WebGL) and **`micropython.wasm`** (MicroPython with the compiled-in `goat` module for progressive plugins, texturing, CMYK hooks, and dynamic UI). The standalone ESP32-C6 proxy lives in `../gslicer-proxy`, and the separate webapp/account hosting contract is documented in [docs/WEBAPP_SPEC.md](docs/WEBAPP_SPEC.md).
 
 - **Domain / Brand:** `gslicer.org`
-- **Core Split:** Slicing, STL parsing, G-code generation, and printer driver packaging/protocol state machines all compile to `gslicer.wasm` and run in the browser. `gslicer-proxy` serves the web app and bridges WebSocket control and binary TCP data channels to LAN printers while maintaining shared live printer status for all connected clients.
+- **Core Split:** Slicing, STL parsing, G-code generation, and printer driver packaging/protocol state machines compile to `gslicer.wasm`; progressive UI, custom loaders, per-layer texturing/CMYK scripts, and remote API hooks run in `micropython.wasm` via `import goat`. `../gslicer-proxy` bridges WebSocket control and binary TCP/USB data channels to LAN printers.
 - **Initial Printer Targets:** RepRapFirmware DIY printers and FlashForge Adventurer 3 Lite (TCP port 8899, `.gx` format).
 
 ---
 
 ## 2. Tech Stack & Toolchain
 
-- **Language:** Rust (edition 2021)
-- **Browser Slicer, Frontend & 3D Viewport:** `crates/gslicer-wasm` (`app`, `viewport`, `host`) compiled directly to `wasm32-unknown-unknown` (`--release`, zero `wasm-bindgen` CLI required) via a linear-memory `extern "C"` ABI, paired with a minimal JS syscall bootstrapper (`web/boot.js`, `web/index.html`, `web/style.css`).
-- **Printer Proxy (`gslicer-proxy/`):** Standalone `#![no_std]` + `alloc` Cargo project targeting `riscv32imac-unknown-none-elf` (ESP32-C6 + FreeRTOS C FFI / LwIP / `esp-hal`), serving flash-embedded gzipped static web assets alongside a `host` feature using `std::net` over the exact same `no_std` HTTP, RFC 6455 WebSocket, and printer state hub modules.
-- **Testing:** `cargo test --workspace --offline` (Rust doctests + unit + integration tests) and `cd gslicer-proxy && cargo test --features host --offline`.
+- **Language:** Rust (edition 2021) + MicroPython C/Python (`mpy-goat/`)
+- **Browser Slicer, Frontend & 3D Viewport:** `crates/gslicer-wasm` (`app`, `viewport`, `host`) compiled directly to `wasm32-unknown-unknown` (`--release`, zero `wasm-bindgen` CLI required) via a linear-memory `extern "C"` ABI, paired with `web/boot.js`, `web/index.html`, and `web/style.css`.
+- **MicroPython + `goat` (`mpy-goat/`):** Native MicroPython `USER_C_MODULES` (`modgoat.c`) + frozen `goat.py` compiled via Emscripten to `web/micropython.wasm` + `web/micropython.mjs`, loaded in parallel with `gslicer.wasm` under a lockstep `ABI_VERSION`.
+- **Testing:** `cargo test --workspace --offline` (Rust doctests + unit + integration tests) and `./scripts/build-web.sh`.
 
 ---
 
@@ -23,10 +23,10 @@
 
 - `crates/gslicer-core`: Geometry (`Vec2`, `Vec3`, `Bounds3`, `Triangle`, `Mesh`, `CameraState`), binary/ASCII `StlParser`, `PrinterProfile` & `SliceSettings`, Z-binned `Slicer` & `SliceJob`, `GCodeEmitter`, and sans-I/O `PrinterDriver` / `DriverAction` contracts.
 - `crates/gslicer-drivers`: Built-in printer drivers compiled to both native and WASM (`RepRapDriver`, `FlashForgeDriver`, `.gx` + 80x60 BMP encoder, CRC32 packet builder, and sans-I/O `FlashForgeSession` state machine).
-- `crates/gslicer-wasm`: `cdylib` + `rlib` WASM bridge and pure-Rust browser frontend (`app`, `viewport`, `host`) exposing STL loading, incremental slicing, WebGL viewport state, job packaging, and driver protocol sessions.
-- `crates/gslicer-cli`: Native headless CLI (`--list-drivers`, `--slice`).
-- `gslicer-proxy/`: Standalone `no_std` webserver, WebSocket data-channel proxy, and multi-client printer status hub (`assets`, `http`, `ws`, `state`, `transport`, `freertos`, `esp32c6`, `host_server`).
-- `web/`: Minimal WebAssembly/WebGL bootstrapper (`boot.js`), HTML shell, and stylesheet embedded into `gslicer-proxy` flash.
+- `crates/gslicer-wasm`: `cdylib` + `rlib` WASM bridge and pure-Rust browser frontend (`app`, `viewport`, `host`) exposing STL/triangle loading, incremental slicing, batch layer hooks, WebGL viewport state, job packaging, and driver protocol sessions.
+- `mpy-goat/`: Native MicroPython C module + frozen `goat.py` SDK compiled into `micropython.wasm`.
+- `web/`: Parallel WASM loader (`boot.js`), `IndexedDB` plugin store (`plugin_store.js`), starter plugins (`plugins/*.py`), HTML shell, and stylesheet.
+- `docs/WEBAPP_SPEC.md`: Contract for the separate remote webapp & user-account storage service.
 
 ---
 

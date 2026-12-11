@@ -34,6 +34,7 @@ pub trait FrontendHost {
     fn has_proxy(&self) -> bool {
         true
     }
+    fn goat_notify_sliced(&mut self, _layer_count: usize) {}
     fn ws_send_text(&mut self, text: &str) -> bool;
     fn ws_send_binary(&mut self, bytes: &[u8]) -> bool;
     fn ws_buffered_amount(&mut self) -> u32;
@@ -130,6 +131,7 @@ mod ffi {
         );
         pub fn host_ws_connect();
         pub fn host_has_proxy() -> i32;
+        pub fn host_goat_notify_sliced(layer_count: usize);
         pub fn host_ws_send_text(ptr: *const u8, len: usize) -> i32;
         pub fn host_ws_send_binary(ptr: *const u8, len: usize) -> i32;
         pub fn host_ws_buffered_amount() -> u32;
@@ -279,6 +281,10 @@ impl FrontendHost for WasmHost {
 
     fn has_proxy(&self) -> bool {
         unsafe { ffi::host_has_proxy() != 0 }
+    }
+
+    fn goat_notify_sliced(&mut self, layer_count: usize) {
+        unsafe { ffi::host_goat_notify_sliced(layer_count) }
     }
 
     fn ws_send_text(&mut self, text: &str) -> bool {

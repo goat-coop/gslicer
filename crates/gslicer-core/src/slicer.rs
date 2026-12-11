@@ -138,9 +138,11 @@ pub enum MoveKind {
 /// assert_eq!(tp.tool, 0);
 ///
 /// let fast = ToolpathSegment::with_speed(Vec2::new(0.0, 0.0), Vec2::new(5.0, 0.0), MoveKind::Perimeter, 35.0)
-///     .with_tool(1);
+///     .with_tool(1)
+///     .with_cmyk_mix([0.5, 0.25, 0.25, 0.0]);
 /// assert_eq!(fast.speed_override, Some(35.0));
 /// assert_eq!(fast.tool, 1);
+/// assert_eq!(fast.cmyk_mix, Some([0.5, 0.25, 0.25, 0.0]));
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct ToolpathSegment {
@@ -149,6 +151,7 @@ pub struct ToolpathSegment {
     pub kind: MoveKind,
     pub speed_override: Option<f64>,
     pub tool: u8,
+    pub cmyk_mix: Option<[f64; 4]>,
 }
 
 impl ToolpathSegment {
@@ -160,6 +163,7 @@ impl ToolpathSegment {
             kind,
             speed_override: None,
             tool: 0,
+            cmyk_mix: None,
         }
     }
 
@@ -171,12 +175,19 @@ impl ToolpathSegment {
             kind,
             speed_override: Some(speed_mm_s),
             tool: 0,
+            cmyk_mix: None,
         }
     }
 
     /// Assigns an extruder tool index (`0` = primary/right, `1` = secondary/left).
     pub fn with_tool(mut self, tool: u8) -> Self {
         self.tool = tool;
+        self
+    }
+
+    /// Assigns an optional per-segment CMYK filament mixing ratio `[C, M, Y, K]`.
+    pub fn with_cmyk_mix(mut self, mix: [f64; 4]) -> Self {
+        self.cmyk_mix = Some(mix);
         self
     }
 }
@@ -265,20 +276,27 @@ impl SliceLayer {
             if !include_travel && tp.kind == MoveKind::Travel {
                 continue;
             }
-            let (r, g, b) = match (tp.kind, tp.tool) {
-                (MoveKind::Travel, _) => (0.45f32, 0.45f32, 0.55f32),
-                (MoveKind::PrimeTower, _) => (0.72f32, 0.45f32, 0.98f32),
-                (MoveKind::Skirt, 0) => (0.98f32, 0.80f32, 0.15f32),
-                (MoveKind::Perimeter, 0) => (1.0f32, 0.55f32, 0.1f32),
-                (MoveKind::OuterPerimeter, 0) => (1.0f32, 0.48f32, 0.08f32),
-                (MoveKind::Infill, 0) => (0.2f32, 0.85f32, 0.95f32),
-                (MoveKind::SolidInfill, 0) => (0.96f32, 0.45f32, 0.71f32),
-                (MoveKind::Support, 0) => (0.35f32, 0.92f32, 0.45f32),
-                (MoveKind::Skirt, _) => (0.95f32, 0.62f32, 0.20f32),
-                (MoveKind::Perimeter | MoveKind::OuterPerimeter, _) => (0.25f32, 0.68f32, 1.0f32),
-                (MoveKind::Infill, _) => (0.15f32, 0.72f32, 0.78f32),
-                (MoveKind::SolidInfill, _) => (0.58f32, 0.48f32, 1.0f32),
-                (MoveKind::Support, _) => (0.18f32, 0.88f32, 0.72f32),
+            let (r, g, b) = if tp.kind != MoveKind::Travel {
+                if let Some([c, m, y, k]) = tp.cmyk_mix {
+                    let sum = c + m + y + k;
+                    if sum > 1.0e-6 {
+                        let c = (c / sum).clamp(0.0, 1.0);
+                        let m = (m / sum).clamp(0.0, 1.0);
+                        let y = (y / sum).clamp(0.0, 1.0);
+                        let k = (k / sum).clamp(0.0, 1.0);
+                        (
+                            ((1.0 - c) * (1.0 - k)) as f32,
+                            ((1.0 - m) * (1.0 - k)) as f32,
+                            ((1.0 - y) * (1.0 - k)) as f32,
+                        )
+                    } else {
+                        move_kind_rgb(tp.kind, tp.tool)
+                    }
+                } else {
+                    move_kind_rgb(tp.kind, tp.tool)
+                }
+            } else {
+                move_kind_rgb(tp.kind, tp.tool)
             };
             buf.push(tp.start.x as f32);
             buf.push(tp.start.y as f32);
@@ -293,6 +311,24 @@ impl SliceLayer {
             buf.push(g);
             buf.push(b);
         }
+    }
+}
+
+fn move_kind_rgb(kind: MoveKind, tool: u8) -> (f32, f32, f32) {
+    match (kind, tool) {
+        (MoveKind::Travel, _) => (0.45f32, 0.45f32, 0.55f32),
+        (MoveKind::PrimeTower, _) => (0.72f32, 0.45f32, 0.98f32),
+        (MoveKind::Skirt, 0) => (0.98f32, 0.80f32, 0.15f32),
+        (MoveKind::Perimeter, 0) => (1.0f32, 0.55f32, 0.1f32),
+        (MoveKind::OuterPerimeter, 0) => (1.0f32, 0.48f32, 0.08f32),
+        (MoveKind::Infill, 0) => (0.2f32, 0.85f32, 0.95f32),
+        (MoveKind::SolidInfill, 0) => (0.96f32, 0.45f32, 0.71f32),
+        (MoveKind::Support, 0) => (0.35f32, 0.92f32, 0.45f32),
+        (MoveKind::Skirt, _) => (0.95f32, 0.62f32, 0.20f32),
+        (MoveKind::Perimeter | MoveKind::OuterPerimeter, _) => (0.25f32, 0.68f32, 1.0f32),
+        (MoveKind::Infill, _) => (0.15f32, 0.72f32, 0.78f32),
+        (MoveKind::SolidInfill, _) => (0.58f32, 0.48f32, 1.0f32),
+        (MoveKind::Support, _) => (0.18f32, 0.88f32, 0.72f32),
     }
 }
 

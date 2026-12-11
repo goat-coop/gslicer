@@ -4,9 +4,7 @@ members = [
     "crates/gslicer-core",
     "crates/gslicer-drivers",
     "crates/gslicer-wasm",
-    "crates/gslicer-cli",
 ]
-exclude = ["gslicer-proxy"]
 
 [workspace.package]
 version = "1.0.0"

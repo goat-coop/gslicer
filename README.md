@@ -1,16 +1,16 @@
 # GSlicer
 
-GSlicer slices STL files in your browser and exports print jobs locally. The same Rust slicing engine runs in the command-line tool. The optional GSlicer proxy connects the browser to a LAN printer for drivers with network support.
+GSlicer slices STL and scripted models in your browser using two lockstep WebAssembly modules (`gslicer.wasm` and `micropython.wasm` with the built-in `goat` module) and exports print jobs locally. The standalone `gslicer-proxy` (in `../gslicer-proxy`) connects the browser to LAN printers over WebSocket, and the remote webapp/account service contract is defined in [docs/WEBAPP_SPEC.md](docs/WEBAPP_SPEC.md).
 
 **More than 500 printer models and configurations are expected to work with GSlicer’s single-tool file export.** The directory maps 540 named entries to 462 selectable export profiles. For example, an Anycubic Kobra 3 Combo uses the Kobra 3 profile when printing from a single spool. Hardware verification is ongoing.
 
 ## Find your printer
 
-Look up the printer alphabetically and use its **Profile ID** in the CLI. In the browser, select the model associated with that profile. For example, the FlashForge Adventurer 3 Lite has its own profile, while the Adventurer 3 Pro uses the Adventurer 3 Series profile.
+Look up the printer alphabetically and select the model associated with its **Profile ID** in the browser. For example, the FlashForge Adventurer 3 Lite has its own profile, while the Adventurer 3 Pro uses the Adventurer 3 Series profile.
 
 ```sh
-cargo run --offline -p gslicer-cli -- --list-drivers
-cargo run --offline -p gslicer-cli -- --slice part.stl --printer flashforge-adventurer-3-series -o part.gx
+./scripts/build-web.sh
+cargo test --workspace --offline
 ```
 
 Each row identifies the driver implementation and profile to select. **Registry** means GSlicer lists the model or its series directly. **Shared** links to the evidence for using another model’s settings. The count includes named hardware revisions, controller configurations, fitted toolheads and manufacturer-sold printer combos. Each series is represented by its member printers. Cosmetic editions, consumable bundles and alternate nozzle diameters alone add no entries.

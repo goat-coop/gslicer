@@ -2848,3 +2848,44 @@ fn fuzzy_skin_subdivides_and_perturbs_outer_perimeter_only() {
         assert!(seg.start.y >= -0.36 && seg.start.y <= 12.36);
     }
 }
+
+#[test]
+fn per_segment_cmyk_mix_emits_changes_and_colors_viewport() {
+    let mut layer = SliceLayer::new(0, 0.2, 0.2);
+    // Pure cyan mix, repeated on second segment (should emit once), then magenta on third.
+    layer.toolpaths.push(
+        ToolpathSegment::new(Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0), MoveKind::OuterPerimeter)
+            .with_cmyk_mix([1.0, 0.0, 0.0, 0.0]),
+    );
+    layer.toolpaths.push(
+        ToolpathSegment::new(Vec2::new(10.0, 0.0), Vec2::new(20.0, 0.0), MoveKind::OuterPerimeter)
+            .with_cmyk_mix([1.0, 0.0, 0.0, 0.0]),
+    );
+    layer.toolpaths.push(
+        ToolpathSegment::new(Vec2::new(20.0, 0.0), Vec2::new(30.0, 0.0), MoveKind::OuterPerimeter)
+            .with_cmyk_mix([0.0, 1.0, 0.0, 0.0]),
+    );
+
+    let mut reprap = PrinterProfile::default();
+    reprap.dialect = "reprap".into();
+    let mut settings = SliceSettings::default();
+    settings.purge_line = false;
+
+    let gcode_reprap = GCodeEmitter::emit(&[layer.clone()], &reprap, &settings);
+    assert_eq!(gcode_reprap.matches("M567 P0 E1.000:0.000:0.000:0.000").count(), 1);
+    assert_eq!(gcode_reprap.matches("M567 P0 E0.000:1.000:0.000:0.000").count(), 1);
+
+    let mut marlin = PrinterProfile::default();
+    marlin.dialect = "marlin".into();
+    let gcode_marlin = GCodeEmitter::emit(&[layer.clone()], &marlin, &settings);
+    assert_eq!(gcode_marlin.matches("M164 S0").count(), 2);
+    assert!(gcode_marlin.contains("M163 S0 P1.000"));
+    assert!(gcode_marlin.contains("M163 S1 P1.000"));
+
+    // Verify viewport line buffer renders CMYK -> RGB (cyan = (0, 1, 1), magenta = (1, 0, 1)).
+    let mut floats = Vec::new();
+    layer.append_to_line_buffer_filtered(&mut floats, false);
+    assert_eq!(floats.len(), 36);
+    assert!((floats[3] - 0.0).abs() < 1e-5 && (floats[4] - 1.0).abs() < 1e-5 && (floats[5] - 1.0).abs() < 1e-5);
+    assert!((floats[27] - 1.0).abs() < 1e-5 && (floats[28] - 0.0).abs() < 1e-5 && (floats[29] - 1.0).abs() < 1e-5);
+}

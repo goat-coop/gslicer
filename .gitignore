@@ -1,6 +1,7 @@
 /target
-/gslicer-proxy/target
 /web/gslicer.wasm
+/web/micropython.wasm
+/web/micropython.mjs
 *.swp
 *~
 .DS_Store
