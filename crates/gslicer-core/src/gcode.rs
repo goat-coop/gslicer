@@ -291,6 +291,9 @@ impl GCodeEmitter {
     ///
     /// // Verify exact model filament accounting, FlashPrint-style G92 E0 resets, wipe-on-retract, optional G4 pauses, flow scaling, and non-negative M82 E.
     /// settings.purge_line = false;
+    /// let coast_gcode = GCodeEmitter::emit(&[layer.clone()], &profile, &settings);
+    /// assert!(coast_gcode.contains("G1 X20.000 Y10.000\n"));
+    /// settings.coast_distance = 0.0;
     /// let no_purge = GCodeEmitter::emit(&[layer.clone()], &profile, &settings);
     /// assert!(!no_purge.contains(";PURGE_LINE"));
     /// let e10 = 10.0 * settings.extrusion_per_mm(0.2, profile.filament_diameter);
@@ -534,6 +537,11 @@ impl GCodeEmitter {
         };
         let min_retract_travel = settings.retract_min_travel.max(0.0);
         let min_retract_extrusion = settings.retract_min_extrusion.max(0.0);
+        let coast_distance = if settings.coast_distance.is_finite() && settings.coast_distance > 0.0 {
+            settings.coast_distance
+        } else {
+            0.0
+        };
         let min_e_step = profile.min_extrusion_step.max(0.0);
         let raft_offset = if settings.adhesion_type == AdhesionType::Raft {
             settings.raft_layers
@@ -660,6 +668,8 @@ impl GCodeEmitter {
             let layer_travel_f = (layer_travel_v * 60.0).round() as i32;
             let mut last_f: Option<i32> = Some(1200);
             let e_per_mm = settings.extrusion_per_mm(layer.height, profile.filament_diameter) * flow;
+            let extrude_dist =
+                plan_layer_coasting(&layer.toolpaths, coast_distance, min_retract_travel);
 
             for (tp_idx, s) in layer.toolpaths.iter().enumerate() {
                 if s.kind == MoveKind::Travel {
@@ -826,26 +836,53 @@ impl GCodeEmitter {
                         tool_retracted[active_tool as usize] = false;
                         tool_retract_amt[active_tool as usize] = 0.0;
                     }
-                    if s.start.distance_to(s.end) > 1.0e-6 {
+                    let seg_len = s.start.distance_to(s.end);
+                    if seg_len > 1.0e-6 {
                         let seg_f = match s.speed_override {
                             Some(v) if v > 0.0 => (v * 60.0).round() as i32,
                             _ if s.kind == MoveKind::OuterPerimeter => layer_outer_f,
                             _ => layer_print_f,
                         };
-                        emit_extrude_move(
-                            &mut out,
-                            s.start,
-                            s.end,
-                            e_per_mm,
-                            seg_f,
-                            profile.relative_extrusion,
-                            is_flashforge,
-                            min_e_step,
-                            &mut e_pos,
-                            &mut e_residual,
-                            &mut e_since_retract,
-                            &mut last_f,
-                        );
+                        let ext_d = extrude_dist[tp_idx];
+                        if ext_d >= seg_len - 1.0e-6 {
+                            emit_extrude_move(
+                                &mut out,
+                                s.start,
+                                s.end,
+                                e_per_mm,
+                                seg_f,
+                                profile.relative_extrusion,
+                                is_flashforge,
+                                min_e_step,
+                                &mut e_pos,
+                                &mut e_residual,
+                                &mut e_since_retract,
+                                &mut last_f,
+                            );
+                        } else if ext_d <= 1.0e-6 {
+                            emit_travel(&mut out, s.end, seg_f, "G1", is_flashforge, &mut last_f);
+                        } else {
+                            let t = ext_d / seg_len;
+                            let split_pt = Vec2::new(
+                                s.start.x + (s.end.x - s.start.x) * t,
+                                s.start.y + (s.end.y - s.start.y) * t,
+                            );
+                            emit_extrude_move(
+                                &mut out,
+                                s.start,
+                                split_pt,
+                                e_per_mm,
+                                seg_f,
+                                profile.relative_extrusion,
+                                is_flashforge,
+                                min_e_step,
+                                &mut e_pos,
+                                &mut e_residual,
+                                &mut e_since_retract,
+                                &mut last_f,
+                            );
+                            emit_travel(&mut out, s.end, seg_f, "G1", is_flashforge, &mut last_f);
+                        }
                         cur_x = s.end.x;
                         cur_y = s.end.y;
                         prev_extrude_start = Some(s.start);
@@ -1185,4 +1222,81 @@ fn emit_m82_retract(
     }
     *e_pos -= retract_len;
     emit_retract(out, *e_pos, retract_f, is_flashforge, last_f);
+}
+
+/// Computes the extruded length for each toolpath segment in a layer, trimming `coast_distance`
+/// off the end of contiguous extrusion runs that precede a travel (`>= min_retract_travel`),
+/// tool change, or layer boundary.
+fn plan_layer_coasting(
+    toolpaths: &[crate::ToolpathSegment],
+    coast_distance: f64,
+    min_retract_travel: f64,
+) -> Vec<f64> {
+    let mut extrude_dist: Vec<f64> = toolpaths
+        .iter()
+        .map(|s| s.start.distance_to(s.end))
+        .collect();
+    if coast_distance <= 1.0e-6 || toolpaths.is_empty() {
+        return extrude_dist;
+    }
+
+    let mut i = 0;
+    while i < toolpaths.len() {
+        if toolpaths[i].kind == MoveKind::Travel {
+            i += 1;
+            continue;
+        }
+        let run_start = i;
+        let run_tool = toolpaths[i].tool.min(7);
+        let mut run_len = extrude_dist[i];
+        let mut end_pt = toolpaths[i].end;
+        let mut j = i + 1;
+        while j < toolpaths.len() {
+            let next = &toolpaths[j];
+            if next.kind == MoveKind::Travel
+                || next.tool.min(7) != run_tool
+                || !end_pt.approx_eq(next.start, 1.0e-4)
+            {
+                break;
+            }
+            run_len += extrude_dist[j];
+            end_pt = next.end;
+            j += 1;
+        }
+
+        let should_coast = if j == toolpaths.len() {
+            true
+        } else if toolpaths[j].kind == MoveKind::Travel {
+            let mut d = 0.0;
+            let mut k = j;
+            while k < toolpaths.len() && toolpaths[k].kind == MoveKind::Travel {
+                d += extrude_dist[k];
+                k += 1;
+            }
+            k == toolpaths.len() || d >= min_retract_travel
+        } else if toolpaths[j].tool.min(7) != run_tool {
+            true
+        } else {
+            end_pt.distance_to(toolpaths[j].start) >= min_retract_travel
+        };
+
+        if should_coast && run_len > coast_distance {
+            let mut rem = coast_distance;
+            for idx in (run_start..j).rev() {
+                let seg_len = extrude_dist[idx];
+                if seg_len <= rem {
+                    extrude_dist[idx] = 0.0;
+                    rem -= seg_len;
+                    if rem <= 1.0e-6 {
+                        break;
+                    }
+                } else {
+                    extrude_dist[idx] = seg_len - rem;
+                    break;
+                }
+            }
+        }
+        i = j;
+    }
+    extrude_dist
 }

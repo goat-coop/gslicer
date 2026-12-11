@@ -541,6 +541,8 @@ impl PrinterProfile {
 /// assert!((s.min_layer_time_sec - 8.0).abs() < 1.0e-9);
 /// assert!((s.retract_min_travel - 1.5).abs() < 1.0e-9);
 /// assert!((s.retract_min_extrusion - 0.25).abs() < 1.0e-9);
+/// assert!((s.coast_distance - 1.0).abs() < 1.0e-9);
+/// assert!(!s.combing);
 /// assert!((s.z_hop - 0.35).abs() < 1.0e-9);
 /// assert_eq!(s.exhaust_fan_speed, 0);
 /// assert_eq!(s.fan_speed_percent, 50);
@@ -579,6 +581,10 @@ fn default_tool_change_retract() -> f64 {
     6.0
 }
 
+fn default_coast_distance() -> f64 {
+    1.0
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SliceSettings {
@@ -606,8 +612,11 @@ pub struct SliceSettings {
     pub retract_resume_dwell_ms: u32,
     pub retract_min_travel: f64,
     pub retract_min_extrusion: f64,
+    /// Distance (mm) before a travel or layer-end boundary where extrusion stops so residual nozzle pressure finishes the line.
+    #[serde(default = "default_coast_distance")]
+    pub coast_distance: f64,
     pub z_hop: f64,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub combing: bool,
     #[serde(default)]
     pub cmyk_mix: Option<[f64; 4]>,
@@ -667,8 +676,9 @@ impl Default for SliceSettings {
             retract_resume_dwell_ms: 0,
             retract_min_travel: 1.5,
             retract_min_extrusion: 0.25,
+            coast_distance: 1.0,
             z_hop: 0.35,
-            combing: true,
+            combing: false,
             cmyk_mix: None,
             purge_line: true,
             adhesion_type: AdhesionType::Skirt,
@@ -730,6 +740,9 @@ impl SliceSettings {
     /// s.retract_min_extrusion = -0.1;
     /// assert!(!s.validate());
     /// s.retract_min_extrusion = 0.25;
+    /// s.coast_distance = -0.1;
+    /// assert!(!s.validate());
+    /// s.coast_distance = 1.0;
     /// s.min_bed_contact_area = -1.0;
     /// assert!(!s.validate());
     /// s.min_bed_contact_area = 64.0;
@@ -818,6 +831,9 @@ impl SliceSettings {
             || self.retract_pause_ms > 5000
             || self.retract_resume_dwell_ms > 5000
             || !self.retract_min_travel.is_finite()
+            || !self.coast_distance.is_finite()
+            || self.coast_distance < 0.0
+            || self.coast_distance > 10.0
             || self.retract_min_travel < 0.0
             || !self.retract_min_extrusion.is_finite()
             || self.retract_min_extrusion < 0.0

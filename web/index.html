@@ -221,9 +221,13 @@
                             <span>Retract Speed (mm/s)</span>
                             <input id="set-retract-speed" type="number" step="5" min="5" max="100" value="25" title="25-30 mm/s recommended for Adventurer 3 (M203 E30 hardware limit)">
                         </label>
+                        <label class="setting-field">
+                            <span>Coast (mm)</span>
+                            <input id="set-coast-distance" type="number" step="0.1" min="0" max="5" value="1.0" title="Stop extrusion this far before travel moves to use up residual stringing">
+                        </label>
                         <label class="setting-field setting-check">
                             <span>Combing</span>
-                            <input id="set-combing" type="checkbox" checked title="Route travel moves inside printed walls instead of crossing open air">
+                            <input id="set-combing" type="checkbox" title="Route travel moves inside printed walls instead of crossing open air">
                         </label>
                     </div>
                 </div>

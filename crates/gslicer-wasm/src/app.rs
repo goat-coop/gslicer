@@ -261,7 +261,7 @@ impl FrontendApp {
             add_form_open: false,
             show_mesh_pref: true,
             show_travel_pref: false,
-            combing_pref: true,
+            combing_pref: false,
             selected_retract_length: 0.8,
             selected_outer_perimeter_speed: 22.0,
             selected_exhaust_fan_speed: 0,
@@ -2181,6 +2181,7 @@ impl FrontendApp {
             retract_resume_dwell_ms: 0,
             retract_min_travel: 1.5,
             retract_min_extrusion: 0.25,
+            coast_distance: parse_f64(&host.dom_get_value("set-coast-distance"), 1.0).clamp(0.0, 5.0),
             z_hop,
             combing: self.combing_pref,
             cmyk_mix,
@@ -2815,6 +2816,7 @@ mod tests {
         assert_eq!(settings.support_tool, Some(5));
         let mix = settings.cmyk_mix.expect("CMYK mix should be populated");
         assert!((mix[0] - 1.0).abs() < 1.0e-6);
-        assert!(settings.combing);
+        assert!(!settings.combing);
+        assert!((settings.coast_distance - 1.0).abs() < 1.0e-6);
     }
 }

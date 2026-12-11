@@ -1734,7 +1734,7 @@ fn retract_resume_dwell_emits_g4_after_deretract() {
         "Expected G4 P200 right after retract:\n{with_dwell}"
     );
     assert!(
-        with_dwell.contains("G1 E2.0000 F1500\nG92 E0\nG4 P250\nG1 X50.000"),
+        with_dwell.contains("G1 E2.0000 F1500\nG92 E0\nG4 P250\nG1 X49.000"),
         "Expected G4 P250 right after de-retract G92 E0 and before resuming extrusion:\n{with_dwell}"
     );
 }
@@ -2710,4 +2710,81 @@ fn combing_routes_u_channel_travel_inside_wall_and_cmyk_emits_mix() {
     let g_marlin = GCodeEmitter::emit(&layers, &marlin, &mix_settings);
     assert!(g_marlin.contains("M163 S0 P"), "Missing Marlin M163 mix command");
     assert!(g_marlin.contains("M164 S0"), "Missing Marlin M164 commit command");
+}
+
+#[test]
+fn coasting_stops_extrusion_before_travel_and_layer_end() {
+    let mut layer = SliceLayer::new(0, 0.2, 0.2);
+    // Multi-segment contiguous run: (0,0) -> (9.4,0) -> (10,0), where last 1.0mm spans both segments.
+    layer.toolpaths.push(ToolpathSegment::new(
+        Vec2::new(0.0, 0.0),
+        Vec2::new(9.4, 0.0),
+        MoveKind::Perimeter,
+    ));
+    layer.toolpaths.push(ToolpathSegment::new(
+        Vec2::new(9.4, 0.0),
+        Vec2::new(10.0, 0.0),
+        MoveKind::Perimeter,
+    ));
+    // Long travel (> 1.5mm) triggers coasting at the end of the first run.
+    layer.toolpaths.push(ToolpathSegment::new(
+        Vec2::new(10.0, 0.0),
+        Vec2::new(20.0, 0.0),
+        MoveKind::Travel,
+    ));
+    // Short run (<= 1.0mm) should not be wiped out by coasting.
+    layer.toolpaths.push(ToolpathSegment::new(
+        Vec2::new(20.0, 0.0),
+        Vec2::new(20.8, 0.0),
+        MoveKind::Perimeter,
+    ));
+    // Short travel (< 1.5mm) should not trigger coasting, followed by a 5mm run ending at layer end.
+    layer.toolpaths.push(ToolpathSegment::new(
+        Vec2::new(20.8, 0.0),
+        Vec2::new(21.2, 0.0),
+        MoveKind::Travel,
+    ));
+    layer.toolpaths.push(ToolpathSegment::new(
+        Vec2::new(21.2, 0.0),
+        Vec2::new(26.2, 0.0),
+        MoveKind::Perimeter,
+    ));
+
+    let mut profile = PrinterProfile::default();
+    profile.relative_extrusion = true;
+    let mut settings = SliceSettings::default();
+    settings.purge_line = false;
+    assert!(!settings.combing);
+    assert!((settings.coast_distance - 1.0).abs() < 1.0e-9);
+
+    let gcode = GCodeEmitter::emit(&[layer.clone()], &profile, &settings);
+    // First run: extrudes 0..9.0mm, then coasts 9.0..9.4mm and 9.4..10.0mm without E.
+    assert!(
+        gcode.contains("G1 X9.000 Y0.000 E"),
+        "Expected extrusion to stop at X9.000 (1mm before X10.000):\n{gcode}"
+    );
+    assert!(
+        gcode.contains("G1 X9.400 Y0.000\nG1 X10.000 Y0.000\n"),
+        "Expected non-extruding coast moves from X9.000 -> X9.400 -> X10.000:\n{gcode}"
+    );
+    // Short 0.8mm run: still extrudes to X20.800.
+    assert!(
+        gcode.contains("G1 X20.800 Y0.000 E"),
+        "Expected short 0.8mm run not to coast away all extrusion:\n{gcode}"
+    );
+    // Final run ending at layer end: extrudes to X25.200, then coasts to X26.200.
+    assert!(
+        gcode.contains("G1 X25.200 Y0.000 E"),
+        "Expected extrusion to stop at X25.200 (1mm before layer end):\n{gcode}"
+    );
+    assert!(
+        gcode.contains("G1 X26.200 Y0.000\n"),
+        "Expected non-extruding coast move to X26.200:\n{gcode}"
+    );
+
+    // Disabling coast_distance emits full extrusion to X10.000 and X26.200.
+    settings.coast_distance = 0.0;
+    let no_coast = GCodeEmitter::emit(&[layer], &profile, &settings);
+    assert!(no_coast.contains("G1 X10.000 Y0.000 E"));
+    assert!(no_coast.contains("G1 X26.200 Y0.000 E"));
 }
