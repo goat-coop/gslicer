@@ -15,8 +15,8 @@
 
         <div class="toolbar">
             <label class="btn btn-secondary file-btn">
-                <span>Open STL</span>
-                <input id="stl-input" type="file" accept=".stl,.STL" hidden>
+                <span>Open Model</span>
+                <input id="stl-input" type="file" accept=".stl,.STL,.obj,.OBJ" hidden>
             </label>
             <button id="btn-demo-cube" class="btn btn-secondary" type="button">Demo Cube</button>
             <button id="btn-calib-test" class="btn btn-secondary" type="button" title="Generate a fast 4-layer speed, micro-extrusion, retraction &amp; raft-gap test print">Calib Test</button>
@@ -407,6 +407,7 @@
                             <span>Install .py</span>
                             <input id="plugin-file-input" type="file" accept=".py" hidden>
                         </label>
+                        <a class="btn btn-sm btn-secondary" href="/goat-guide.md" target="_blank" rel="noopener">Scripting Guide</a>
                         <div class="plugin-url-row">
                             <input id="plugin-url-input" type="url" placeholder="https://.../plugin.py">
                             <button id="btn-install-plugin-url" class="btn btn-sm btn-primary" type="button">Install URL</button>

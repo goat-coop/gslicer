@@ -3,6 +3,11 @@ const STORE_NAME = "plugins";
 const FALLBACK_KEY = "gslicer_goat_plugins_v1";
 
 export const STARTER_PLUGINS = [
+    { id: "painted_fur", name: "Painted Fur", file: "painted_fur.py", enabled: false },
+    { id: "doll_hair", name: "Doll Hair Painter", file: "doll_hair.py", enabled: false },
+    { id: "meshy_ai", name: "Meshy AI & .OBJ Loader", file: "meshy_ai.py", enabled: false },
+    { id: "multi_filament", name: "Multi-Filament Controller", file: "multi_filament.py", enabled: false },
+    { id: "parametric_cad", name: "Parametric CAD", file: "parametric_cad.py", enabled: false },
     { id: "fuzzy_waves", name: "Fuzzy Waves", file: "fuzzy_waves.py", enabled: false },
     { id: "cmyk_gradient", name: "CMYK Z-Gradient", file: "cmyk_gradient.py", enabled: false },
     { id: "stl_loader", name: "Python STL Loader", file: "stl_loader.py", enabled: false },

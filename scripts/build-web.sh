@@ -37,6 +37,8 @@ cp "${REPO_ROOT}/assets/goat.svg" "${STAGE_DIR}/assets/goat.svg"
 cp "${WASM_DST}" "${STAGE_DIR}/gslicer.wasm"
 cp "${REPO_ROOT}/web/micropython.mjs" "${STAGE_DIR}/micropython.mjs"
 cp "${REPO_ROOT}/web/micropython.wasm" "${STAGE_DIR}/micropython.wasm"
+cp "${REPO_ROOT}/docs/GOAT_SCRIPTING_GUIDE.md" "${STAGE_DIR}/goat-guide.md"
+cp "${REPO_ROOT}/docs/GOAT_SCRIPTING_GUIDE.md" "${STAGE_DIR}/llms.txt"
 if compgen -G "${REPO_ROOT}/web/plugins/*.py" >/dev/null; then
     cp "${REPO_ROOT}"/web/plugins/*.py "${STAGE_DIR}/plugins/"
 fi
@@ -56,7 +58,7 @@ tar -czf "${TARBALL_PATH}" -C "${STAGE_DIR}" .
 TOTAL_RAW=0
 TOTAL_GZ=0
 echo "Staged web bundle in ${STAGE_DIR}:"
-for rel in index.html style.css boot.js plugin_store.js manifest.json assets/goat.svg gslicer.wasm micropython.mjs micropython.wasm; do
+for rel in index.html style.css boot.js plugin_store.js manifest.json goat-guide.md llms.txt assets/goat.svg gslicer.wasm micropython.mjs micropython.wasm; do
     f="${STAGE_DIR}/${rel}"
     raw=$(wc -c < "${f}" | tr -d ' ')
     gz=$(gzip -9 -n -c "${f}" | wc -c | tr -d ' ')

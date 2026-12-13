@@ -155,6 +155,9 @@ function renderGoatPanels() {
                     } else if (c.type === "file") {
                         input.type = "file";
                         input.accept = c.accept || "*/*";
+                    } else {
+                        input.type = "text";
+                        input.value = String(cur ?? "");
                     }
                 }
 
