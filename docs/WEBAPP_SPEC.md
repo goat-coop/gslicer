@@ -2,7 +2,7 @@
 
 This document defines the HTTP/JSON/CORS contract required from the separate GSlicer webapp and user-account hosting service (`gslicer-webapp`, hosted remotely on `gslicer.org` or self-hosted). **This server is a separate project and is not implemented in this repository.**
 
-By serving the large static WASM modules and user plugin/key storage remotely, `gslicer-proxy` (the ESP32-C6 / LAN gateway in `../gslicer-proxy`) stays focused strictly on physical printing (WebSocket `/ws` binary forwarding, printer status, and discovery).
+By serving the large static WASM modules and user plugin/key storage remotely, `gprint` (the ESP32-C6 / host gateway in `../gprint`) stays focused strictly on physical printing (WebSocket `/ws` binary forwarding, printer status, and discovery).
 
 ---
 
@@ -36,10 +36,10 @@ The webapp host serves the compiled bundle from `target/web/` (or CDN):
 ```
 
 ### Proxy Launch Handoff & Headers
-When a user visits a local `gslicer-proxy` on their LAN (e.g., `http://192.168.1.42/`), the proxy redirects or links to the hosted webapp with query parameters:
+When a user visits a local `gprint` bridge on their LAN (e.g., `http://192.168.1.42/`), `gprint` loads the remote GSlicer assets over CORS (`GSLICER_CONFIG.assetBase`) while keeping `window.location` on HTTP for same-origin `/ws`, or redirects to a tunneled client URL:
 
 ```text
-https://gslicer.org/?proxy=ws://192.168.1.42/ws
+https://goat.coop/?proxy=wss://goat.coop/ws/client/<UNIT_CODE>
 ```
 
 Required response headers on static assets:
@@ -51,7 +51,7 @@ Required response headers on static assets:
 
 ## 2. User Accounts & Device Pairing
 
-A GSlicer "user" owns a portable workspace of Python `goat` scripts, UI parameter values, paired `gslicer-proxy` endpoints, and scoped API keys usable from any phone, desktop browser, or proxy.
+A GSlicer "user" owns a portable workspace of Python `goat` scripts, UI parameter values, paired `gprint` endpoints, and scoped API keys usable from any phone, desktop browser, or bridge.
 
 ### Session Auth
 - `POST /auth/login` — Authenticate (passkey / OAuth / email-password) and return `{ "token": "<bearer>", "user_id": "..." }`.
@@ -59,7 +59,7 @@ A GSlicer "user" owns a portable workspace of Python `goat` scripts, UI paramete
 - `GET /auth/me` — Return `{ "user_id": "...", "handle": "..." }`.
 
 ### Short-Code Device Pairing (Phones & Proxies)
-Allows headless `gslicer-proxy` devices and mobile browsers to link without typing full credentials:
+Allows headless `gprint` devices and mobile browsers to link without typing full credentials:
 1. `POST /auth/device-pair` (unauthenticated) -> `{ "device_code": "...", "user_code": "GOAT-4821", "expires_in": 300 }`.
 2. Signed-in browser submits `POST /auth/device-claim` with `{ "user_code": "GOAT-4821", "label": "Shop Bench C6" }`.
 3. Device polls `POST /auth/device-token` with `{ "device_code": "..." }` -> `{ "token": "<device-bearer>" }`.
@@ -89,7 +89,7 @@ All `/api/*` endpoints require `Authorization: Bearer <token>`.
 - `DELETE /api/scripts/:id` — Remove script from account storage.
 
 ### Paired Proxies & Printers
-- `GET /api/devices` — List saved `gslicer-proxy` URLs, LAN hints, and printer profiles.
+- `GET /api/devices` — List saved `gprint` URLs, LAN hints, and printer profiles.
 - `PUT /api/devices/:id` — Register or update a proxy/printer configuration (`{ "name", "ws_url", "printer_model", "host", "port" }`).
 - `DELETE /api/devices/:id` — Remove a saved device.
 

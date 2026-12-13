@@ -6,9 +6,9 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 cd "${REPO_ROOT}"
 
-cargo build -p gslicer-wasm --target wasm32-unknown-unknown --release --offline
+cargo build --release --offline
 
-WASM_SRC="${REPO_ROOT}/target/wasm32-unknown-unknown/release/gslicer_wasm.wasm"
+WASM_SRC="${REPO_ROOT}/target/wasm32-unknown-unknown/release/gslicer.wasm"
 WASM_DST="${REPO_ROOT}/web/gslicer.wasm"
 STAGE_DIR="${REPO_ROOT}/target/web"
 TARBALL_PATH="${REPO_ROOT}/target/gslicer-web.tar.gz"
@@ -41,7 +41,7 @@ if compgen -G "${REPO_ROOT}/web/plugins/*.py" >/dev/null; then
     cp "${REPO_ROOT}"/web/plugins/*.py "${STAGE_DIR}/plugins/"
 fi
 
-ABI_VER="$(sed -n 's/^pub const GSLICER_ABI_VERSION: u32 = \([0-9]*\);/\1/p' "${REPO_ROOT}/crates/gslicer-wasm/src/lib.rs" | head -n 1)"
+ABI_VER="$(sed -n 's/^pub const GSLICER_ABI_VERSION: u32 = \([0-9]*\);/\1/p' "${REPO_ROOT}/src/lib.rs" | head -n 1)"
 cat > "${STAGE_DIR}/manifest.json" <<EOF
 {
   "abi_version": ${ABI_VER:-1},

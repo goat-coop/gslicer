@@ -2,28 +2,28 @@
 
 ## 1. Overview
 
-**GSlicer** is a clean, minimal 3D printer slicer compiled to two lockstep WebAssembly modules for the browser: **`gslicer.wasm`** (Rust slicing, G-code, drivers, and WebGL) and **`micropython.wasm`** (MicroPython with the compiled-in `goat` module for progressive plugins, texturing, CMYK hooks, and dynamic UI). The standalone ESP32-C6 proxy lives in `../gslicer-proxy`, and the separate webapp/account hosting contract is documented in [docs/WEBAPP_SPEC.md](docs/WEBAPP_SPEC.md).
+**GSlicer** is a clean, minimal 3D printer slicer compiled to two lockstep WebAssembly modules for the browser: **`gslicer.wasm`** (Rust slicing, G-code, drivers, and WebGL) and **`micropython.wasm`** (MicroPython with the compiled-in `goat` module for progressive plugins, texturing, CMYK hooks, and dynamic UI). The standalone ESP32-C6 / host bridge lives in `../gprint`, and the separate webapp/account hosting service (`../gyard`) implements [docs/WEBAPP_SPEC.md](docs/WEBAPP_SPEC.md).
 
-- **Domain / Brand:** `gslicer.org`
-- **Core Split:** Slicing, STL parsing, G-code generation, and printer driver packaging/protocol state machines compile to `gslicer.wasm`; progressive UI, custom loaders, per-layer texturing/CMYK scripts, and remote API hooks run in `micropython.wasm` via `import goat`. `../gslicer-proxy` bridges WebSocket control and binary TCP/USB data channels to LAN printers.
-- **Initial Printer Targets:** RepRapFirmware DIY printers and FlashForge Adventurer 3 Lite (TCP port 8899, `.gx` format).
+- **Domain / Brand:** `goat.coop` / `gslicer.org`
+- **Core Split:** Slicing, STL parsing, G-code generation, and printer driver packaging/protocol state machines compile to `gslicer.wasm`; progressive UI, custom loaders, per-layer texturing/CMYK scripts, and remote API hooks run in `micropython.wasm` via `import goat`. `../gprint` bridges WebSocket control and binary TCP/USB data channels to LAN printers (directly or via `../gyard`'s `wss://` tunnel).
+- **Initial Printer Targets:** RepRapFirmware DIY printers and FlashForge Adventurer 3 Lite / Dreamer (TCP port 8899, `.gx` format).
 
 ---
 
 ## 2. Tech Stack & Toolchain
 
 - **Language:** Rust (edition 2021) + MicroPython C/Python (`mpy-goat/`)
-- **Browser Slicer, Frontend & 3D Viewport:** `crates/gslicer-wasm` (`app`, `viewport`, `host`) compiled directly to `wasm32-unknown-unknown` (`--release`, zero `wasm-bindgen` CLI required) via a linear-memory `extern "C"` ABI, paired with `web/boot.js`, `web/index.html`, and `web/style.css`.
+- **Browser Slicer, Frontend & 3D Viewport:** Single root crate (`src/`) compiled directly to `wasm32-unknown-unknown` (`--release` by default via `.cargo/config.toml`, zero `wasm-bindgen` CLI required) via a linear-memory `extern "C"` ABI, paired with `web/boot.js`, `web/index.html`, and `web/style.css`.
 - **MicroPython + `goat` (`mpy-goat/`):** Native MicroPython `USER_C_MODULES` (`modgoat.c`) + frozen `goat.py` compiled via Emscripten to `web/micropython.wasm` + `web/micropython.mjs`, loaded in parallel with `gslicer.wasm` under a lockstep `ABI_VERSION`.
-- **Testing:** `cargo test --workspace --offline` (Rust doctests + unit + integration tests) and `./scripts/build-web.sh`.
+- **Testing:** `cargo test --target "$(rustc -vV | awk '/host:/ {print $2}')" --offline` (Rust doctests + unit + integration tests) and `./scripts/build-web.sh`.
 
 ---
 
-## 3. Architecture & Crates
+## 3. Architecture & Layout
 
-- `crates/gslicer-core`: Geometry (`Vec2`, `Vec3`, `Bounds3`, `Triangle`, `Mesh`, `CameraState`), binary/ASCII `StlParser`, `PrinterProfile` & `SliceSettings`, Z-binned `Slicer` & `SliceJob`, `GCodeEmitter`, and sans-I/O `PrinterDriver` / `DriverAction` contracts.
-- `crates/gslicer-drivers`: Built-in printer drivers compiled to both native and WASM (`RepRapDriver`, `FlashForgeDriver`, `.gx` + 80x60 BMP encoder, CRC32 packet builder, and sans-I/O `FlashForgeSession` state machine).
-- `crates/gslicer-wasm`: `cdylib` + `rlib` WASM bridge and pure-Rust browser frontend (`app`, `viewport`, `host`) exposing STL/triangle loading, incremental slicing, batch layer hooks, WebGL viewport state, job packaging, and driver protocol sessions.
+- `src/`: Geometry (`Vec2`, `Vec3`, `Bounds3`, `Triangle`, `Mesh`, `CameraState`), binary/ASCII `StlParser`, `PrinterProfile` & `SliceSettings`, Z-binned `Slicer` & `SliceJob`, `GCodeEmitter`, sans-I/O `PrinterDriver` / `DriverAction` contracts, `cdylib` + `rlib` WASM bridge (`lib.rs`), and pure-Rust browser frontend (`app.rs`, `viewport.rs`, `host.rs`).
+- `src/drivers/`: Built-in printer drivers and model catalog (`RepRapDriver`, `FlashForgeDriver`, `CrealityDriver`, `ElegooDriver`, `PrusaDriver`, `CatalogDriver`, `.gx` + 80x60 BMP encoder, CRC32 packet builder, and sans-I/O `FlashForgeSession` state machine).
+- `tests/`: Integration tests covering slicing, driver catalog exports, and FlashForge protocol sessions.
 - `mpy-goat/`: Native MicroPython C module + frozen `goat.py` SDK compiled into `micropython.wasm`.
 - `web/`: Parallel WASM loader (`boot.js`), `IndexedDB` plugin store (`plugin_store.js`), starter plugins (`plugins/*.py`), HTML shell, and stylesheet.
 - `docs/WEBAPP_SPEC.md`: Contract for the separate remote webapp & user-account storage service.
@@ -41,7 +41,7 @@
 
 ## 5. Printer Drivers & WebSocket Proxy Protocol
 
-- **Sans-I/O Drivers:** Printer drivers live in `crates/gslicer-drivers` and run inside WASM in the browser. Protocol sessions emit `DriverAction` steps (`SendBytes`, `NeedInput`, `Progress`, `Status`, `Info`, `Files`, `Done`, `Error`) so they never block or depend on OS sockets.
+- **Sans-I/O Drivers:** Printer drivers live in `src/drivers/` and run inside WASM in the browser. Protocol sessions emit `DriverAction` steps (`SendBytes`, `NeedInput`, `Progress`, `Status`, `Info`, `Files`, `Done`, `Error`) so they never block or depend on OS sockets.
 - **Binary Data Channels (`[channel_id: u16 BE][payload]`):** Browsers open a channel to a configured printer via JSON control messages on `/ws`, then stream raw printer protocol bytes (such as FlashForge `~M601`/`~M28`/`~M29`) over WebSocket binary frames. The ESP32-C6 proxy streams bytes straight to the printer's TCP socket without buffering `.gx`/`.gcode` jobs in MCU RAM.
 - **Shared Printer Status Hub:** `ProxyStateHub` tracks every printer across five states (`ready`, `uploading` with `%`, `printing` with `%`, `done_needs_clear`, `error` with `message`) and broadcasts updates to all connected WebSocket clients. `done_needs_clear` persists across idle firmware polls until a user clears the bed.
 

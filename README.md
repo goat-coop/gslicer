@@ -1,6 +1,30 @@
 # GSlicer
 
-GSlicer slices STL and scripted models in your browser using two lockstep WebAssembly modules (`gslicer.wasm` and `micropython.wasm` with the built-in `goat` module) and exports print jobs locally. The standalone `gslicer-proxy` (in `../gslicer-proxy`) connects the browser to LAN printers over WebSocket, and the remote webapp/account service contract is defined in [docs/WEBAPP_SPEC.md](docs/WEBAPP_SPEC.md).
+GSlicer slices STL and scripted models directly in your browser using two lockstep WebAssembly modules (`gslicer.wasm` for Rust slicing, drivers, and WebGL; `micropython.wasm` with the built-in `goat` module for Python plugins) and exports print jobs locally.
+
+To print directly from the browser over a LAN or remote tunnel:
+- **[`gprint`](../gprint)** is the ESP32-C6 / host WebSocket bridge that talks to printers over TCP/Wi-Fi.
+- **[`gyard`](../gyard)** is the webapp, user account, and `wss://` tunnel service (contract in [docs/WEBAPP_SPEC.md](docs/WEBAPP_SPEC.md)).
+
+## Quick start (build, test, preview)
+
+This repository is a single Rust crate that defaults to `wasm32-unknown-unknown` (via `.cargo/config.toml`), paired with static web assets in `web/` and the MicroPython `goat` module in `mpy-goat/`.
+
+```sh
+# Build gslicer.wasm + stage the web bundle into target/web/ and target/gslicer-web.tar.gz
+./scripts/build-web.sh
+
+# Or build just the Rust WebAssembly binary
+cargo build --release
+
+# Run all Rust unit, integration, and doc tests on your host target
+cargo test --target "$(rustc -vV | awk '/host:/ {print $2}')" --offline
+
+# Preview locally in a browser
+python3 -m http.server -d target/web 8000
+```
+
+**Layout:** `src/` (slicer core, WebGL viewport, frontend controller, WASM ABI), `src/drivers/` (printer drivers & model catalog), `tests/` (integration tests), `web/` (HTML/CSS/JS loader & starter plugins), `mpy-goat/` (MicroPython `goat` C/Python bindings).
 
 **More than 500 printer models and configurations are expected to work with GSlicer’s single-tool file export.** The directory maps 540 named entries to 462 selectable export profiles. For example, an Anycubic Kobra 3 Combo uses the Kobra 3 profile when printing from a single spool. Hardware verification is ongoing.
 
@@ -8,14 +32,9 @@ GSlicer slices STL and scripted models in your browser using two lockstep WebAss
 
 Look up the printer alphabetically and select the model associated with its **Profile ID** in the browser. For example, the FlashForge Adventurer 3 Lite has its own profile, while the Adventurer 3 Pro uses the Adventurer 3 Series profile.
 
-```sh
-./scripts/build-web.sh
-cargo test --workspace --offline
-```
-
 Each row identifies the driver implementation and profile to select. **Registry** means GSlicer lists the model or its series directly. **Shared** links to the evidence for using another model’s settings. The count includes named hardware revisions, controller configurations, fitted toolheads and manufacturer-sold printer combos. Each series is represented by its member printers. Cosmetic editions, consumable bundles and alternate nozzle diameters alone add no entries.
 
-Multi-tool, MMU, AMS and CFS variants are listed for printing with one tool and one material. Bambu Lab profiles produce raw G-code. The count concerns slicing and file export only. Laser, CNC, automatic material changes, printer-specific upload and native job containers each require separate support. [Driver registry](crates/gslicer-drivers/src/lib.rs) · [Model data](crates/gslicer-drivers/src/models.json) · [Export tests](crates/gslicer-drivers/tests/catalog.rs)
+Multi-tool, MMU, AMS and CFS variants are listed for printing with one tool and one material. Bambu Lab profiles produce raw G-code. The count concerns slicing and file export only. Laser, CNC, automatic material changes, printer-specific upload and native job containers each require separate support. [Driver registry](src/drivers/mod.rs) · [Model data](src/drivers/models.json) · [Export tests](tests/catalog.rs)
 
 Snapmaker 2.0 owners should match both the frame size and installed modules. **BKit** means the bracing kit, **QSKit** means the quick-swap kit, and **Dual** means the dual-extrusion module. These combinations change the usable build volume. The A250T and F250 entries use the corresponding A250 configuration, and the A350T and F350 entries use the corresponding A350 configuration. [Machine specifications][Snapmaker fit guide] · [Dual-module work areas](https://us.snapmaker.com/products/snapmaker-dual-extrusion-3d-printing-module) · [Quick-swap compatibility](https://us.snapmaker.com/products/snapmaker-2-0-quick-swap-kit) · [Bracing compatibility](https://us.snapmaker.com/products/bracing-kit-for-snapmaker-2-0-linear-modules) · [Manufacturer’s slicer presets](https://github.com/Snapmaker/Orca_Presets/blob/main/Snapmaker.json)
 
@@ -691,7 +710,7 @@ These profiles sit outside the headline count. Generic templates cover user-conf
 [A1 mini Combo documentation]: https://cdn1.bambulab.com/documentation/Quick%20Start%20Guide%20for%20A1%20mini%20Combo.pdf
 [A2L Combo documentation]: https://blog.bambulab.com/bambu-lab-a2l-creative-playground-extra-large/
 [Adventurer 3 manual]: https://en.fss.flashforge.com/10000/software/2ff1e48618315861cfee296866c0392a.pdf
-[Adventurer family]: AGENTS.FlashForge.md
+[Adventurer family]: src/drivers/flashforge.rs
 [Anycubic comparison]: https://store.anycubic.com/pages/3d-printer-compare
 [Anycubic models]: https://store.anycubic.com/products/cutter
 [CORE One compatibility]: https://blog.prusa3d.com/exploring-core-one-new-features-upgrades-indx_128466/
@@ -707,7 +726,7 @@ These profiles sit outside the headline count. Generic templates cover user-conf
 [P2S Combo documentation]: https://blog.bambulab.com/the-icon-redefined-meet-the-p2s-a-completely-reengineered-version-of-the-ultra-productive-p1-series/
 [Pro 2 manual]: https://en.fss.flashforge.com/10000/software/0195d9c78d64913accfdc8a63e88454c.pdf
 [Prusa XL tool configurations]: https://github.com/prusa3d/PrusaSlicer-settings/blob/master/live/PrusaResearch/1.11.7.ini#L20948
-[Prusa driver]: crates/gslicer-drivers/src/prusa.rs
+[Prusa driver]: src/drivers/prusa.rs
 [Prusa input shaper]: https://help.prusa3d.com/article/input-shaper-core-one-mk4-s-mk3-9-s-mk3-5-s-xl-mini_451816
 [Prusa upgrade guide]: https://help.prusa3d.com/article/upgrading-mk2-s-and-mk2-5-s-to-mk2-5s_200009
 [Snapmaker fit guide]: https://www.snapmaker.com/en/snapmaker-2/specs-at/

@@ -3,27 +3,9 @@
 version = 4
 
 [[package]]
-name = "gslicer-core"
+name = "gslicer"
 version = "1.0.0"
 dependencies = [
- "serde",
-]
-
-[[package]]
-name = "gslicer-drivers"
-version = "1.0.0"
-dependencies = [
- "gslicer-core",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "gslicer-wasm"
-version = "1.0.0"
-dependencies = [
- "gslicer-core",
- "gslicer-drivers",
  "serde",
  "serde_json",
 ]
