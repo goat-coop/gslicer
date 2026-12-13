@@ -68,7 +68,7 @@
 
 ## 7. Beta Feedback
 
-- Beta testers report usability problems as GitHub issues that use the form in `.github/ISSUE_TEMPLATE/usability.yml`.
+- Beta testers use GSlicer and GPrint together and install nothing. They scan a printer's QR code, sign in to goat.coop and print from a browser, then report how easy that was as GitHub issues that use the form in `.github/ISSUE_TEMPLATE/usability.yml`.
 - When a tester asks you to log beta feedback, or runs `/feedback` in Claude Code, follow `.agents/skills/beta-feedback/SKILL.md`. Keep the detailed steps there, not here.
-- Draft the issue locally and redact secrets, hostnames, IP addresses and personal paths. Show the tester the exact title, labels and body, and run `gh issue create` only after they say yes.
-- Agent-filed issues use the form's labels and `### ` headings in form order. Triage agents read them with `gh issue list --label beta --json number,title,body,labels`.
+- Draft the issue locally and redact passwords, QR code access links, account names, IP addresses and personal paths. Show the tester the exact title, labels and body, and run `gh issue create` only after they say yes.
+- Agent-filed issues use the form's labels and `### ` headings in form order. GPrint uses the same form, so triage agents can read both repositories with `gh issue list --label beta --json number,title,body,labels`.
