@@ -32,10 +32,9 @@ body:
       label: Setup Used
       description: Where you ran GSlicer for this report.
       options:
-        - GSlicer controller board over Wi-Fi
+        - Opened from a printer's QR code (goat.coop)
         - Local web build in a browser
         - gslicer-cli
-        - gslicer-proxy host mode
         - Other
     validations:
       required: true

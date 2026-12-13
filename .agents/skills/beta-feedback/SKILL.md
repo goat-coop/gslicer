@@ -22,7 +22,7 @@ Ask them in one message. If you saw the friction happen in this session, draft t
 2. Where did it get hard? What did you expect, what happened, and what workaround did you or I use?
 3. Pick a friction score from 1 to 5 (1 Effortless, 2 Minor friction, 3 Noticeable friction, 4 Major friction, 5 Blocked / Gave Up). In the same answer, add any of these that you don't already know:
    - Cohort: UpStart Collective (PDX), Other Hackerspace, or Remote / Independent
-   - Setup: GSlicer controller board over Wi-Fi, Local web build in a browser, gslicer-cli, gslicer-proxy host mode, or Other
+   - Setup: Opened from a printer's QR code (goat.coop), Local web build in a browser, gslicer-cli, or Other
    - 3D printing experience: None before this test, A few prints with help, I print on my own sometimes, or I print often and tune my own settings
    - Browser and version, if the setup used a browser
 
@@ -39,7 +39,7 @@ Run read-only commands only. Do not start builds, tests or network calls just to
 - Printer: the model and the GSlicer profile ID, if known from the session
 - Errors: the last relevant lines (at most 50) of any failing command from this session, and any browser console text the tester pasted
 
-Note that a GSlicer controller board serves its own build, which can differ from the local commit. Say which build the tester used if you know it.
+Note that the page a printer's QR code opens serves its own build, which can differ from the local commit. Say which build the tester used if you know it.
 
 ## 4. Redact
 
@@ -70,7 +70,7 @@ UpStart Collective (PDX)
 
 ### Setup Used
 
-GSlicer controller board over Wi-Fi
+Opened from a printer's QR code (goat.coop)
 
 ### 3D Printing Experience
 
