@@ -37,13 +37,13 @@ const assetBase = (typeof cfg.assetBase === "string" && cfg.assetBase.trim()
     ? cfg.assetBase.trim()
     : new URL(".", import.meta.url).href).replace(/\/+$/, "");
 const queryProxy = new URLSearchParams(location.search).get("proxy");
-const proxyWsUrl = queryProxy && queryProxy.trim()
+let proxyWsUrl = queryProxy && queryProxy.trim()
     ? queryProxy.trim()
     : cfg.proxy === true
         ? `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`
         : (typeof cfg.proxy === "string" && cfg.proxy.trim() ? cfg.proxy.trim() : null);
 
-let exp = null, mp = null, ws = null, rafPending = false;
+let exp = null, mp = null, ws = null, rafPending = false, accountSignedIn = false;
 let pluginCache = [], goatPanels = [];
 
 const str = (p, n) => n ? dec.decode(new Uint8Array(exp.memory.buffer, p, n)) : "";
@@ -330,7 +330,31 @@ const env = {
             else callStr((p, n) => exp.gslicer_app_ws_text(p, n), String(ev.data));
         };
     },
-    host_ws_send_text: (p, n) => { if (!ws || ws.readyState !== 1) return 0; ws.send(str(p, n)); return 1; },
+    host_ws_send_text: (p, n) => {
+        if (!ws || ws.readyState !== 1) return 0;
+        const txt = str(p, n);
+        ws.send(txt);
+        if (accountSignedIn) {
+            try {
+                const msg = JSON.parse(txt);
+                if (msg && msg.type === "open_channel" && msg.purpose === "upload") {
+                    const grams = exp.gslicer_app_last_filament_grams ? exp.gslicer_app_last_filament_grams() : 0;
+                    fetch("/api/queue", {
+                        method: "POST",
+                        credentials: "same-origin",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({
+                            printer_id: msg.printer_id,
+                            filename: msg.filename || "print.gx",
+                            filament_grams: grams,
+                            status: "printing",
+                        }),
+                    }).then(() => refreshQueueAndFilament()).catch(() => {});
+                }
+            } catch (_) {}
+        }
+        return 1;
+    },
     host_ws_send_binary: (p, n) => { if (!ws || ws.readyState !== 1) return 0; ws.send(new Uint8Array(exp.memory.buffer, p, n).slice().buffer); return 1; },
     host_ws_buffered_amount: () => (ws ? ws.bufferedAmount >>> 0 : 0),
     host_gl_upload_buffer: (slot, dp, fl, dyn) => {
@@ -415,7 +439,60 @@ function handleModelFile(file) {
     });
 }
 
+async function refreshQueueAndFilament() {
+    if (!accountSignedIn) return;
+    try {
+        const resp = await fetch("/api/queue", { credentials: "same-origin" });
+        if (!resp.ok) return;
+        const data = await resp.json();
+        const f = data.filament || {};
+        const pill = document.getElementById("account-filament");
+        if (pill) {
+            pill.textContent = `Filament: ${f.grams_used ?? 0} g (${f.kg_pct ?? 0}% of 1 kg · $${Number(f.suggested_usd ?? 0).toFixed(2)})`;
+        }
+        const qEl = document.getElementById("printer-queue");
+        if (!qEl) return;
+        const jobs = data.jobs || [];
+        if (!jobs.length) {
+            qEl.innerHTML = '<div class="empty-state">No queued prints.</div>';
+            return;
+        }
+        qEl.innerHTML = "";
+        for (const j of jobs) {
+            const row = document.createElement("div");
+            row.className = "printer-card";
+            const info = document.createElement("div");
+            info.style.cssText = "display:flex;justify-content:space-between;align-items:center;gap:0.5rem;";
+            const title = document.createElement("span");
+            title.textContent = `${j.filename} (${j.filament_grams} g) · @${j.user_handle} · ${j.status}`;
+            info.appendChild(title);
+            if (j.mine && j.status === "queued") {
+                const cancelBtn = document.createElement("button");
+                cancelBtn.type = "button";
+                cancelBtn.className = "btn btn-sm btn-danger";
+                cancelBtn.textContent = "Cancel";
+                cancelBtn.addEventListener("click", async () => {
+                    await fetch(`/api/queue/${j.id}/cancel`, { method: "POST", credentials: "same-origin" });
+                    await refreshQueueAndFilament();
+                });
+                info.appendChild(cancelBtn);
+            }
+            row.appendChild(info);
+            qEl.appendChild(row);
+        }
+    } catch (_) {}
+}
+
 async function start() {
+    if (!proxyWsUrl) {
+        try {
+            const resp = await fetch("/api/units", { credentials: "same-origin" });
+            if (resp.ok) {
+                accountSignedIn = true;
+                proxyWsUrl = `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws/account`;
+            }
+        } catch (_) {}
+    }
     const [gsRes, mpInst, plugins] = await Promise.all([
         loadGslicerWasm(),
         loadMicroPythonWasm(),
@@ -481,6 +558,33 @@ async function start() {
         }
     });
     document.getElementById("add-printer-form").addEventListener("submit", (e) => { e.preventDefault(); exp.gslicer_app_submit_add_printer(); });
+    document.getElementById("btn-queue-print")?.addEventListener("click", async () => {
+        if (!accountSignedIn) {
+            showToastMsg("Sign in at /account/ to use the shared print queue", true);
+            return;
+        }
+        const sel = document.querySelector("#printer-list .printer-card.selected") || document.querySelector("#printer-list .printer-card[data-printer-id]");
+        const pid = sel?.dataset?.printerId;
+        if (!pid) {
+            showToastMsg("Select a printer first", true);
+            return;
+        }
+        const grams = exp.gslicer_app_last_filament_grams ? exp.gslicer_app_last_filament_grams() : 0;
+        const modelText = document.getElementById("hud-model")?.textContent || "print";
+        const filename = `${modelText.replace(/[^a-zA-Z0-9._-]+/g, "_").slice(0, 48) || "print"}.gx`;
+        const resp = await fetch("/api/queue", {
+            method: "POST",
+            credentials: "same-origin",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ printer_id: pid, filename, filament_grams: grams, status: "queued" }),
+        });
+        if (resp.ok) {
+            showToastMsg(`Queued ${filename} (${grams.toFixed(1)} g)`);
+            await refreshQueueAndFilament();
+        } else {
+            showToastMsg("Failed to queue print", true);
+        }
+    });
 
     const wrap = document.getElementById("viewport-wrap"), drop = document.getElementById("drop-overlay");
     let dragDepth = 0;
@@ -505,6 +609,7 @@ async function start() {
     exp.gslicer_app_init();
     renderPluginList();
     await syncGoatPlugins();
+    await refreshQueueAndFilament();
 }
 
 start().catch((err) => {

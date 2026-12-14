@@ -221,6 +221,7 @@ pub struct WasmRuntime {
     pub slice_job: Option<SliceJob>,
     pub layers: Vec<SliceLayer>,
     pub last_package: Option<(String, Vec<u8>)>,
+    pub last_filament_grams: f64,
     pub sessions: BTreeMap<u32, FlashForgeSession>,
     pub next_session_id: u32,
     pub last_result: Vec<u8>,
@@ -244,6 +245,7 @@ impl WasmRuntime {
             slice_job: None,
             layers: Vec::new(),
             last_package: None,
+            last_filament_grams: 0.0,
             sessions: BTreeMap::new(),
             next_session_id: 1,
             last_result: Vec::new(),
@@ -935,6 +937,12 @@ pub unsafe extern "C" fn gslicer_app_load_triangles_f32(
 pub extern "C" fn gslicer_app_layer_count() -> usize {
     let app = app().lock().unwrap();
     app.runtime.layers.len()
+}
+
+#[no_mangle]
+pub extern "C" fn gslicer_app_last_filament_grams() -> f64 {
+    let app = app().lock().unwrap();
+    app.runtime.last_filament_grams
 }
 
 #[no_mangle]

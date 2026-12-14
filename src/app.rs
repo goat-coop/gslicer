@@ -75,6 +75,8 @@ struct PrinterEntryView {
     bed_target: i32,
     #[serde(default)]
     active_file: String,
+    #[serde(default)]
+    unit_code: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -797,10 +799,18 @@ impl FrontendApp {
         host.dom_set_value("layer-slider", &total.max(1).to_string());
         host.dom_set_disabled("layer-slider", total == 0);
         host.dom_set_text("layer-label", &format!("{total} / {total}"));
+        let filament_d = self
+            .active_profile
+            .as_ref()
+            .map_or(1.75, |p| p.filament_diameter)
+            .max(0.1);
+        let radius = filament_d * 0.5;
+        let grams = (pkg.filament_mm.max(0.0) * std::f64::consts::PI * radius * radius / 1000.0) * 1.24;
+        self.runtime.last_filament_grams = grams;
         host.dom_set_text("hud-layers", &format!("Layers: {}", pkg.layers));
         host.dom_set_text(
             "hud-filament",
-            &format!("Filament: {:.1} mm", pkg.filament_mm),
+            &format!("Filament: {:.1} g ({:.0} mm)", grams, pkg.filament_mm),
         );
         host.dom_set_text(
             "hud-time",

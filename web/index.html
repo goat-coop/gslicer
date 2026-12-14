@@ -11,6 +11,7 @@
         <div class="brand-group">
             <img class="brand-logo" src="/assets/goat.svg" alt="GSlicer logo">
             <h1 class="brand">GSlicer</h1>
+            <a id="account-filament" class="hud-chip" href="/account/" title="Filament usage &amp; account">Sign in</a>
         </div>
 
         <div class="toolbar">
@@ -128,6 +129,16 @@
                     <button id="btn-resume" class="btn btn-sm btn-secondary" type="button" disabled>Resume</button>
                     <button id="btn-cancel-print" class="btn btn-sm btn-danger" type="button" disabled>Cancel</button>
                     <button id="btn-remove-printer" class="btn btn-sm btn-secondary" type="button" disabled>Remove</button>
+                </div>
+
+                <div class="queue-section" style="margin-top:0.75rem;">
+                    <div class="panel-header">
+                        <h3 style="margin:0;font-size:0.9rem;">Print Queue</h3>
+                        <button id="btn-queue-print" class="btn btn-sm btn-secondary" type="button">+ Queue Print</button>
+                    </div>
+                    <div id="printer-queue" class="printer-list">
+                        <div class="empty-state">No queued prints.</div>
+                    </div>
                 </div>
             </section>
 
