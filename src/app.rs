@@ -17,7 +17,7 @@ use crate::host::{
 use crate::viewport::ViewportState;
 use crate::{MeshLoadOpts, PackageJobRequest, WasmRuntime};
 
-const BG_POLL_INTERVAL_MS: i32 = 4000;
+const BG_POLL_INTERVAL_MS: i32 = 10000;
 const WS_RECONNECT_MS: i32 = 2500;
 const WS_BACKPRESSURE_BYTES: u32 = 262_144;
 
@@ -2148,9 +2148,11 @@ impl FrontendApp {
         let has_net_ff = printer.as_ref().is_some_and(|p| {
             p.driver_id == "flashforge" && !p.host.is_empty() && p.port > 0
         });
-        let is_busy = printer
-            .as_ref()
-            .is_some_and(|p| self.busy_printers.contains(&p.id));
+        let is_busy = printer.as_ref().is_some_and(|p| {
+            self.channels
+                .values()
+                .any(|ch| ch.printer_id == p.id && !ch.silent_error)
+        });
         let blocked_phase = printer.as_ref().is_some_and(|p| {
             !matches!(p.phase, PrinterPhaseView::Ready)
         });
