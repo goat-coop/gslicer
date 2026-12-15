@@ -28,16 +28,17 @@ python3 -m http.server -d target/web 8000
 
 ## Python Scripting (`import goat`) — Humans & AI
 
-Write procedural CAD, selective fuzzy fur, multi-thickness doll hair, custom file loaders (`.obj`, `.stl`), and multi-filament / CMYK toolpath rules directly in the browser under **Settings → Plugins**—no `git clone` required.
+Write, edit, and debug procedural CAD, selective fuzzy fur, multi-thickness doll hair, custom file loaders (`.obj`, `.stl`), and multi-filament / CMYK toolpath rules interactively in the browser under **Settings → Plugins** (with a built-in Python editor and live console)—no `git clone` required.
 
 - **[GOAT Scripting Guide](docs/GOAT_SCRIPTING_GUIDE.md)** (also served at `/goat-guide.md` and `/llms.txt` on the hosted web app)
-- **Starter plugins in `web/plugins/`** (served at `/plugins/*.py`):
-  - [`painted_fur.py`](web/plugins/painted_fur.py) — Paint persistent 3D fuzzy fur zones with cosine feathering
-  - [`doll_hair.py`](web/plugins/doll_hair.py) — Paint variable-thickness doll hair zones (fine bangs, medium locks, thick braids, bald eraser)
-  - [`meshy_ai.py`](web/plugins/meshy_ai.py) — Pure-Python `.obj` importer + Meshy AI v2 (`gyard` `/api/remote/meshy`) workflow
-  - [`multi_filament.py`](web/plugins/multi_filament.py) — Z-band `T0..T7` switching, dedicated `SUPPORT` / `OUTER_PERIMETER` tools, speed overrides & CMYK blending
-  - [`parametric_cad.py`](web/plugins/parametric_cad.py) — Watertight CAD primitives building an L-bracket, spool bushing, enclosure box & cable clip
-  - [`fuzzy_waves.py`](web/plugins/fuzzy_waves.py) · [`cmyk_gradient.py`](web/plugins/cmyk_gradient.py) · [`stl_loader.py`](web/plugins/stl_loader.py) — Minimal starter examples
+- **Plugin Repository (`https://github.com/goat-coop/plugins`):** Set in **Settings → Basic → Plugin Repository URL** (defaults to `https://github.com/goat-coop/plugins`, or any GitHub/raw/local URL) and browse/install with one click in **Settings → Plugins**:
+  - `test_cube_1cm.py` — Minimal 10 × 10 × 10 mm (1 cm³) test cube generator
+  - `painted_fur.py` — Paint persistent 3D fuzzy fur zones with cosine feathering
+  - `doll_hair.py` — Paint variable-thickness doll hair zones (fine bangs, medium locks, thick braids, bald eraser)
+  - `meshy_ai.py` — Pure-Python `.obj` importer + Meshy AI v2 (`gyard` `/api/remote/meshy`) workflow
+  - `multi_filament.py` — Z-band `T0..T7` switching, dedicated `SUPPORT` / `OUTER_PERIMETER` tools, speed overrides & CMYK blending
+  - `parametric_cad.py` — Watertight CAD primitives building an L-bracket, spool bushing, enclosure box & cable clip
+  - `fuzzy_waves.py` · `cmyk_gradient.py` · `stl_loader.py` — Minimal starter examples
 
 **More than 500 printer models and configurations are expected to work with GSlicer’s single-tool file export.** The directory maps 540 named entries to 462 selectable export profiles. For example, an Anycubic Kobra 3 Combo uses the Kobra 3 profile when printing from a single spool. Hardware verification is ongoing.
 

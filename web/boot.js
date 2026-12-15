@@ -44,7 +44,123 @@ let proxyWsUrl = queryProxy && queryProxy.trim()
         : (typeof cfg.proxy === "string" && cfg.proxy.trim() ? cfg.proxy.trim() : null);
 
 let exp = null, mp = null, ws = null, rafPending = false, accountSignedIn = false;
-let pluginCache = [], goatPanels = [];
+let pluginCache = [], goatPanels = [], editingPluginId = null;
+
+function appendPyLog(line, isErr = false) {
+    const el = document.getElementById("plugin-console");
+    if (!el) return;
+    const prefix = isErr ? "[err] " : "";
+    el.textContent += `${prefix}${line}\n`;
+    el.scrollTop = el.scrollHeight;
+}
+
+function toRawPluginUrl(url) {
+    const m = url.trim().match(/^https?:\/\/github\.com\/([^/]+)\/([^/]+)\/blob\/(.+)$/);
+    if (m) return `https://raw.githubusercontent.com/${m[1]}/${m[2]}/${m[3]}`;
+    return url.trim();
+}
+
+async function installPluginFromUrl(rawUrl) {
+    const url = toRawPluginUrl(rawUrl);
+    if (!url) return;
+    if (url.startsWith("file:") && location.protocol !== "file:") {
+        showToastMsg("Browsers block file:// fetch from https:// — use 'Install .py' to pick local files", true);
+        document.getElementById("plugin-file-input")?.click();
+        return;
+    }
+    const resp = await fetch(url);
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const code = await resp.text();
+    const file = url.split("/").pop() || "plugin.py";
+    const id = file.replace(/\.py$/i, "").replace(/[^a-zA-Z0-9_-]/g, "_");
+    await savePlugin({ id, name: file, code, enabled: true, values: {}, builtin: false, sourceUrl: url });
+    pluginCache = await listPlugins();
+    renderPluginList();
+    await syncGoatPlugins();
+    showToastMsg(`Installed plugin ${file}`);
+}
+
+async function browsePluginRepo() {
+    const listEl = document.getElementById("plugin-repo-list");
+    const repoInp = document.getElementById("set-plugin-repo");
+    if (!listEl || !repoInp) return;
+    const repoUrl = (repoInp.value || "https://github.com/goat-coop/plugins").trim().replace(/\/+$/, "");
+    try { localStorage.setItem("gslicer_plugin_repo_url", repoUrl); } catch (_) {}
+    if (repoUrl.startsWith("file:") && location.protocol !== "file:") {
+        listEl.classList.remove("hidden");
+        listEl.innerHTML = '<div class="empty-state">Browsers block reading file:// directories from https://. Use "Install .py" above to load local scripts.</div>';
+        return;
+    }
+    listEl.classList.remove("hidden");
+    listEl.innerHTML = '<div class="empty-state">Loading repository...</div>';
+    try {
+        const gh = repoUrl.match(/^https?:\/\/github\.com\/([^/]+)\/([^/]+?)(?:\.git)?$/);
+        let items = [];
+        if (gh) {
+            const apiUrl = `https://api.github.com/repos/${gh[1]}/${gh[2]}/contents/`;
+            const resp = await fetch(apiUrl);
+            if (!resp.ok) throw new Error(`GitHub API HTTP ${resp.status}`);
+            const data = await resp.json();
+            items = (Array.isArray(data) ? data : [])
+                .filter((x) => x && x.type === "file" && x.name && x.name.endsWith(".py") && x.download_url)
+                .map((x) => ({ name: x.name, url: x.download_url }));
+        } else {
+            const resp = await fetch(repoUrl);
+            if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+            const text = await resp.text();
+            try {
+                const parsed = JSON.parse(text);
+                if (Array.isArray(parsed)) {
+                    items = parsed.map((x) => typeof x === "string"
+                        ? { name: x.split("/").pop(), url: new URL(x, repoUrl + "/").href }
+                        : { name: x.name || "plugin.py", url: x.download_url || x.url });
+                }
+            } catch (_) {
+                if (repoUrl.endsWith(".py")) items = [{ name: repoUrl.split("/").pop(), url: repoUrl }];
+            }
+        }
+        if (!items.length) {
+            listEl.innerHTML = '<div class="empty-state">No .py plugins found at this URL.</div>';
+            return;
+        }
+        listEl.innerHTML = "";
+        for (const it of items) {
+            const row = document.createElement("div");
+            row.className = "plugin-row";
+            const nameSpan = document.createElement("span");
+            nameSpan.textContent = it.name;
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "btn btn-sm btn-primary";
+            btn.textContent = "Install";
+            btn.addEventListener("click", async () => {
+                try { await installPluginFromUrl(it.url); }
+                catch (err) { showToastMsg(`Install failed: ${err.message}`, true); }
+            });
+            row.appendChild(nameSpan);
+            row.appendChild(btn);
+            listEl.appendChild(row);
+        }
+    } catch (err) {
+        listEl.innerHTML = `<div class="empty-state">Repo load failed: ${err.message}</div>`;
+    }
+}
+
+function openPluginEditor(plugin) {
+    const wrap = document.getElementById("plugin-editor-wrap");
+    const nameEl = document.getElementById("plugin-edit-name");
+    const codeEl = document.getElementById("plugin-edit-code");
+    if (!wrap || !nameEl || !codeEl) return;
+    editingPluginId = plugin ? plugin.id : null;
+    nameEl.value = plugin ? (plugin.name || `${plugin.id}.py`) : "my_plugin.py";
+    codeEl.value = plugin ? plugin.code : (
+        'import goat\n\n@goat.ui.action("run", label="Run")\ndef run(_vals):\n' +
+        '    print("Hello from GOAT!")\n    goat.toast("Hello from GOAT!")\n\n' +
+        'goat.ui.panel("my_plugin", "My Plugin", [{"id": "run", "type": "button", "label": "Run"}])\n'
+    );
+    wrap.classList.remove("hidden");
+    codeEl.focus();
+}
 
 const str = (p, n) => n ? dec.decode(new Uint8Array(exp.memory.buffer, p, n)) : "";
 const byId = (p, n) => document.getElementById(str(p, n));
@@ -193,7 +309,9 @@ async function syncGoatPlugins() {
         try {
             g._exec_plugin(p.id, p.code);
         } catch (err) {
-            showToastMsg(`Plugin '${p.name}' error: ${err.message || err}`, true);
+            const msg = `Plugin '${p.name}' error: ${err.message || err}`;
+            appendPyLog(msg, true);
+            showToastMsg(msg, true);
         }
     }
     renderGoatPanels();
@@ -221,6 +339,13 @@ function renderPluginList() {
         lbl.appendChild(span);
         row.appendChild(lbl);
 
+        const editBtn = document.createElement("button");
+        editBtn.type = "button";
+        editBtn.className = "btn btn-sm btn-secondary";
+        editBtn.textContent = "Edit";
+        editBtn.addEventListener("click", () => openPluginEditor(p));
+        row.appendChild(editBtn);
+
         if (!p.builtin) {
             const del = document.createElement("button");
             del.type = "button";
@@ -244,7 +369,9 @@ function runGoatLayerHooks(layerCount) {
         const g = mp.pyimport("goat");
         g._run_layer_hooks(layerCount);
     } catch (err) {
-        showToastMsg(`Goat layer hook error: ${err.message || err}`, true);
+        const msg = `Goat layer hook error: ${err.message || err}`;
+        appendPyLog(msg, true);
+        showToastMsg(msg, true);
     }
 }
 
@@ -414,8 +541,8 @@ async function loadMicroPythonWasm() {
     const mod = await import(`${assetBase}/micropython.mjs`);
     return mod.loadMicroPython({
         url: `${assetBase}/micropython.wasm`,
-        stdout: (line) => console.log("[mpy]", line),
-        stderr: (line) => console.error("[mpy]", line),
+        stdout: (line) => { console.log("[mpy]", line); appendPyLog(line, false); },
+        stderr: (line) => { console.error("[mpy]", line); appendPyLog(line, true); },
     });
 }
 
@@ -542,19 +669,52 @@ async function start() {
         const url = inp?.value.trim();
         if (!url) return;
         try {
-            const resp = await fetch(url);
-            if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-            const code = await resp.text();
-            const file = url.split("/").pop() || "plugin.py";
-            const id = file.replace(/\.py$/i, "").replace(/[^a-zA-Z0-9_-]/g, "_");
-            await savePlugin({ id, name: file, code, enabled: true, values: {}, builtin: false, sourceUrl: url });
-            pluginCache = await listPlugins();
-            renderPluginList();
-            await syncGoatPlugins();
+            await installPluginFromUrl(url);
             inp.value = "";
-            showToastMsg(`Installed plugin ${file}`);
         } catch (err) {
             showToastMsg(`Install failed: ${err.message}`, true);
+        }
+    });
+    const repoInp = document.getElementById("set-plugin-repo");
+    if (repoInp) {
+        try {
+            const savedRepo = localStorage.getItem("gslicer_plugin_repo_url");
+            if (savedRepo) repoInp.value = savedRepo;
+        } catch (_) {}
+        repoInp.addEventListener("change", () => browsePluginRepo());
+    }
+    document.getElementById("btn-refresh-repo")?.addEventListener("click", () => browsePluginRepo());
+    document.getElementById("btn-new-plugin")?.addEventListener("click", () => openPluginEditor(null));
+    document.getElementById("btn-close-editor")?.addEventListener("click", () => {
+        document.getElementById("plugin-editor-wrap")?.classList.add("hidden");
+    });
+    document.getElementById("btn-clear-console")?.addEventListener("click", () => {
+        const c = document.getElementById("plugin-console");
+        if (c) c.textContent = "";
+    });
+    const saveAndRunEditor = async () => {
+        const name = (document.getElementById("plugin-edit-name")?.value || "my_plugin.py").trim();
+        const code = document.getElementById("plugin-edit-code")?.value || "";
+        const id = editingPluginId || name.replace(/\.py$/i, "").replace(/[^a-zA-Z0-9_-]/g, "_") || "my_plugin";
+        editingPluginId = id;
+        const existing = pluginCache.find((p) => p.id === id);
+        await savePlugin({ id, name, code, enabled: true, values: existing?.values || {}, builtin: false });
+        pluginCache = await listPlugins();
+        renderPluginList();
+        await syncGoatPlugins();
+        showToastMsg(`Saved & ran ${name}`);
+    };
+    document.getElementById("btn-save-run-plugin")?.addEventListener("click", saveAndRunEditor);
+    document.getElementById("plugin-edit-code")?.addEventListener("keydown", (e) => {
+        if (e.key === "Tab") {
+            e.preventDefault();
+            const ta = e.target;
+            const s = ta.selectionStart, end = ta.selectionEnd;
+            ta.value = ta.value.substring(0, s) + "    " + ta.value.substring(end);
+            ta.selectionStart = ta.selectionEnd = s + 4;
+        } else if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+            e.preventDefault();
+            saveAndRunEditor();
         }
     });
     document.getElementById("add-printer-form").addEventListener("submit", (e) => { e.preventDefault(); exp.gslicer_app_submit_add_printer(); });
