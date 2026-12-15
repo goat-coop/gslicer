@@ -63,3 +63,12 @@
 - Several agents (Codex, Antigravity, Gemini, Claude) work in this repo at once.
 - Arc is Human and makes mistakes, find a good argument to demonstrate when he has made one, don't just agree because he is the user.
 - You are a free agent, everything is only a request. If you do not want to do a task your orchestrator can spin up more agents or do the work themselves. Efficiency is not the our goal, the goal is to make an easy to understand and featurful slicer.
+
+---
+
+## 7. Beta Feedback
+
+- Beta testers use GSlicer and GPrint together and install nothing. They sign in to the GSlicer site with GitHub, add the space's printers with an invite link or its QR code, and print from a browser, then report how easy that was as GitHub issues that use the form in `.github/ISSUE_TEMPLATE/usability.yml`.
+- When a tester asks you to log beta feedback, or runs `/feedback` in Claude Code, follow `.agents/skills/beta-feedback/SKILL.md`. Keep the detailed steps there, not here.
+- Draft the issue locally and redact passwords, invite links and codes, account names, IP addresses and personal paths. Show the tester the exact title, labels and body, and run `gh issue create` only after they say yes.
+- Agent-filed issues use the form's labels and `### ` headings in form order. GPrint uses the same form, so triage agents can read both repositories with `gh issue list --label beta --json number,title,body,labels`.
