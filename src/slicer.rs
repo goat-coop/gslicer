@@ -1966,9 +1966,9 @@ impl SliceJob {
             if settings.prime_tower {
                 let size = settings.prime_tower_size;
                 let rect = if (b.max.x - b.min.x) < 160.0 {
-                    (b.max.x + 6.0, b.min.y, b.max.x + 6.0 + size, b.min.y + size)
+                    (b.max.x + 10.0, b.min.y, b.max.x + 10.0 + size, b.min.y + size)
                 } else {
-                    (b.min.x, b.max.y + 6.0, b.min.x + size, b.max.y + 6.0 + size)
+                    (b.min.x, b.max.y + 10.0, b.min.x + size, b.max.y + 10.0 + size)
                 };
                 job.prime_tower_rect = Some(rect);
                 for (r_idx, r_layer) in job.raft_layers.iter_mut().enumerate() {
@@ -1977,7 +1977,7 @@ impl SliceJob {
                         &mut r_layer.toolpaths,
                         rect,
                         false,
-                        r_idx == 0,
+                        r_idx,
                         settings.extrusion_width,
                         support_tool,
                         &mut cur_pos,
@@ -3683,7 +3683,7 @@ fn append_prime_tower(
     toolpaths: &mut Vec<ToolpathSegment>,
     rect: (f64, f64, f64, f64),
     dense: bool,
-    first_layer: bool,
+    layer_idx: usize,
     ew: f64,
     tool: u8,
     cur_pos: &mut Option<Vec2>,
@@ -3694,16 +3694,57 @@ fn append_prime_tower(
     if w < ew * 4.0 || d < ew * 4.0 || ew <= 0.0 {
         return;
     }
+    let first_layer = layer_idx == 0;
+
+    // Wide anchor brim on layer 0 so the tower grips the bed.
+    if first_layer {
+        let brim_step = ew * 0.95;
+        for ring in (1..=6).rev() {
+            let off = (ring as f64) * brim_step - 0.5 * ew;
+            let brim = rect_polyline(rx0 - off, ry0 - off, rx1 + off, ry1 + off);
+            append_polyline(toolpaths, &brim, MoveKind::PrimeTower, tool, cur_pos);
+        }
+    }
+
+    // Parabolic arched corner/side buttresses over the lower 14 layers to resist knock-over.
+    if layer_idx < 14 {
+        let t = 1.0 - (layer_idx as f64 / 14.0);
+        let flare = 5.5 * t * t;
+        if flare >= ew {
+            let cx = 0.5 * (rx0 + rx1);
+            let cy = 0.5 * (ry0 + ry1);
+            let buttress_segs = [
+                Segment2D::new(Vec2::new(rx0 - flare, ry0 - flare), Vec2::new(rx0 + ew, ry0 + ew)),
+                Segment2D::new(Vec2::new(rx1 + flare, ry0 - flare), Vec2::new(rx1 - ew, ry0 + ew)),
+                Segment2D::new(Vec2::new(rx1 + flare, ry1 + flare), Vec2::new(rx1 - ew, ry1 - ew)),
+                Segment2D::new(Vec2::new(rx0 - flare, ry1 + flare), Vec2::new(rx0 + ew, ry1 - ew)),
+                Segment2D::new(Vec2::new(cx, ry0 - flare), Vec2::new(cx, ry0 + ew)),
+                Segment2D::new(Vec2::new(cx, ry1 + flare), Vec2::new(cx, ry1 - ew)),
+                Segment2D::new(Vec2::new(rx0 - flare, cy), Vec2::new(rx0 + ew, cy)),
+                Segment2D::new(Vec2::new(rx1 + flare, cy), Vec2::new(rx1 - ew, cy)),
+            ];
+            append_segments_serpentine_with_connect(
+                toolpaths,
+                &buttress_segs,
+                MoveKind::PrimeTower,
+                tool,
+                cur_pos,
+                0.0,
+                &[],
+                &[],
+            );
+        }
+    }
 
     let p0 = 0.5 * ew;
     let outer = rect_polyline(rx0 + p0, ry0 + p0, rx1 - p0, ry1 - p0);
     append_polyline(toolpaths, &outer, MoveKind::PrimeTower, tool, cur_pos);
 
-    if dense || first_layer {
-        let p1 = 1.5 * ew;
-        let inner = rect_polyline(rx0 + p1, ry0 + p1, rx1 - p1, ry1 - p1);
-        append_polyline(toolpaths, &inner, MoveKind::PrimeTower, tool, cur_pos);
+    let p1 = 1.5 * ew;
+    let inner = rect_polyline(rx0 + p1, ry0 + p1, rx1 - p1, ry1 - p1);
+    append_polyline(toolpaths, &inner, MoveKind::PrimeTower, tool, cur_pos);
 
+    if dense || first_layer {
         let spacing = ew * 0.95;
         let angle = if (tool % 2 == 0) ^ first_layer { 0.0 } else { 90.0 };
         let fill_bounds = rect_polyline(rx0 + ew * 2.0, ry0 + ew * 2.0, rx1 - ew * 2.0, ry1 - ew * 2.0);
@@ -3722,8 +3763,10 @@ fn append_prime_tower(
         let mid_x = 0.5 * (rx0 + rx1);
         let mid_y = 0.5 * (ry0 + ry1);
         let braces = [
-            Segment2D::new(Vec2::new(rx0 + ew, mid_y), Vec2::new(rx1 - ew, mid_y)),
-            Segment2D::new(Vec2::new(mid_x, ry0 + ew), Vec2::new(mid_x, ry1 - ew)),
+            Segment2D::new(Vec2::new(rx0 + ew * 1.5, mid_y), Vec2::new(rx1 - ew * 1.5, mid_y)),
+            Segment2D::new(Vec2::new(mid_x, ry0 + ew * 1.5), Vec2::new(mid_x, ry1 - ew * 1.5)),
+            Segment2D::new(Vec2::new(rx0 + ew * 1.5, ry0 + ew * 1.5), Vec2::new(rx1 - ew * 1.5, ry1 - ew * 1.5)),
+            Segment2D::new(Vec2::new(rx0 + ew * 1.5, ry1 - ew * 1.5), Vec2::new(rx1 - ew * 1.5, ry0 + ew * 1.5)),
         ];
         append_segments_serpentine_with_connect(
             toolpaths,
@@ -3912,7 +3955,7 @@ fn build_layer_toolpaths(
                     &mut layer.toolpaths,
                     rect,
                     true,
-                    first_layer,
+                    layer.index,
                     ew,
                     model_tool,
                     &mut cur_pos,
@@ -3944,7 +3987,7 @@ fn build_layer_toolpaths(
                     &mut layer.toolpaths,
                     rect,
                     true,
-                    first_layer,
+                    layer.index,
                     ew,
                     support_tool,
                     &mut cur_pos,
@@ -3967,7 +4010,7 @@ fn build_layer_toolpaths(
                 &mut layer.toolpaths,
                 rect,
                 start_tool != model_tool,
-                first_layer,
+                layer.index,
                 ew,
                 model_tool,
                 &mut cur_pos,
@@ -3999,7 +4042,7 @@ fn build_layer_toolpaths(
                 &mut layer.toolpaths,
                 rect,
                 false,
-                first_layer,
+                layer.index,
                 ew,
                 model_tool,
                 &mut cur_pos,
