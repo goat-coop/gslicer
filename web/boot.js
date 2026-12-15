@@ -239,7 +239,7 @@ function renderPluginList() {
 }
 
 function runGoatLayerHooks(layerCount) {
-    if (!mp || !layerCount) return;
+    if (!mp || !layerCount || !pluginCache.some((p) => p.enabled)) return;
     try {
         const g = mp.pyimport("goat");
         g._run_layer_hooks(layerCount);

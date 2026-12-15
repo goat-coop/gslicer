@@ -35,6 +35,15 @@ if s2 != s:
     open(p, "w", encoding="utf-8").write(s2)
 PY
 
+python3 - "${MPY_DIR}/ports/webassembly/variants/standard/mpconfigvariant.mk" <<'PY'
+import sys
+p = sys.argv[1]
+s = open(p, "r", encoding="utf-8").read()
+if "ASYNCIFY_STACK_SIZE" not in s:
+    s = s.replace("JSFLAGS += -s ASYNCIFY", "JSFLAGS += -s ASYNCIFY -s ASYNCIFY_STACK_SIZE=65536")
+    open(p, "w", encoding="utf-8").write(s)
+PY
+
 NPROC="$(nproc 2>/dev/null || echo 4)"
 make -C "${MPY_DIR}/mpy-cross" CFLAGS_EXTRA="-Wno-error=unterminated-string-initialization" -j"${NPROC}"
 make -C "${MPY_DIR}/ports/webassembly" \
