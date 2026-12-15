@@ -660,6 +660,8 @@ pub struct SliceSettings {
     pub swap_at_layer: Option<usize>,
     #[serde(default = "default_true")]
     pub prime_tower: bool,
+    #[serde(default)]
+    pub prime_and_wipe: bool,
     #[serde(default = "default_prime_tower_size")]
     pub prime_tower_size: f64,
     #[serde(default = "default_tool_change_retract")]
@@ -719,6 +721,7 @@ impl Default for SliceSettings {
             support_tool: None,
             swap_at_layer: None,
             prime_tower: true,
+            prime_and_wipe: false,
             prime_tower_size: 15.0,
             tool_change_retract: 6.0,
             tool_standby_temp_drop: 0,

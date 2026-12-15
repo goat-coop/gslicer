@@ -1731,6 +1731,7 @@ impl Slicer {
             start_tool,
             prime_tower_rect,
             emit_tower_shell,
+            settings.prime_and_wipe,
             settings.extrusion_width,
             settings.combing,
             settings
@@ -1954,6 +1955,10 @@ impl SliceJob {
                 let out_idx = raft_len + m_idx;
                 last_dual = Some(last_dual.map_or(out_idx, |p| p.max(out_idx)));
             }
+        }
+
+        if settings.prime_and_wipe {
+            last_dual = Some(raft_len + total - 1);
         }
 
         if let Some(max_out) = last_dual {
@@ -3883,6 +3888,7 @@ fn build_layer_toolpaths(
     start_tool: u8,
     prime_tower_rect: Option<(f64, f64, f64, f64)>,
     emit_tower_shell: bool,
+    prime_and_wipe: bool,
     ew: f64,
     combing: bool,
     fuzzy_skin: Option<(f64, f64)>,
@@ -3956,11 +3962,11 @@ fn build_layer_toolpaths(
     }
 
     if let Some(rect) = prime_tower_rect {
-        if start_tool != model_tool {
+        if start_tool != model_tool || (prime_and_wipe && emit_tower_shell) {
             append_prime_tower(
                 &mut layer.toolpaths,
                 rect,
-                true,
+                start_tool != model_tool,
                 first_layer,
                 ew,
                 model_tool,
@@ -3988,7 +3994,7 @@ fn build_layer_toolpaths(
     );
 
     if let Some(rect) = prime_tower_rect {
-        if start_tool == model_tool && emit_tower_shell {
+        if start_tool == model_tool && !prime_and_wipe && emit_tower_shell {
             append_prime_tower(
                 &mut layer.toolpaths,
                 rect,

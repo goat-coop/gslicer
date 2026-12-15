@@ -2264,7 +2264,7 @@ impl FrontendApp {
             .active_profile
             .as_ref()
             .is_some_and(|p| p.extruder_count > 1);
-        let (model_tool, support_tool, swap_at_layer, prime_tower, tool_change_retract, tool_standby_temp_drop) =
+        let (model_tool, support_tool, swap_at_layer, prime_tower, prime_and_wipe, tool_change_retract, tool_standby_temp_drop) =
             if is_dual {
                 let mt = host
                     .dom_get_value("set-model-tool")
@@ -2277,13 +2277,18 @@ impl FrontendApp {
                 let swap_n = (parse_f64(&host.dom_get_value("set-swap-layer"), 0.0).round() as i64)
                     .clamp(0, 5000) as usize;
                 let swap = (swap_n > 0).then_some(swap_n);
-                let pt = host.dom_get_value("set-prime-tower").trim() != "off";
+                let pt_val = host.dom_get_value("set-prime-tower");
+                let pt_mode = pt_val.trim();
+                let pt = pt_mode != "off";
+                let pw = pt_mode == "prime_wipe";
                 let tr = parse_f64(&host.dom_get_value("set-tool-retract"), 6.0).clamp(0.0, 20.0);
                 let drop = (parse_f64(&host.dom_get_value("set-standby-drop"), 0.0).round() as i64)
                     .clamp(0, 100) as i32;
-                (mt, st, swap, pt, tr, drop)
+                (mt, st, swap, pt, pw, tr, drop)
             } else {
-                (0, None, None, true, 6.0, 0)
+                let pt_val = host.dom_get_value("set-prime-tower");
+                let pw = pt_val.trim() == "prime_wipe";
+                (0, None, None, true, pw, 6.0, 0)
             };
 
         let mut base = SliceSettings {
@@ -2337,6 +2342,7 @@ impl FrontendApp {
             support_tool,
             swap_at_layer,
             prime_tower,
+            prime_and_wipe,
             prime_tower_size: 15.0,
             tool_change_retract,
             tool_standby_temp_drop,

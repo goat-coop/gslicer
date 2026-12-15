@@ -285,7 +285,7 @@ impl GCodeEmitter {
     /// assert!(gcode.contains("M107"));
     /// assert!(gcode.contains("G0 Z0.200 F1200"));
     /// assert!(gcode.contains("G0 X10.000 Y10.000 F300"));
-    /// let l0 = gcode.split(";LAYER:0").nth(1).unwrap();
+    /// let l0 = gcode.split(";LAYER:0").nth(1).unwrap().split(";END_WIPE").next().unwrap();
     /// assert!(l0.contains("F300"));
     /// assert!(!l0.contains("F7200"));
     ///
@@ -903,7 +903,34 @@ impl GCodeEmitter {
             }
         }
 
-        // Leave any trailing retraction as-is so end_gcode finishes cleanly without oozing.
+        // Snap any trailing ooze string with a fast horizontal travel before end_gcode drops the bed.
+        if !layers.is_empty() && (e_pos > 1.0e-6 || e_since_retract > 1.0e-6 || retracted) {
+            let mut end_last_f: Option<i32> = None;
+            let min_x = if profile.uses_center_origin() {
+                -profile.bed_width * 0.5 + 2.0
+            } else {
+                2.0
+            };
+            let max_x = if profile.uses_center_origin() {
+                profile.bed_width * 0.5 - 2.0
+            } else {
+                profile.bed_width - 2.0
+            };
+            let break_x = if cur_x + 12.0 <= max_x {
+                cur_x + 12.0
+            } else {
+                (cur_x - 12.0).max(min_x)
+            };
+            out.push_str(";END_WIPE\n");
+            emit_travel(
+                &mut out,
+                Vec2::new(break_x, cur_y),
+                travel_f,
+                travel_cmd,
+                is_flashforge,
+                &mut end_last_f,
+            );
+        }
         out.push_str(&profile.format_end_gcode());
         out
     }

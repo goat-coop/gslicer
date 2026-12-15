@@ -2921,3 +2921,32 @@ fn dual_part_mesh_slices_each_part_with_its_assigned_tool() {
     assert!(gcode.contains("T0\n"), "Expected T0 tool select");
     assert!(gcode.contains("T1\n"), "Expected T1 tool select");
 }
+
+#[test]
+fn prime_and_wipe_works_on_single_filament_and_end_travel_breaks_string() {
+    let cube = StlParser::build_unit_cube(8.0);
+    let mut settings = SliceSettings::default();
+    settings.prime_tower = true;
+    settings.prime_and_wipe = true;
+    let layers = Slicer::slice_mesh(&cube, &settings);
+    assert!(!layers.is_empty());
+
+    for l in &layers {
+        assert!(
+            l.toolpaths.iter().any(|s| s.kind == MoveKind::PrimeTower),
+            "Expected PrimeTower wipe moves on layer {}",
+            l.index
+        );
+    }
+
+    let mut dreamer = PrinterProfile::default();
+    dreamer.dialect = "flashforge".into();
+    let gcode = GCodeEmitter::emit(&layers, &dreamer, &settings);
+    let end_pos = gcode.find("M104 S0").expect("end_gcode marker");
+    let before_end = &gcode[..end_pos];
+    let last_line = before_end.lines().last().unwrap_or("");
+    assert!(
+        last_line.contains("F7200") && (last_line.starts_with("G0 X") || last_line.starts_with("G1 X")),
+        "Expected fast horizontal string-break travel before end_gcode, got: {last_line}"
+    );
+}
