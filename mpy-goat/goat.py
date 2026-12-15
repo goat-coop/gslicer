@@ -4,9 +4,11 @@ Compiled into `micropython.wasm` and paired in lockstep with `gslicer.wasm`.
 """
 
 import array
+import io
 import json
 import math
 import struct
+import sys
 import _goat_c
 
 
@@ -35,6 +37,7 @@ class _Registry:
         self.actions = {}
         self.importers = {}
         self.layer_hooks = []
+        self.sources = {}
 
     def ensure_panel(self, pid, title=None):
         for p in self.panels:
@@ -352,23 +355,107 @@ class _StoreApi:
 store = _StoreApi()
 
 
+_LAST_ERROR = None
+
+
+def _last_error_json():
+    return json.dumps(_LAST_ERROR) if _LAST_ERROR else ""
+
+
+def _record_error(exc, default_file=None):
+    global _LAST_ERROR
+    buf = io.StringIO()
+    sys.print_exception(exc, buf)
+    tb = buf.getvalue()
+    fname = default_file or "<tool>"
+    lineno = getattr(exc, "lineno", None)
+    col = getattr(exc, "offset", None)
+    if hasattr(exc, "args") and len(exc.args) >= 2 and isinstance(exc.args[1], tuple):
+        loc = exc.args[1]
+        if len(loc) >= 1 and loc[0]:
+            fname = loc[0]
+        if len(loc) >= 2 and loc[1]:
+            lineno = loc[1]
+        if len(loc) >= 3 and loc[2]:
+            col = loc[2]
+    for line in tb.splitlines():
+        s = line.strip()
+        if s.startswith('File "') and '", line ' in s:
+            try:
+                q1 = s.index('"', 6)
+                f_part = s[6:q1]
+                rest = s[q1 + 9:]
+                n_str = ""
+                for ch in rest:
+                    if ch.isdigit():
+                        n_str += ch
+                    else:
+                        break
+                if f_part:
+                    fname = f_part
+                if n_str:
+                    lineno = int(n_str)
+            except Exception:
+                pass
+    header = fname
+    if lineno:
+        header += ":" + str(lineno)
+        if col:
+            header += ":" + str(col)
+    err_line = tb.strip().splitlines()[-1] if tb.strip() else str(exc)
+    out = [header + ": " + err_line]
+    src_lines = _REG.sources.get(fname)
+    if src_lines and lineno and 1 <= lineno <= len(src_lines):
+        src = src_lines[lineno - 1]
+        ln_s = str(lineno)
+        pad = " " * len(ln_s)
+        out.append("  " + ln_s + " | " + src)
+        if col and col >= 1:
+            out.append("  " + pad + " | " + (" " * (col - 1)) + "^")
+    out.append(tb.rstrip())
+    _LAST_ERROR = {
+        "file": fname,
+        "line": lineno,
+        "col": col,
+        "message": err_line,
+        "formatted": "\n".join(out),
+    }
+
+
 def _reset_registry():
+    global _LAST_ERROR
+    _LAST_ERROR = None
     _REG.reset()
 
 
-def _exec_plugin(plugin_id, code):
+def _exec_plugin(plugin_id, code, filename=None):
+    global _LAST_ERROR
+    _LAST_ERROR = None
+    fname = filename or (plugin_id + ".py")
     _REG.active_plugin = plugin_id
-    ns = {"goat": __import__("goat"), "__name__": "goat_plugin_" + plugin_id}
-    exec(code, ns, ns)
-    ui.flush()
+    _REG.sources[fname] = code.splitlines()
+    ns = {"goat": __import__("goat"), "__name__": "goat_tool_" + plugin_id}
+    try:
+        compiled = compile(code, fname, "exec")
+        exec(compiled, ns, ns)
+        ui.flush()
+    except Exception as exc:
+        _record_error(exc, fname)
+        raise
 
 
 def _trigger_action(plugin_id, ctrl_id):
+    global _LAST_ERROR
+    _LAST_ERROR = None
     fn = _REG.actions.get((plugin_id, ctrl_id))
     if fn is None:
         return False
-    fn(ui.values(plugin_id))
-    return True
+    try:
+        fn(ui.values(plugin_id))
+        return True
+    except Exception as exc:
+        _record_error(exc, plugin_id + ".py")
+        raise
 
 
 def _has_importer(filename):
@@ -380,32 +467,44 @@ def _has_importer(filename):
 
 
 def _run_importer(filename, data_bytes=None):
+    global _LAST_ERROR
+    _LAST_ERROR = None
     if data_bytes is None:
         data_bytes = _goat_c.take_pending_file_bytes()
     low = filename.lower()
     for ext, fn in _REG.importers.items():
         if low.endswith(ext):
-            fn(filename, data_bytes)
-            return True
+            try:
+                fn(filename, data_bytes)
+                return True
+            except Exception as exc:
+                _record_error(exc, filename)
+                raise
     return False
 
 
 def _run_layer_hooks(layer_count):
+    global _LAST_ERROR
+    _LAST_ERROR = None
     if not _REG.layer_hooks or layer_count <= 0:
         return False
     all_vals = ui.values()
     modified = False
-    for idx in range(layer_count):
-        raw = _goat_c.export_layer_json(idx)
-        if not raw:
-            continue
-        layer_obj = json.loads(raw)
-        for fn in _REG.layer_hooks:
-            res = fn(layer_obj, all_vals)
-            if isinstance(res, dict):
-                layer_obj = res
-        _goat_c.import_layer_json(idx, json.dumps(layer_obj))
-        modified = True
-    if modified:
-        _goat_c.repackage()
-    return modified
+    try:
+        for idx in range(layer_count):
+            raw = _goat_c.export_layer_json(idx)
+            if not raw:
+                continue
+            layer_obj = json.loads(raw)
+            for fn in _REG.layer_hooks:
+                res = fn(layer_obj, all_vals)
+                if isinstance(res, dict):
+                    layer_obj = res
+            _goat_c.import_layer_json(idx, json.dumps(layer_obj))
+            modified = True
+        if modified:
+            _goat_c.repackage()
+        return modified
+    except Exception as exc:
+        _record_error(exc)
+        raise

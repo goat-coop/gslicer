@@ -147,9 +147,9 @@
                     <button id="tab-btn-basic" class="tab-btn active" type="button">Basic</button>
                     <button id="tab-btn-speed" class="tab-btn" type="button">Speed</button>
                     <button id="tab-btn-supports" class="tab-btn" type="button">Supports</button>
-                    <button id="tab-btn-tools" class="tab-btn" type="button">Tools / CMYK</button>
+                    <button id="tab-btn-tools" class="tab-btn" type="button">Extruders</button>
                     <button id="tab-btn-pose" class="tab-btn" type="button">Place</button>
-                    <button id="tab-btn-plugins" class="tab-btn" type="button">Plugins</button>
+                    <button id="tab-btn-plugins" class="tab-btn" type="button">Tools</button>
                 </div>
 
                 <div id="tab-pane-basic" class="tab-pane">
@@ -196,10 +196,6 @@
                         <label class="setting-field">
                             <span>Bed Temp (°C)</span>
                             <input id="set-bed-temp" type="number" step="5" min="0" max="130" value="80">
-                        </label>
-                        <label class="setting-field setting-field-full">
-                            <span>Plugin Repository URL</span>
-                            <input id="set-plugin-repo" type="text" value="https://github.com/goat-coop/plugins" placeholder="https://github.com/goat-coop/plugins or file://...">
                         </label>
                     </div>
                 </div>
@@ -415,35 +411,26 @@
 
                 <div id="tab-pane-plugins" class="tab-pane hidden">
                     <div class="plugin-toolbar">
-                        <label class="btn btn-sm btn-secondary file-btn">
-                            <span>Install .py</span>
-                            <input id="plugin-file-input" type="file" accept=".py" hidden>
-                        </label>
-                        <button id="btn-new-plugin" class="btn btn-sm btn-secondary" type="button">+ New Script</button>
-                        <button id="btn-refresh-repo" class="btn btn-sm btn-secondary" type="button">Browse Repo</button>
+                        <button id="btn-load-tool" class="btn btn-sm btn-primary" type="button">Load .py</button>
+                        <input id="plugin-file-input" type="file" accept=".py" hidden>
+                        <a class="btn btn-sm btn-secondary" href="https://github.com/goat-coop/plugins" target="_blank" rel="noopener">Examples</a>
                         <a class="btn btn-sm btn-secondary" href="/goat-guide.md" target="_blank" rel="noopener">Guide</a>
                         <div class="plugin-url-row">
                             <input id="plugin-url-input" type="url" placeholder="https://github.com/... or raw .py URL">
-                            <button id="btn-install-plugin-url" class="btn btn-sm btn-primary" type="button">Install URL</button>
+                            <button id="btn-install-plugin-url" class="btn btn-sm btn-secondary" type="button">Load URL</button>
                         </div>
                     </div>
-                    <div id="plugin-repo-list" class="plugin-list hidden"></div>
                     <div id="plugin-list" class="plugin-list"></div>
-                    <div id="plugin-editor-wrap" class="hidden" style="margin-top:0.5rem;">
-                        <div class="form-row" style="display:flex;gap:0.4rem;align-items:center;margin-bottom:0.35rem;">
-                            <input id="plugin-edit-name" type="text" placeholder="my_plugin.py" style="flex:1;">
-                            <button id="btn-save-run-plugin" class="btn btn-sm btn-primary" type="button">Save &amp; Run</button>
-                            <button id="btn-close-editor" class="btn btn-sm btn-secondary" type="button">Close</button>
-                        </div>
-                        <textarea id="plugin-edit-code" rows="10" spellcheck="false" style="width:100%;font-family:monospace;font-size:12px;background:#0f141c;color:#e5e7eb;border:1px solid #2b3445;border-radius:6px;padding:0.5rem;resize:vertical;"></textarea>
-                    </div>
                     <div id="goat-panels-root" class="goat-panels-root"></div>
                     <div style="margin-top:0.5rem;">
-                        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:0.25rem;">
-                            <span style="font-size:0.78rem;color:#9ca3af;">Python Console / Debugger</span>
-                            <button id="btn-clear-console" class="btn btn-sm btn-secondary" type="button">Clear</button>
+                        <div style="display:flex;justify-content:space-between;align-items:center;gap:0.35rem;margin-bottom:0.25rem;">
+                            <span style="font-size:0.78rem;color:#9ca3af;">Tool Console</span>
+                            <div style="display:flex;gap:0.35rem;">
+                                <button id="btn-copy-console" class="btn btn-sm btn-secondary" type="button">Copy Error</button>
+                                <button id="btn-clear-console" class="btn btn-sm btn-secondary" type="button">Clear</button>
+                            </div>
                         </div>
-                        <pre id="plugin-console" style="margin:0;max-height:140px;overflow:auto;font-family:monospace;font-size:11px;background:#0b0f16;color:#cbd5e1;border:1px solid #232b38;border-radius:6px;padding:0.45rem;white-space:pre-wrap;"></pre>
+                        <pre id="plugin-console" style="margin:0;max-height:160px;overflow:auto;font-family:monospace;font-size:11px;background:#0b0f16;color:#cbd5e1;border:1px solid #232b38;border-radius:6px;padding:0.45rem;white-space:pre-wrap;"></pre>
                     </div>
                 </div>
             </section>
