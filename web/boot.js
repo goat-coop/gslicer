@@ -235,11 +235,10 @@ function renderGoatPanels() {
                 btn.type = "button";
                 btn.className = "btn btn-sm btn-primary";
                 btn.textContent = c.label || c.id;
-                btn.addEventListener("click", () => {
+                btn.addEventListener("click", async () => {
                     if (!mp) return;
                     try {
-                        const g = mp.pyimport("goat");
-                        g._trigger_action(panel.plugin, c.id);
+                        await mp.runPythonAsync(`import goat\ngoat._trigger_action(${JSON.stringify(panel.plugin)}, ${JSON.stringify(c.id)})`);
                     } catch (err) {
                         reportGoatError(`Tool '${panel.plugin}'`, err);
                     }
@@ -325,7 +324,8 @@ async function syncGoatPlugins() {
     for (const p of pluginCache) {
         if (!p.enabled) continue;
         try {
-            g._exec_plugin(p.id, p.code, p.name || `${p.id}.py`);
+            const fname = p.name || `${p.id}.py`;
+            await mp.runPythonAsync(`import goat\ngoat._exec_plugin(${JSON.stringify(p.id)}, ${JSON.stringify(p.code)}, ${JSON.stringify(fname)})`);
         } catch (err) {
             reportGoatError(`Tool '${p.name || p.id}'`, err);
         }
@@ -399,11 +399,10 @@ function renderPluginList() {
     }
 }
 
-function runGoatLayerHooks(layerCount) {
+async function runGoatLayerHooks(layerCount) {
     if (!mp || !layerCount || !pluginCache.some((p) => p.enabled)) return;
     try {
-        const g = mp.pyimport("goat");
-        g._run_layer_hooks(layerCount);
+        await mp.runPythonAsync(`import goat\ngoat._run_layer_hooks(${layerCount | 0})`);
     } catch (err) {
         reportGoatError("Layer hook", err);
     }
@@ -575,29 +574,29 @@ async function loadMicroPythonWasm() {
     const mod = await import(`${assetBase}/micropython.mjs`);
     return mod.loadMicroPython({
         url: `${assetBase}/micropython.wasm`,
+        heapsize: 128 * 1024 * 1024,
         stdout: (line) => { console.log("[mpy]", line); appendPyLog(line, false); },
         stderr: (line) => { console.error("[mpy]", line); appendPyLog(line, true); },
     });
 }
 
-function handleModelFile(file) {
-    return file.arrayBuffer().then((ab) => {
-        const bytes = new Uint8Array(ab);
-        if (mp) {
-            try {
-                const g = mp.pyimport("goat");
-                if (g._has_importer(file.name)) {
-                    globalThis.__gslicerGoatHost._pendingFile = bytes;
-                    g._run_importer(file.name);
-                    return;
-                }
-            } catch (err) {
-                reportGoatError(`Importer '${file.name}'`, err);
+async function handleModelFile(file) {
+    const ab = await file.arrayBuffer();
+    const bytes = new Uint8Array(ab);
+    if (mp) {
+        try {
+            const g = mp.pyimport("goat");
+            if (g._has_importer(file.name)) {
+                globalThis.__gslicerGoatHost._pendingFile = bytes;
+                await mp.runPythonAsync(`import goat\ngoat._run_importer(${JSON.stringify(file.name)})`);
                 return;
             }
+        } catch (err) {
+            reportGoatError(`Importer '${file.name}'`, err);
+            return;
         }
-        withBytes(enc.encode(file.name), (np, nl) => withBytes(bytes, (bp, bl) => exp.gslicer_app_load_stl(np, nl, bp, bl)));
-    });
+    }
+    withBytes(enc.encode(file.name), (np, nl) => withBytes(bytes, (bp, bl) => exp.gslicer_app_load_stl(np, nl, bp, bl)));
 }
 
 async function refreshQueueAndFilament() {

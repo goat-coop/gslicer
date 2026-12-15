@@ -384,7 +384,7 @@ def _record_error(exc, default_file=None):
             try:
                 q1 = s.index('"', 6)
                 f_part = s[6:q1]
-                rest = s[q1 + 9:]
+                rest = s[q1 + 8:]
                 n_str = ""
                 for ch in rest:
                     if ch.isdigit():
