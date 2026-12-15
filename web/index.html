@@ -291,6 +291,16 @@
                 </div>
 
                 <div id="tab-pane-tools" class="tab-pane hidden">
+                    <div class="settings-grid" style="margin-bottom:0.65rem;">
+                        <label class="setting-field setting-field-full">
+                            <span>Prime Tower</span>
+                            <select id="set-prime-tower">
+                                <option value="on" selected>On (15 mm)</option>
+                                <option value="prime_wipe">Prime &amp; Wipe (Always)</option>
+                                <option value="off">Off</option>
+                            </select>
+                        </label>
+                    </div>
                     <div id="dual-extruder-panel" class="dual-extruder-section hidden">
                         <div class="dual-section-title">Multi-Extruder (Up to 8 Tools)</div>
                         <div class="settings-grid">
@@ -328,14 +338,6 @@
                             <label class="setting-field">
                                 <span>Swap at Layer (0=off)</span>
                                 <input id="set-swap-layer" type="number" step="1" min="0" max="5000" value="0" title="Switch filament toolhead starting at this layer (0 disables mid-print swap)">
-                            </label>
-                            <label class="setting-field">
-                                <span>Prime Tower</span>
-                                <select id="set-prime-tower">
-                                    <option value="on" selected>On (15 mm)</option>
-                                    <option value="prime_wipe">Prime &amp; Wipe (Always)</option>
-                                    <option value="off">Off</option>
-                                </select>
                             </label>
                             <label class="setting-field">
                                 <span>Tool Retract (mm)</span>

@@ -1966,9 +1966,9 @@ impl SliceJob {
             if settings.prime_tower {
                 let size = settings.prime_tower_size;
                 let rect = if (b.max.x - b.min.x) < 160.0 {
-                    (b.max.x + 10.0, b.min.y, b.max.x + 10.0 + size, b.min.y + size)
+                    (b.max.x + 15.0, b.min.y, b.max.x + 15.0 + size, b.min.y + size)
                 } else {
-                    (b.min.x, b.max.y + 10.0, b.min.x + size, b.max.y + 10.0 + size)
+                    (b.min.x, b.max.y + 15.0, b.min.x + size, b.max.y + 15.0 + size)
                 };
                 job.prime_tower_rect = Some(rect);
                 for (r_idx, r_layer) in job.raft_layers.iter_mut().enumerate() {
@@ -3699,17 +3699,17 @@ fn append_prime_tower(
     // Wide anchor brim on layer 0 so the tower grips the bed.
     if first_layer {
         let brim_step = ew * 0.95;
-        for ring in (1..=6).rev() {
+        for ring in (1..=12).rev() {
             let off = (ring as f64) * brim_step - 0.5 * ew;
             let brim = rect_polyline(rx0 - off, ry0 - off, rx1 + off, ry1 + off);
             append_polyline(toolpaths, &brim, MoveKind::PrimeTower, tool, cur_pos);
         }
     }
 
-    // Parabolic arched corner/side buttresses over the lower 14 layers to resist knock-over.
-    if layer_idx < 14 {
-        let t = 1.0 - (layer_idx as f64 / 14.0);
-        let flare = 5.5 * t * t;
+    // Parabolic arched corner/side buttresses over the lower 18 layers to resist knock-over.
+    if layer_idx < 18 {
+        let t = 1.0 - (layer_idx as f64 / 18.0);
+        let flare = 11.0 * t * t;
         if flare >= ew {
             let cx = 0.5 * (rx0 + rx1);
             let cy = 0.5 * (ry0 + ry1);
