@@ -14,12 +14,13 @@
 
 #define GOAT_ABI_VERSION 1
 
-EM_JS(int, goat_js_load_triangles, (const char *name_ptr, int name_len, const void *data_ptr, int float_len), {
+EM_JS(int, goat_js_load_triangles_tools, (const char *name_ptr, int name_len, const void *data_ptr, int float_len, const void *tools_ptr, int tools_len), {
     const host = globalThis.__gslicerGoatHost;
     if (!host || typeof host.loadTrianglesF32 !== "function") return -1;
     const name = UTF8ToString(name_ptr, name_len);
     const view = new Float32Array(HEAPU8.buffer, data_ptr, float_len).slice();
-    return host.loadTrianglesF32(name, view) | 0;
+    const tools = (tools_ptr && tools_len > 0) ? new Uint8Array(HEAPU8.buffer, tools_ptr, tools_len).slice() : null;
+    return host.loadTrianglesF32(name, view, tools) | 0;
 });
 
 EM_JS(int, goat_js_layer_count, (void), {
@@ -151,10 +152,26 @@ static mp_obj_t goat_load_triangles_f32(mp_obj_t name_obj, mp_obj_t buf_obj) {
         mp_raise_ValueError(MP_ERROR_TEXT("triangle buffer length must be a non-empty multiple of 4 bytes"));
     }
     int float_len = (int)(bufinfo.len / 4);
-    int rc = goat_js_load_triangles(name_ptr, (int)name_len, bufinfo.buf, float_len);
+    int rc = goat_js_load_triangles_tools(name_ptr, (int)name_len, bufinfo.buf, float_len, NULL, 0);
     return mp_obj_new_int(rc);
 }
 static MP_DEFINE_CONST_FUN_OBJ_2(goat_load_triangles_f32_obj, goat_load_triangles_f32);
+
+static mp_obj_t goat_load_triangles_tools_f32(mp_obj_t name_obj, mp_obj_t buf_obj, mp_obj_t tools_obj) {
+    size_t name_len = 0;
+    const char *name_ptr = mp_obj_str_get_data(name_obj, &name_len);
+    mp_buffer_info_t bufinfo;
+    mp_get_buffer_raise(buf_obj, &bufinfo, MP_BUFFER_READ);
+    if (bufinfo.len == 0 || (bufinfo.len % 4) != 0) {
+        mp_raise_ValueError(MP_ERROR_TEXT("triangle buffer length must be a non-empty multiple of 4 bytes"));
+    }
+    mp_buffer_info_t toolsinfo;
+    mp_get_buffer_raise(tools_obj, &toolsinfo, MP_BUFFER_READ);
+    int float_len = (int)(bufinfo.len / 4);
+    int rc = goat_js_load_triangles_tools(name_ptr, (int)name_len, bufinfo.buf, float_len, toolsinfo.buf, (int)toolsinfo.len);
+    return mp_obj_new_int(rc);
+}
+static MP_DEFINE_CONST_FUN_OBJ_3(goat_load_triangles_tools_f32_obj, goat_load_triangles_tools_f32);
 
 static mp_obj_t goat_layer_count(void) {
     return mp_obj_new_int(goat_js_layer_count());
@@ -240,6 +257,7 @@ static const mp_rom_map_elem_t goat_c_module_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR___name__), MP_ROM_QSTR(MP_QSTR__goat_c) },
     { MP_ROM_QSTR(MP_QSTR_abi_version), MP_ROM_PTR(&goat_abi_version_obj) },
     { MP_ROM_QSTR(MP_QSTR_load_triangles_f32), MP_ROM_PTR(&goat_load_triangles_f32_obj) },
+    { MP_ROM_QSTR(MP_QSTR_load_triangles_tools_f32), MP_ROM_PTR(&goat_load_triangles_tools_f32_obj) },
     { MP_ROM_QSTR(MP_QSTR_layer_count), MP_ROM_PTR(&goat_layer_count_obj) },
     { MP_ROM_QSTR(MP_QSTR_export_layer_json), MP_ROM_PTR(&goat_export_layer_json_obj) },
     { MP_ROM_QSTR(MP_QSTR_import_layer_json), MP_ROM_PTR(&goat_import_layer_json_obj) },

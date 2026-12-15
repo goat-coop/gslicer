@@ -255,9 +255,13 @@ class Mesh:
 class _MeshApi:
     Mesh = Mesh
 
-    def submit(self, mesh_obj, name=None):
+    def submit(self, mesh_obj, name=None, tools=None):
         arr = mesh_obj.to_f32_array() if isinstance(mesh_obj, Mesh) else mesh_obj
-        rc = _goat_c.load_triangles_f32(name or getattr(mesh_obj, "name", "script_mesh"), arr)
+        mname = name or getattr(mesh_obj, "name", "script_mesh")
+        if tools is not None:
+            rc = _goat_c.load_triangles_tools_f32(mname, arr, tools)
+        else:
+            rc = _goat_c.load_triangles_f32(mname, arr)
         if rc != 0:
             raise RuntimeError("gslicer failed to load script triangles")
         return rc

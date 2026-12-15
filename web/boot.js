@@ -409,9 +409,14 @@ async function runGoatLayerHooks(layerCount) {
 }
 
 globalThis.__gslicerGoatHost = {
-    loadTrianglesF32: (name, float32Arr) => {
+    loadTrianglesF32: (name, float32Arr, toolsArr = null) => {
         if (!exp) return -1;
         const nb = enc.encode(name || "script_mesh");
+        if (toolsArr && toolsArr.byteLength > 0 && exp.gslicer_app_load_triangles_tools_f32) {
+            return withBytes(nb, (np, nl) => withF32(float32Arr, (fp, fl) =>
+                withBytes(toolsArr, (tp, tl) => exp.gslicer_app_load_triangles_tools_f32(np, nl, fp, fl, tp, tl))
+            ));
+        }
         return withBytes(nb, (np, nl) => withF32(float32Arr, (fp, fl) => exp.gslicer_app_load_triangles_f32(np, nl, fp, fl)));
     },
     layerCount: () => (exp ? exp.gslicer_app_layer_count() >>> 0 : 0),

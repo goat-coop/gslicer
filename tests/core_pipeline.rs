@@ -2889,3 +2889,35 @@ fn per_segment_cmyk_mix_emits_changes_and_colors_viewport() {
     assert!((floats[3] - 0.0).abs() < 1e-5 && (floats[4] - 1.0).abs() < 1e-5 && (floats[5] - 1.0).abs() < 1e-5);
     assert!((floats[27] - 1.0).abs() < 1e-5 && (floats[28] - 0.0).abs() < 1e-5 && (floats[29] - 1.0).abs() < 1e-5);
 }
+
+#[test]
+fn dual_part_mesh_slices_each_part_with_its_assigned_tool() {
+    let mut left_box = StlParser::build_unit_cube(8.0);
+    left_box.translate(Vec3::new(-8.0, 0.0, 0.0));
+    let mut right_box = StlParser::build_unit_cube(8.0);
+    right_box.translate(Vec3::new(8.0, 0.0, 0.0));
+
+    let mut combined = Mesh::new("dual_parts");
+    for tri in left_box.triangles {
+        combined.add_triangle_with_tool(tri, 0);
+    }
+    for tri in right_box.triangles {
+        combined.add_triangle_with_tool(tri, 1);
+    }
+
+    let mut settings = SliceSettings::default();
+    settings.prime_tower = true;
+    let layers = Slicer::slice_mesh(&combined, &settings);
+    assert!(!layers.is_empty());
+
+    let has_t0 = layers[0].toolpaths.iter().any(|s| s.kind != MoveKind::Travel && s.tool == 0);
+    let has_t1 = layers[0].toolpaths.iter().any(|s| s.kind != MoveKind::Travel && s.tool == 1);
+    assert!(has_t0 && has_t1, "Expected both T0 and T1 extrusions on layer 0");
+
+    let mut dreamer = PrinterProfile::default();
+    dreamer.dialect = "flashforge".into();
+    dreamer.extruder_count = 2;
+    let gcode = GCodeEmitter::emit(&layers, &dreamer, &settings);
+    assert!(gcode.contains("T0\n"), "Expected T0 tool select");
+    assert!(gcode.contains("T1\n"), "Expected T1 tool select");
+}

@@ -555,10 +555,21 @@ impl FrontendApp {
         name: &str,
         floats: &[f32],
     ) -> i32 {
+        self.load_triangles_tools_f32(host, name, floats, &[])
+    }
+
+    /// Loads raw `f32` triangle coordinates (`9 * N` floats) and optional per-triangle extruder tools (`N` bytes).
+    pub fn load_triangles_tools_f32(
+        &mut self,
+        host: &mut impl FrontendHost,
+        name: &str,
+        floats: &[f32],
+        tools: &[u8],
+    ) -> i32 {
         self.reset_pose_inputs(host);
         self.runtime.last_error.clear();
         let opts = self.mesh_load_opts(name, 20.0);
-        match self.runtime.load_triangles_f32(floats, &opts) {
+        match self.runtime.load_triangles_tools_f32(floats, tools, &opts) {
             Ok(stats) => {
                 self.upload_loaded_mesh(
                     host,

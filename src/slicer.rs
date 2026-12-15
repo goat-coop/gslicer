@@ -1779,6 +1779,7 @@ fn last_extrude_tool(layer: &SliceLayer, fallback: u8) -> u8 {
 pub struct SliceJob {
     settings: SliceSettings,
     bins: Vec<Vec<Triangle>>,
+    tool_bins: Vec<(u8, Vec<Vec<Triangle>>)>,
     raw_slices: Vec<Option<Vec<Segment2D>>>,
     slice_zs: Vec<f64>,
     print_zs: Vec<f64>,
@@ -1800,6 +1801,7 @@ impl SliceJob {
         let mut job = Self {
             settings: settings.clone(),
             bins: Vec::new(),
+            tool_bins: Vec::new(),
             raw_slices: Vec::new(),
             slice_zs: Vec::new(),
             print_zs: Vec::new(),
@@ -1849,8 +1851,18 @@ impl SliceJob {
             return job;
         }
 
+        let distinct_tools = mesh.distinct_tools();
+        let multi_part_tools = distinct_tools.len() > 1
+            || (distinct_tools.len() == 1 && distinct_tools[0] != settings.model_tool);
+        if multi_part_tools {
+            job.tool_bins = distinct_tools
+                .iter()
+                .map(|&t| (t, vec![Vec::new(); total]))
+                .collect();
+        }
+
         let lh = settings.layer_height;
-        for &tri in &mesh.triangles {
+        for (tri_idx, &tri) in mesh.triangles.iter().enumerate() {
             let t_min = tri.v0.z.min(tri.v1.z).min(tri.v2.z);
             let t_max = tri.v0.z.max(tri.v1.z).max(tri.v2.z);
             let first_idx = ((t_min - z0) / lh).floor().max(0.0) as usize;
@@ -1858,6 +1870,14 @@ impl SliceJob {
             if first_idx <= last_idx {
                 for bin in &mut job.bins[first_idx..=last_idx] {
                     bin.push(tri);
+                }
+                if multi_part_tools {
+                    let t = mesh.triangle_tools[tri_idx];
+                    if let Some((_, tb)) = job.tool_bins.iter_mut().find(|(tool, _)| *tool == t) {
+                        for bin in &mut tb[first_idx..=last_idx] {
+                            bin.push(tri);
+                        }
+                    }
                 }
             }
         }
@@ -1912,6 +1932,17 @@ impl SliceJob {
         }
         for m_idx in 0..total {
             let mt = model_tool_for(m_idx, settings);
+            if multi_part_tools {
+                let active_tools = job
+                    .tool_bins
+                    .iter()
+                    .filter(|(_, tb)| !tb[m_idx].is_empty())
+                    .count();
+                if active_tools > 1 {
+                    let out_idx = raft_len + m_idx;
+                    last_dual = Some(last_dual.map_or(out_idx, |p| p.max(out_idx)));
+                }
+            }
             if settings.support_type != SupportType::None
                 && support_tool != mt
                 && job.support_plan.has_raw_supports(m_idx)
@@ -2024,30 +2055,82 @@ impl SliceJob {
             .collect();
 
         let plan = (self.settings.support_type != SupportType::None).then_some(&self.support_plan);
-        let model_tool = model_tool_for(model_idx, &self.settings);
-        let support_tool = self.settings.support_tool.unwrap_or(model_tool);
         let emit_tower_shell =
             self.prime_tower_rect.is_some() && output_idx <= self.prime_tower_max_output_layer;
-        let layer = Slicer::slice_layer_with_supports(
-            &self.bins[model_idx],
-            self.raw_slices[model_idx].as_deref(),
-            &neighbor_slices,
-            model_idx,
-            output_idx,
-            model_total,
-            self.shadow_area,
-            self.slice_zs[model_idx],
-            self.print_zs[model_idx] + self.raft_z_offset,
-            self.layer_heights[model_idx],
-            &self.settings,
-            plan,
-            model_tool,
-            support_tool,
-            self.prev_tool,
-            self.prime_tower_rect,
-            emit_tower_shell,
-        );
-        self.prev_tool = last_extrude_tool(&layer, self.prev_tool);
+        let layer = if self.tool_bins.is_empty() {
+            let model_tool = model_tool_for(model_idx, &self.settings);
+            let support_tool = self.settings.support_tool.unwrap_or(model_tool);
+            let l = Slicer::slice_layer_with_supports(
+                &self.bins[model_idx],
+                self.raw_slices[model_idx].as_deref(),
+                &neighbor_slices,
+                model_idx,
+                output_idx,
+                model_total,
+                self.shadow_area,
+                self.slice_zs[model_idx],
+                self.print_zs[model_idx] + self.raft_z_offset,
+                self.layer_heights[model_idx],
+                &self.settings,
+                plan,
+                model_tool,
+                support_tool,
+                self.prev_tool,
+                self.prime_tower_rect,
+                emit_tower_shell,
+            );
+            self.prev_tool = last_extrude_tool(&l, self.prev_tool);
+            l
+        } else {
+            let print_z = self.print_zs[model_idx] + self.raft_z_offset;
+            let layer_h = self.layer_heights[model_idx];
+            let slice_z = self.slice_zs[model_idx];
+            let mut combined = SliceLayer::new(output_idx, print_z, layer_h);
+            let mut first_part = true;
+            for &(part_tool, ref tb) in &self.tool_bins {
+                if tb[model_idx].is_empty() {
+                    continue;
+                }
+                let mut part_neighbors: Vec<Vec<Segment2D>> = Vec::new();
+                for &k in &neighbor_indices {
+                    part_neighbors.push(slice_bin_segments(&tb[k], self.slice_zs[k]));
+                }
+                let part_neighbor_refs: Vec<&[Segment2D]> =
+                    part_neighbors.iter().map(|v| v.as_slice()).collect();
+                let support_tool = self.settings.support_tool.unwrap_or(part_tool);
+                let mut part_layer = Slicer::slice_layer_with_supports(
+                    &tb[model_idx],
+                    None,
+                    &part_neighbor_refs,
+                    model_idx,
+                    output_idx,
+                    model_total,
+                    self.shadow_area,
+                    slice_z,
+                    print_z,
+                    layer_h,
+                    &self.settings,
+                    if first_part { plan } else { None },
+                    part_tool,
+                    support_tool,
+                    self.prev_tool,
+                    self.prime_tower_rect,
+                    emit_tower_shell && first_part,
+                );
+                if !first_part {
+                    part_layer.toolpaths.retain(|s| s.kind != MoveKind::Skirt);
+                }
+                self.prev_tool = last_extrude_tool(&part_layer, self.prev_tool);
+                combined.contours.extend(part_layer.contours);
+                combined.skirt.extend(part_layer.skirt);
+                combined.perimeters.extend(part_layer.perimeters);
+                combined.infill.extend(part_layer.infill);
+                combined.supports.extend(part_layer.supports);
+                combined.toolpaths.extend(part_layer.toolpaths);
+                first_part = false;
+            }
+            combined
+        };
         self.layers.push(layer);
         if model_idx >= self.settings.bottom_solid_layers {
             self.raw_slices[model_idx - self.settings.bottom_solid_layers] = None;

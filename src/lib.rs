@@ -282,10 +282,30 @@ impl WasmRuntime {
         floats: &[f32],
         opts: &MeshLoadOpts,
     ) -> Result<MeshStats, String> {
+        self.load_triangles_tools_f32(floats, &[], opts)
+    }
+
+    /// Builds a mesh from tightly packed `f32` triangle coordinates (`9 * N` floats)
+    /// and optional per-triangle extruder tool indices (`N` bytes, `0..=7`).
+    pub fn load_triangles_tools_f32(
+        &mut self,
+        floats: &[f32],
+        tools: &[u8],
+        opts: &MeshLoadOpts,
+    ) -> Result<MeshStats, String> {
         if floats.len() < 9 || floats.len() % 9 != 0 {
             return Err(format!(
                 "Expected non-empty multiple of 9 floats, got {}",
                 floats.len()
+            ));
+        }
+        let tri_count = floats.len() / 9;
+        if !tools.is_empty() && tools.len() != tri_count {
+            return Err(format!(
+                "Expected {} tool bytes for {} triangles, got {}",
+                tri_count,
+                tri_count,
+                tools.len()
             ));
         }
         let name = if opts.name.trim().is_empty() {
@@ -294,15 +314,20 @@ impl WasmRuntime {
             opts.name.trim()
         };
         let mut mesh = Mesh::new(name);
-        for chunk in floats.chunks_exact(9) {
+        for (i, chunk) in floats.chunks_exact(9).enumerate() {
             if chunk.iter().any(|v| !v.is_finite()) {
                 return Err("Triangle coordinate is non-finite".into());
             }
-            mesh.add_triangle(Triangle::new(
+            let tri = Triangle::new(
                 Vec3::new(chunk[0] as f64, chunk[1] as f64, chunk[2] as f64),
                 Vec3::new(chunk[3] as f64, chunk[4] as f64, chunk[5] as f64),
                 Vec3::new(chunk[6] as f64, chunk[7] as f64, chunk[8] as f64),
-            ));
+            );
+            if tools.is_empty() {
+                mesh.add_triangle(tri);
+            } else {
+                mesh.add_triangle_with_tool(tri, tools[i].min(7));
+            }
         }
         mesh.center_on_bed_with_origin(opts.bed_width, opts.bed_depth, opts.center_origin);
         self.base_mesh = Some(mesh.clone());
@@ -922,15 +947,39 @@ pub unsafe extern "C" fn gslicer_app_load_triangles_f32(
     floats_ptr: *const f32,
     float_len: usize,
 ) -> i32 {
+    gslicer_app_load_triangles_tools_f32(
+        name_ptr,
+        name_len,
+        floats_ptr,
+        float_len,
+        core::ptr::null(),
+        0,
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn gslicer_app_load_triangles_tools_f32(
+    name_ptr: *const u8,
+    name_len: usize,
+    floats_ptr: *const f32,
+    float_len: usize,
+    tools_ptr: *const u8,
+    tools_len: usize,
+) -> i32 {
     let name = read_utf8(name_ptr, name_len);
     let floats = if floats_ptr.is_null() || float_len == 0 {
         &[]
     } else {
         slice::from_raw_parts(floats_ptr, float_len)
     };
+    let tools = if tools_ptr.is_null() || tools_len == 0 {
+        &[]
+    } else {
+        slice::from_raw_parts(tools_ptr, tools_len)
+    };
     let mut app = app().lock().unwrap();
     let mut host = WasmHost;
-    app.load_triangles_f32(&mut host, name, floats)
+    app.load_triangles_tools_f32(&mut host, name, floats, tools)
 }
 
 #[no_mangle]

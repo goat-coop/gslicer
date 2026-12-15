@@ -462,6 +462,8 @@ impl Triangle {
 pub struct Mesh {
     pub name: String,
     pub triangles: Vec<Triangle>,
+    /// Optional per-triangle extruder index (`0..=7`). When empty, `settings.model_tool` applies to all triangles.
+    pub triangle_tools: Vec<u8>,
 }
 
 impl Default for Mesh {
@@ -476,12 +478,47 @@ impl Mesh {
         Self {
             name: name.into(),
             triangles: Vec::new(),
+            triangle_tools: Vec::new(),
         }
     }
 
     /// Appends a triangle to the mesh.
     pub fn add_triangle(&mut self, tri: Triangle) {
+        if !self.triangle_tools.is_empty() {
+            self.triangle_tools.push(0);
+        }
         self.triangles.push(tri);
+    }
+
+    /// Appends a triangle assigned to a specific extruder tool index (`0..=7`).
+    ///
+    /// ```
+    /// use gslicer::{Mesh, Triangle, Vec3};
+    /// let mut mesh = Mesh::new("dual");
+    /// let t = Triangle::new(Vec3::default(), Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
+    /// mesh.add_triangle_with_tool(t, 0);
+    /// mesh.add_triangle_with_tool(t, 1);
+    /// assert_eq!(mesh.distinct_tools(), vec![0, 1]);
+    /// ```
+    pub fn add_triangle_with_tool(&mut self, tri: Triangle, tool: u8) {
+        if tool != 0 || !self.triangle_tools.is_empty() {
+            if self.triangle_tools.len() < self.triangles.len() {
+                self.triangle_tools.resize(self.triangles.len(), 0);
+            }
+            self.triangle_tools.push(tool);
+        }
+        self.triangles.push(tri);
+    }
+
+    /// Returns sorted distinct tool indices when per-triangle tools are present.
+    pub fn distinct_tools(&self) -> Vec<u8> {
+        if self.triangle_tools.len() != self.triangles.len() || self.triangle_tools.is_empty() {
+            return Vec::new();
+        }
+        let mut tools = self.triangle_tools.clone();
+        tools.sort_unstable();
+        tools.dedup();
+        tools
     }
 
     /// Returns the number of triangles in the mesh.
