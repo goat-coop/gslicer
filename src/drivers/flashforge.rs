@@ -62,7 +62,7 @@ impl FlashForge {
     pub const GX_GCODE_OFFSET: usize = 14512;
     pub const PACKET_SIZE: usize = 4112;
     pub const PACKET_PAYLOAD_SIZE: usize = 4096;
-    pub const RAW_CHUNK_SIZE: usize = 16384;
+    pub const RAW_CHUNK_SIZE: usize = 4096;
     pub const ADVENTURER_3_LITE_MODEL_ID: &'static str = "flashforge-adventurer-3-lite";
     pub const DREAMER_MODEL_ID: &'static str = "flashforge-dreamer";
 

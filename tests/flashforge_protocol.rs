@@ -59,37 +59,26 @@ fn sans_io_v21_raw_upload_and_start_print() {
     }
     session.feed(b"CMD M28 Received.\nok\n");
 
-    // Two raw chunks: 16384 + 3616
+    // Stream all raw chunks (4096 bytes each, plus trailing 3616 bytes)
     let mut streamed = Vec::new();
-    match session.poll() {
-        DriverAction::SendBytes { bytes, .. } => {
-            assert_eq!(bytes.len(), FlashForge::RAW_CHUNK_SIZE);
-            streamed.extend_from_slice(&bytes);
+    while streamed.len() < payload.len() {
+        match session.poll() {
+            DriverAction::SendBytes { bytes, .. } => {
+                let expected = (payload.len() - streamed.len()).min(FlashForge::RAW_CHUNK_SIZE);
+                assert_eq!(bytes.len(), expected);
+                streamed.extend_from_slice(&bytes);
+            }
+            other => panic!("expected raw chunk at {}, got {other:?}", streamed.len()),
         }
-        other => panic!("expected chunk 1, got {other:?}"),
-    }
-    assert_eq!(
-        session.poll(),
-        DriverAction::Progress {
-            sent: 16384,
-            total: 20000
-        }
-    );
-    match session.poll() {
-        DriverAction::SendBytes { bytes, .. } => {
-            assert_eq!(bytes.len(), 20000 - FlashForge::RAW_CHUNK_SIZE);
-            streamed.extend_from_slice(&bytes);
-        }
-        other => panic!("expected chunk 2, got {other:?}"),
+        assert_eq!(
+            session.poll(),
+            DriverAction::Progress {
+                sent: streamed.len() as u64,
+                total: 20000
+            }
+        );
     }
     assert_eq!(streamed, payload);
-    assert_eq!(
-        session.poll(),
-        DriverAction::Progress {
-            sent: 20000,
-            total: 20000
-        }
-    );
 
     // ~M29 -> ~M23 -> ~M119 -> ~M24 -> ~M602 -> Done
     match session.poll() {

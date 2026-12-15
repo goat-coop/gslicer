@@ -466,7 +466,7 @@ async function refreshQueueAndFilament() {
             const title = document.createElement("span");
             title.textContent = `${j.filename} (${j.filament_grams} g) · @${j.user_handle} · ${j.status}`;
             info.appendChild(title);
-            if (j.mine && j.status === "queued") {
+            if (j.mine && (j.status === "queued" || j.status === "printing")) {
                 const cancelBtn = document.createElement("button");
                 cancelBtn.type = "button";
                 cancelBtn.className = "btn btn-sm btn-danger";
