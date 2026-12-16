@@ -19,7 +19,7 @@ use crate::{MeshLoadOpts, PackageJobRequest, WasmRuntime};
 
 const BG_POLL_INTERVAL_MS: i32 = 10000;
 const WS_RECONNECT_MS: i32 = 2500;
-const WS_BACKPRESSURE_BYTES: u32 = 16_384;
+const WS_BACKPRESSURE_BYTES: u32 = 32_768;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
@@ -1580,7 +1580,7 @@ impl FrontendApp {
                         return;
                     }
                     send_count += 1;
-                    if host.ws_buffered_amount() > WS_BACKPRESSURE_BYTES || send_count >= 2 {
+                    if host.ws_buffered_amount() > WS_BACKPRESSURE_BYTES || send_count >= 4 {
                         host.set_timeout(TAG_PUMP_UPLOAD, 0);
                         return;
                     }
