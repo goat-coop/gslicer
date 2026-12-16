@@ -3696,36 +3696,59 @@ fn append_prime_tower(
     }
     let first_layer = layer_idx == 0;
 
-    // Wide anchor brim on layer 0 so the tower grips the bed.
-    if first_layer {
-        let brim_step = ew * 0.95;
-        for ring in (1..=12).rev() {
-            let off = (ring as f64) * brim_step - 0.5 * ew;
-            let brim = rect_polyline(rx0 - off, ry0 - off, rx1 + off, ry1 + off);
-            append_polyline(toolpaths, &brim, MoveKind::PrimeTower, tool, cur_pos);
-        }
+    // Solid 2-layer raft pad (expanded +12 mm on all sides) so the tower anchors like a full raft.
+    let raft_pad = 12.0;
+    if layer_idx <= 1 {
+        let px0 = rx0 - raft_pad;
+        let py0 = ry0 - raft_pad;
+        let px1 = rx1 + raft_pad;
+        let py1 = ry1 + raft_pad;
+        let pad_outer = rect_polyline(px0 + 0.5 * ew, py0 + 0.5 * ew, px1 - 0.5 * ew, py1 - 0.5 * ew);
+        let pad_inner = rect_polyline(px0 + 1.5 * ew, py0 + 1.5 * ew, px1 - 1.5 * ew, py1 - 1.5 * ew);
+        append_polyline(toolpaths, &pad_outer, MoveKind::PrimeTower, tool, cur_pos);
+        append_polyline(toolpaths, &pad_inner, MoveKind::PrimeTower, tool, cur_pos);
+        let fill_bounds = rect_polyline(px0 + ew * 2.0, py0 + ew * 2.0, px1 - ew * 2.0, py1 - ew * 2.0);
+        let angle = if layer_idx == 0 { 0.0 } else { 90.0 };
+        let pad_fill = Slicer::generate_rectilinear_infill(&[fill_bounds], ew * 0.95, angle);
+        append_segments_serpentine_with_connect(
+            toolpaths,
+            &pad_fill,
+            MoveKind::PrimeTower,
+            tool,
+            cur_pos,
+            0.0,
+            &[],
+            &[],
+        );
+        return;
     }
 
-    // Parabolic arched corner/side buttresses over the lower 18 layers to resist knock-over.
-    if layer_idx < 18 {
-        let t = 1.0 - (layer_idx as f64 / 18.0);
-        let flare = 11.0 * t * t;
+    // Angled 45-degree gusset supports connecting the raft pad up to the post (layers 2..=22).
+    if layer_idx <= 22 {
+        let t = 1.0 - ((layer_idx - 2) as f64 / 20.0);
+        let flare = raft_pad * t;
         if flare >= ew {
             let cx = 0.5 * (rx0 + rx1);
             let cy = 0.5 * (ry0 + ry1);
-            let buttress_segs = [
-                Segment2D::new(Vec2::new(rx0 - flare, ry0 - flare), Vec2::new(rx0 + ew, ry0 + ew)),
-                Segment2D::new(Vec2::new(rx1 + flare, ry0 - flare), Vec2::new(rx1 - ew, ry0 + ew)),
-                Segment2D::new(Vec2::new(rx1 + flare, ry1 + flare), Vec2::new(rx1 - ew, ry1 - ew)),
-                Segment2D::new(Vec2::new(rx0 - flare, ry1 + flare), Vec2::new(rx0 + ew, ry1 - ew)),
-                Segment2D::new(Vec2::new(cx, ry0 - flare), Vec2::new(cx, ry0 + ew)),
-                Segment2D::new(Vec2::new(cx, ry1 + flare), Vec2::new(cx, ry1 - ew)),
-                Segment2D::new(Vec2::new(rx0 - flare, cy), Vec2::new(rx0 + ew, cy)),
-                Segment2D::new(Vec2::new(rx1 + flare, cy), Vec2::new(rx1 - ew, cy)),
+            let fin_w = (ew * 2.2).max(1.0);
+            let fins = [
+                rect_polyline(rx0 - flare, cy - fin_w, rx0 + ew, cy + fin_w),
+                rect_polyline(rx1 - ew, cy - fin_w, rx1 + flare, cy + fin_w),
+                rect_polyline(cx - fin_w, ry0 - flare, cx + fin_w, ry0 + ew),
+                rect_polyline(cx - fin_w, ry1 - ew, cx + fin_w, ry1 + flare),
+            ];
+            for fin in &fins {
+                append_polyline(toolpaths, fin, MoveKind::PrimeTower, tool, cur_pos);
+            }
+            let diag_braces = [
+                Segment2D::new(Vec2::new(rx0 - flare * 0.7, ry0 - flare * 0.7), Vec2::new(rx0 + ew, ry0 + ew)),
+                Segment2D::new(Vec2::new(rx1 + flare * 0.7, ry0 - flare * 0.7), Vec2::new(rx1 - ew, ry0 + ew)),
+                Segment2D::new(Vec2::new(rx1 + flare * 0.7, ry1 + flare * 0.7), Vec2::new(rx1 - ew, ry1 - ew)),
+                Segment2D::new(Vec2::new(rx0 - flare * 0.7, ry1 + flare * 0.7), Vec2::new(rx0 + ew, ry1 - ew)),
             ];
             append_segments_serpentine_with_connect(
                 toolpaths,
-                &buttress_segs,
+                &diag_braces,
                 MoveKind::PrimeTower,
                 tool,
                 cur_pos,
