@@ -18,6 +18,7 @@ use crate::viewport::ViewportState;
 use crate::{MeshLoadOpts, PackageJobRequest, WasmRuntime};
 
 const BG_POLL_INTERVAL_MS: i32 = 10000;
+const CHANNEL_STALE_TIMEOUT_MS: f64 = 10_000.0;
 const WS_RECONNECT_MS: i32 = 2500;
 const WS_BACKPRESSURE_BYTES: u32 = 65_536;
 const UPLOAD_INFLIGHT_MIN_BYTES: u64 = 196_608;
@@ -188,6 +189,7 @@ struct ActiveChannel {
     saw_proxy_progress: bool,
     last_ws_send_ms: f64,
     m29_not_before_ms: Option<f64>,
+    last_activity_ms: f64,
 }
 
 /// Pure-Rust controller managing all GSlicer browser UI, slicing loop, WebGL viewport, and proxy protocol.
@@ -953,6 +955,24 @@ impl FrontendApp {
                     return;
                 }
                 if self.ws_connected {
+                    let now = host.now_ms();
+                    let stale: Vec<(u16, bool)> = self
+                        .channels
+                        .iter()
+                        .filter(|(_, ch)| {
+                            (ch.silent_error || ch.session.is_none())
+                                && now - ch.last_activity_ms >= CHANNEL_STALE_TIMEOUT_MS
+                        })
+                        .map(|(&cid, ch)| (cid, ch.silent_error))
+                        .collect();
+                    for (cid, silent) in stale {
+                        let msg = if silent {
+                            None
+                        } else {
+                            Some("Timed out waiting for bridge")
+                        };
+                        self.close_channel(host, cid, msg);
+                    }
                     if let Some(p) = self.selected_printer() {
                         let busy = self.busy_printers.contains(&p.id);
                         let skip = matches!(
@@ -1149,9 +1169,11 @@ impl FrontendApp {
         }
         let cid = u16::from_be_bytes([bytes[0], bytes[1]]);
         let payload = &bytes[2..];
+        let now = host.now_ms();
         let Some(ch) = self.channels.get_mut(&cid) else {
             return;
         };
+        ch.last_activity_ms = now;
         if let Some(session) = ch.session.as_mut() {
             session.feed(payload);
             self.pump_channel(host, cid);
@@ -1482,6 +1504,23 @@ impl FrontendApp {
             self.show_toast(host, "Proxy WebSocket is not connected", true, 3500);
             return;
         }
+        let printer_cids: Vec<u16> = self
+            .channels
+            .iter()
+            .filter(|(_, ch)| ch.printer_id == printer.id)
+            .map(|(&cid, _)| cid)
+            .collect();
+        if !printer_cids.is_empty()
+            && printer_cids.iter().all(|cid| {
+                self.channels
+                    .get(cid)
+                    .is_some_and(|ch| ch.silent_error && ch.op_kind == "fetch_status")
+            })
+        {
+            for cid in printer_cids {
+                self.close_channel(host, cid, None);
+            }
+        }
         if self.busy_printers.contains(&printer.id) {
             self.show_toast(
                 host,
@@ -1573,6 +1612,7 @@ impl FrontendApp {
             ChannelOpSpec::Control(op) => *op,
             ChannelOpSpec::Upload { .. } => "upload_last_package",
         };
+        let now = host.now_ms();
         self.busy_printers.insert(printer.id.clone());
         self.channels.insert(
             cid,
@@ -1590,6 +1630,7 @@ impl FrontendApp {
                 saw_proxy_progress: false,
                 last_ws_send_ms: 0.0,
                 m29_not_before_ms: None,
+                last_activity_ms: now,
             },
         );
         self.sync_controls(host);
@@ -1612,9 +1653,11 @@ impl FrontendApp {
     }
 
     fn activate_channel(&mut self, host: &mut impl FrontendHost, cid: u16) {
+        let now = host.now_ms();
         let Some(ch) = self.channels.get_mut(&cid) else {
             return;
         };
+        ch.last_activity_ms = now;
         let op = match &ch.op_spec {
             ChannelOpSpec::Control("fetch_info") => FlashForgeOp::FetchInfo,
             ChannelOpSpec::Control("fetch_status") => FlashForgeOp::FetchStatus,
@@ -1722,6 +1765,7 @@ impl FrontendApp {
                     if let Some(ch) = self.channels.get_mut(&cid) {
                         ch.ws_bytes_sent = ch.ws_bytes_sent.saturating_add(bytes.len() as u64);
                         ch.last_ws_send_ms = now;
+                        ch.last_activity_ms = now;
                     }
                     send_count += 1;
                     if host.ws_buffered_amount() > WS_BACKPRESSURE_BYTES || send_count >= 4 {
@@ -3311,5 +3355,51 @@ mod tests {
         host.now += 250.0;
         app.on_timeout(&mut host, TAG_PUMP_UPLOAD);
         assert!(host.ws_sent_binary.iter().any(|b| &b[2..] == b"~M29\r\n"));
+    }
+
+    #[test]
+    fn upload_preempts_background_poll_and_bg_poll_expires_stale_channels() {
+        let mut host = MockHost::default();
+        let mut app = FrontendApp::new();
+        app.init(&mut host);
+        app.on_ws_open(&mut host);
+        let snap = r#"{
+            "type": "printers_snapshot",
+            "printers": [{
+                "id": "adv3",
+                "name": "Adventure 3",
+                "model": "flashforge-adventurer-3-lite",
+                "driver_id": "flashforge",
+                "host": "192.168.4.18",
+                "port": 8899,
+                "phase": { "state": "ready" }
+            }]
+        }"#;
+        app.on_ws_text(&mut host, snap);
+
+        app.load_demo_cube(&mut host);
+        app.on_click(&mut host, "btn-slice");
+        while app.slicing {
+            host.now += 20.0;
+            app.on_frame(&mut host);
+        }
+
+        // Background poll leaves adv3 marked busy while awaiting channel_opened.
+        app.on_timeout(&mut host, TAG_BG_POLL);
+        assert!(app.busy_printers.contains("adv3"));
+        assert_eq!(app.channels.len(), 1);
+
+        // Explicit Upload & Print preempts the silent poll instead of failing with "busy".
+        app.on_click(&mut host, "btn-upload-print");
+        assert_eq!(app.channels.len(), 1);
+        let upload_ch = app.channels.values().next().unwrap();
+        assert_eq!(upload_ch.op_kind, "upload_last_package");
+
+        // After CHANNEL_STALE_TIMEOUT_MS with no channel_opened, TAG_BG_POLL clears the stale upload channel.
+        host.now += CHANNEL_STALE_TIMEOUT_MS + 10.0;
+        app.on_timeout(&mut host, TAG_BG_POLL);
+        assert!(!app.channels.contains_key(&2));
+        let last_toast = host.texts.get("toast-bar").map(String::as_str).unwrap_or("");
+        assert!(last_toast.contains("Timed out waiting for bridge"), "unexpected toast: {last_toast}");
     }
 }
