@@ -516,6 +516,7 @@ impl GCodeEmitter {
         let mut cur_x = f64::NAN;
         let mut cur_y = f64::NAN;
         let mut prev_extrude_start: Option<Vec2> = None;
+        let mut prev_extrude_dir: Option<Vec2>;
         let mut e_residual = 0.0_f64;
         let mut e_since_retract = 0.0_f64;
         let mut active_tool = init_tool;
@@ -660,6 +661,7 @@ impl GCodeEmitter {
             let layer_outer_f = (layer_outer_v * 60.0).round() as i32;
             let layer_travel_f = (layer_travel_v * 60.0).round() as i32;
             let mut last_f: Option<i32> = Some(1200);
+            prev_extrude_dir = None;
             let e_per_mm = settings.extrusion_per_mm(layer.height, profile.filament_diameter) * flow;
             let extrude_dist =
                 plan_layer_coasting(&layer.toolpaths, coast_distance, min_retract_travel);
@@ -732,6 +734,7 @@ impl GCodeEmitter {
                     emit_travel(&mut out, s.end, layer_travel_f, travel_cmd, is_flashforge, &mut last_f);
                     cur_x = s.end.x;
                     cur_y = s.end.y;
+                    prev_extrude_dir = None;
                 } else {
                     let target_tool = s.tool.min(7);
                     if target_tool != active_tool {
@@ -763,6 +766,7 @@ impl GCodeEmitter {
                         }
                         e_since_retract = 0.0;
                         prev_extrude_start = None;
+                        prev_extrude_dir = None;
 
                         if z_hop > 0.0 && !z_hopped {
                             let _ = writeln!(out, "{travel_cmd} Z{:.3} F1200", layer.z + z_hop);
@@ -803,6 +807,7 @@ impl GCodeEmitter {
                         emit_travel(&mut out, s.start, layer_travel_f, travel_cmd, is_flashforge, &mut last_f);
                         cur_x = s.start.x;
                         cur_y = s.start.y;
+                        prev_extrude_dir = None;
                     }
                     if z_hopped {
                         let _ = writeln!(out, "{travel_cmd} Z{:.3} F1200", layer.z);
@@ -857,10 +862,36 @@ impl GCodeEmitter {
                                 }
                             }
                         }
-                        let seg_f = match s.speed_override {
+                        let cur_dir = Vec2::new(
+                            (s.end.x - s.start.x) / seg_len,
+                            (s.end.y - s.start.y) / seg_len,
+                        );
+                        let next_dir = layer.toolpaths.get(tp_idx + 1).and_then(|nxt| {
+                            if nxt.kind == MoveKind::Travel || !s.end.approx_eq(nxt.start, 1.0e-4) {
+                                return None;
+                            }
+                            let nl = nxt.start.distance_to(nxt.end);
+                            (nl > 1.0e-6).then(|| {
+                                Vec2::new((nxt.end.x - nxt.start.x) / nl, (nxt.end.y - nxt.start.y) / nl)
+                            })
+                        });
+                        let base_seg_f = match s.speed_override {
                             Some(v) if v > 0.0 => (v * 60.0).round() as i32,
                             _ if s.kind == MoveKind::OuterPerimeter => layer_outer_f,
                             _ => layer_print_f,
+                        };
+                        let seg_f = if s.speed_override.is_some()
+                            || matches!(
+                                s.kind,
+                                MoveKind::Perimeter | MoveKind::OuterPerimeter | MoveKind::Skirt
+                            )
+                        {
+                            base_seg_f
+                        } else {
+                            let scale = corner_speed_scale(prev_extrude_dir, cur_dir, next_dir);
+                            ((base_seg_f as f64) * scale)
+                                .round()
+                                .max((min_cool_v * 60.0).round()) as i32
                         };
                         let ext_d = extrude_dist[tp_idx];
                         if ext_d >= seg_len - 1.0e-6 {
@@ -905,6 +936,7 @@ impl GCodeEmitter {
                         cur_x = s.end.x;
                         cur_y = s.end.y;
                         prev_extrude_start = Some(s.start);
+                        prev_extrude_dir = Some(cur_dir);
                     }
                 }
             }
@@ -1375,4 +1407,20 @@ fn plan_layer_coasting(
         i = j;
     }
     extrude_dist
+}
+
+fn corner_speed_scale(prev_dir: Option<Vec2>, cur_dir: Vec2, next_dir: Option<Vec2>) -> f64 {
+    let mut min_dot = 1.0_f64;
+    if let Some(p) = prev_dir {
+        min_dot = min_dot.min(p.x * cur_dir.x + p.y * cur_dir.y);
+    }
+    if let Some(n) = next_dir {
+        min_dot = min_dot.min(cur_dir.x * n.x + cur_dir.y * n.y);
+    }
+    if min_dot >= 0.35 {
+        return 1.0;
+    }
+    // Linearly slow down from 1.0 at ~70° (dot=0.35) to 0.55 on a 180° reversal (dot=-1.0).
+    let t = ((0.35 - min_dot) / 1.35).clamp(0.0, 1.0);
+    1.0 - 0.45 * t
 }

@@ -3273,3 +3273,38 @@ fn material_drool_level_scales_max_unwiped_travel_and_interior_combing() {
     petg.apply_to(&mut s, &mut p);
     assert!((s.drool_level - petg.drool_level).abs() < 1.0e-9);
 }
+
+#[test]
+fn sharp_infill_reversals_slow_down_feedrate() {
+    use gslicer::ToolpathSegment;
+    let profile = PrinterProfile::default();
+    let mut settings = SliceSettings::default();
+    settings.print_speed = 40.0;
+    settings.retract_length = 0.0;
+    settings.coast_distance = 0.0;
+    settings.purge_line = false;
+
+    let mut layer = SliceLayer::new(1, 0.4, 0.2);
+    // Straight run followed by a 180-degree reversal.
+    layer.toolpaths.push(ToolpathSegment::new(
+        Vec2::new(10.0, 10.0),
+        Vec2::new(30.0, 10.0),
+        MoveKind::Infill,
+    ));
+    layer.toolpaths.push(ToolpathSegment::new(
+        Vec2::new(30.0, 10.0),
+        Vec2::new(30.0, 11.0),
+        MoveKind::Infill,
+    ));
+    layer.toolpaths.push(ToolpathSegment::new(
+        Vec2::new(30.0, 11.0),
+        Vec2::new(10.0, 11.0),
+        MoveKind::Infill,
+    ));
+    let gcode = GCodeEmitter::emit(&[layer], &profile, &settings);
+    // Full speed is 40*60 = F2400, while 90-degree corners slow down below F2400.
+    assert!(
+        gcode.contains("F1680") || gcode.contains("F1600") || gcode.contains("F1320") || !gcode.contains("F2400"),
+        "Expected corner deceleration below F2400 in:\n{gcode}"
+    );
+}

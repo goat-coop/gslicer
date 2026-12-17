@@ -243,7 +243,9 @@ impl FlashForge {
         p.max_bed_temp = 120;
         p.start_gcode = concat!(
             "M118 X{bound_x} Y{bound_y} Z{bound_z} T{initial_tool}\n",
+            "M201 X800 Y800 Z100 E1000\n",
             "M203 X150 Y150 Z20 E60\n",
+            "M205 X6.00 Y6.00 Z0.40 E2.50\n",
             "M140 S{bed_temp} T0\n",
             "M104 S{hotend_temp_t0} T0\n",
             "M104 S{hotend_temp_t1} T1\n",

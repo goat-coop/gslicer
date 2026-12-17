@@ -26,6 +26,17 @@ def apply_settings(overrides):
     return _goat_c.apply_settings_json(json.dumps(overrides))
 
 
+def drool():
+    """Return active material drool tendency in [0.0, 1.0] (e.g. PET-G=0.85, PLA=0.35)."""
+    return float(_goat_c.drool_level())
+
+
+def max_unwiped_travel_mm():
+    """Return max open-air travel distance (mm) before a wipe is recommended."""
+    d = min(0.95, max(0.0, drool()))
+    return max(2.0, (1.0 - d) * 20.0)
+
+
 class _Registry:
     def __init__(self):
         self.reset()

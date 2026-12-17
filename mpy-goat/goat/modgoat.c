@@ -62,6 +62,12 @@ EM_JS(int, goat_js_apply_settings_json, (const char *json_ptr, int json_len), {
     return host.applySettingsJson(json) | 0;
 });
 
+EM_JS(double, goat_js_drool_level, (void), {
+    const host = globalThis.__gslicerGoatHost;
+    if (!host || typeof host.droolLevel !== "function") return 0.85;
+    return Number(host.droolLevel());
+});
+
 EM_JS(int, goat_js_ui_register, (const char *schema_ptr, int schema_len), {
     const host = globalThis.__gslicerGoatHost;
     if (!host || typeof host.uiRegister !== "function") return 0;
@@ -204,6 +210,11 @@ static mp_obj_t goat_apply_settings_json(mp_obj_t json_obj) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_1(goat_apply_settings_json_obj, goat_apply_settings_json);
 
+static mp_obj_t goat_drool_level(void) {
+    return mp_obj_new_float((mp_float_t)goat_js_drool_level());
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(goat_drool_level_obj, goat_drool_level);
+
 static mp_obj_t goat_ui_register(mp_obj_t schema_obj) {
     size_t schema_len = 0;
     const char *schema_ptr = mp_obj_str_get_data(schema_obj, &schema_len);
@@ -263,6 +274,7 @@ static const mp_rom_map_elem_t goat_c_module_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR_import_layer_json), MP_ROM_PTR(&goat_import_layer_json_obj) },
     { MP_ROM_QSTR(MP_QSTR_repackage), MP_ROM_PTR(&goat_repackage_obj) },
     { MP_ROM_QSTR(MP_QSTR_apply_settings_json), MP_ROM_PTR(&goat_apply_settings_json_obj) },
+    { MP_ROM_QSTR(MP_QSTR_drool_level), MP_ROM_PTR(&goat_drool_level_obj) },
     { MP_ROM_QSTR(MP_QSTR_ui_register), MP_ROM_PTR(&goat_ui_register_obj) },
     { MP_ROM_QSTR(MP_QSTR_ui_get_values_json), MP_ROM_PTR(&goat_ui_get_values_json_obj) },
     { MP_ROM_QSTR(MP_QSTR_store_get), MP_ROM_PTR(&goat_store_get_obj) },

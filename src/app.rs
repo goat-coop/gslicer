@@ -1451,16 +1451,20 @@ impl FrontendApp {
         if self.runtime.last_package.is_some() && self.packaged_key == key {
             return Ok(());
         }
+        let filament_d = profile.filament_diameter.max(0.1);
         let pkg = self.runtime.package_job(PackageJobRequest {
             profile,
             settings: settings.clone(),
             filename: self.mesh_name.clone(),
         })?;
         self.packaged_key = key;
+        let radius = filament_d * 0.5;
+        let grams = (pkg.filament_mm.max(0.0) * std::f64::consts::PI * radius * radius / 1000.0) * 1.24;
+        self.runtime.last_filament_grams = grams;
         host.dom_set_text("hud-layers", &format!("Layers: {}", pkg.layers));
         host.dom_set_text(
             "hud-filament",
-            &format!("Filament: {:.1} mm", pkg.filament_mm),
+            &format!("Filament: {:.1} g ({:.0} mm)", grams, pkg.filament_mm),
         );
         host.dom_set_text(
             "hud-time",
@@ -1993,6 +1997,17 @@ impl FrontendApp {
         self.active_profile.as_ref().map_or((preset.hotend_temp, preset.bed_temp), |p| {
             (preset.hotend_temp.min(p.max_hotend_temp), preset.bed_temp.min(p.max_bed_temp))
         })
+    }
+
+    /// Returns the active material's drool level in `[0.0, 1.0]` for MicroPython tools.
+    pub fn drool_level(&self) -> f64 {
+        self.settings_overrides
+            .as_ref()
+            .and_then(|m| m.get("drool_level"))
+            .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite())
+            .unwrap_or(self.selected_drool_level)
+            .clamp(0.0, 1.0)
     }
 
     fn apply_material_preset(&mut self, host: &mut impl FrontendHost, id: &str) {

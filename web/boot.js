@@ -621,6 +621,7 @@ globalThis.__gslicerGoatHost = {
     },
     repackage: () => (exp ? exp.gslicer_app_repackage() : -1),
     applySettingsJson: (jsonStr) => (exp ? callStr((p, n) => exp.gslicer_app_apply_settings_json(p, n), jsonStr) : -1),
+    droolLevel: () => (exp?.gslicer_app_drool_level ? exp.gslicer_app_drool_level() : 0.85),
     uiRegister: (schemaJson) => {
         try {
             goatPanels = JSON.parse(schemaJson || "[]");

@@ -1001,6 +1001,12 @@ pub extern "C" fn gslicer_app_last_filament_grams() -> f64 {
 }
 
 #[no_mangle]
+pub extern "C" fn gslicer_app_drool_level() -> f64 {
+    let app = app().lock().unwrap();
+    app.drool_level()
+}
+
+#[no_mangle]
 pub extern "C" fn gslicer_app_export_layer_json(layer_idx: usize) -> i32 {
     let mut app = app().lock().unwrap();
     app.runtime.last_error.clear();
