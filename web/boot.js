@@ -86,7 +86,9 @@ function teardownWebrtcPeer(unitCode, peer, notifyChannels = true) {
         channelRoute.delete(cid);
         if (notifyChannels && exp) {
             const errJson = JSON.stringify({ type: "channel_error", channel_id: cid, message: "WebRTC DataChannel closed" });
-            callStr((ptr, n) => exp.gslicer_app_ws_text(ptr, n), errJson);
+            queueMicrotask(() => {
+                if (exp) callStr((ptr, n) => exp.gslicer_app_ws_text(ptr, n), errJson);
+            });
         }
     }
     try { peer.dc?.close(); } catch (_) {}
@@ -109,8 +111,8 @@ async function ensureWebrtcPeer(unitCode) {
         if (now - cur.startedMs < 15000) return;
         teardownWebrtcPeer(unitCode, cur, true);
     }
-    const lastFail = webrtcCooldown.get(unitCode) || 0;
-    if (now - lastFail < 15000) return;
+    const lastFail = webrtcCooldown.get(unitCode);
+    if (lastFail !== undefined && now - lastFail < 15000) return;
 
     const peerId = `p_${Math.random().toString(36).slice(2, 10)}`;
     const pc = new RTCPeerConnection({ iceServers: [{ urls: "stun:stun.l.google.com:19302" }] });
@@ -704,7 +706,11 @@ const env = {
                     for (const u of liveUnits) void ensureWebrtcPeer(u);
                 } else if (msg?.type === "printer_status" && msg.printer?.id) {
                     const u = msg.printer.unit_code || fallbackUnit;
-                    if (u) printerUnit.set(msg.printer.id, u);
+                    if (u) {
+                        printerUnit.set(msg.printer.id, u);
+                        const offline = msg.printer?.phase?.state === "error" && String(msg.printer?.phase?.message || "").toLowerCase().includes("offline");
+                        if (!offline) void ensureWebrtcPeer(u);
+                    }
                 } else if ((msg?.type === "channel_closed" || msg?.type === "channel_error") && msg.channel_id !== undefined) {
                     channelRoute.delete(msg.channel_id);
                 }
@@ -730,6 +736,7 @@ const env = {
                     teardownWebrtcPeer(unit, peer, true);
                 }
             }
+            if (!sentViaDc && unit) void ensureWebrtcPeer(unit);
         } else if (msg?.type === "close_channel") {
             const peer = channelRoute.get(msg.channel_id);
             if (peer?.dc?.readyState === "open") {
@@ -741,18 +748,22 @@ const env = {
         }
         if (!sentViaDc) ws.send(txt);
         if (accountSignedIn && msg && msg.type === "open_channel" && msg.purpose === "upload") {
-            const grams = exp.gslicer_app_last_filament_grams ? exp.gslicer_app_last_filament_grams() : 0;
-            fetch("/api/queue", {
-                method: "POST",
-                credentials: "same-origin",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({
-                    printer_id: msg.printer_id,
-                    filename: msg.filename || "print.gx",
-                    filament_grams: grams,
-                    status: "printing",
-                }),
-            }).then(() => refreshQueueAndFilament()).catch(() => {});
+            const printerId = msg.printer_id;
+            const filename = msg.filename || "print.gx";
+            queueMicrotask(() => {
+                const grams = exp?.gslicer_app_last_filament_grams ? exp.gslicer_app_last_filament_grams() : 0;
+                fetch("/api/queue", {
+                    method: "POST",
+                    credentials: "same-origin",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                        printer_id: printerId,
+                        filename,
+                        filament_grams: grams,
+                        status: "printing",
+                    }),
+                }).then(() => refreshQueueAndFilament()).catch(() => {});
+            });
         }
         return 1;
     },
