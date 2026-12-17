@@ -21,7 +21,7 @@ const BG_POLL_INTERVAL_MS: i32 = 10000;
 const CHANNEL_STALE_TIMEOUT_MS: f64 = 10_000.0;
 const WS_RECONNECT_MS: i32 = 2500;
 const WS_BACKPRESSURE_BYTES: u32 = 65_536;
-const UPLOAD_INFLIGHT_MIN_BYTES: u64 = 196_608;
+const UPLOAD_INFLIGHT_MIN_BYTES: u64 = 49_152;
 const UPLOAD_M29_SETTLE_MS: f64 = 500.0;
 const UPLOAD_PROXY_PROGRESS_FALLBACK_MS: f64 = 5_000.0;
 
@@ -1708,9 +1708,9 @@ impl FrontendApp {
                     return;
                 };
                 if session.is_raw_upload_streaming() {
-                    let total = session.upload_progress().map_or(0, |(_, t)| t as u64);
-                    // Must exceed gprint's 1%-of-total status broadcast interval so large uploads cannot stall.
-                    let window = UPLOAD_INFLIGHT_MIN_BYTES.max((total / 50).saturating_add(16_384));
+                    // Cap in-flight upload bytes to 48 KB so direct WebRTC cannot overflow ESP32-C6 heap;
+                    // gprint ACKs progress directly every 16 KB (and broadcasts every 1%).
+                    let window = UPLOAD_INFLIGHT_MIN_BYTES;
                     let inflight = ch.ws_bytes_sent.saturating_sub(ch.proxy_bytes_sent);
                     let fallback_elapsed = !ch.saw_proxy_progress
                         && now - ch.last_ws_send_ms >= UPLOAD_PROXY_PROGRESS_FALLBACK_MS;
@@ -1768,7 +1768,7 @@ impl FrontendApp {
                         ch.last_activity_ms = now;
                     }
                     send_count += 1;
-                    if host.ws_buffered_amount() > WS_BACKPRESSURE_BYTES || send_count >= 4 {
+                    if host.ws_buffered_amount() > WS_BACKPRESSURE_BYTES || send_count >= 2 {
                         host.set_timeout(TAG_PUMP_UPLOAD, 0);
                         return;
                     }
@@ -3313,7 +3313,7 @@ mod tests {
         app.on_ws_binary(&mut host, &ok(b"Control Success V2.1.\nok\n"));
         app.on_ws_binary(&mut host, &ok(b"ok\n"));
 
-        // Pump without proxy progress: must stop once in-flight >= UPLOAD_INFLIGHT_MIN_BYTES (196,608).
+        // Pump without proxy progress: must stop once in-flight >= UPLOAD_INFLIGHT_MIN_BYTES (49,152).
         for _ in 0..20 {
             host.now += 10.0;
             app.on_timeout(&mut host, TAG_PUMP_UPLOAD);
@@ -3332,6 +3332,11 @@ mod tests {
 
         // Pump the remaining data chunks, keeping proxy progress 1 byte behind total ws_bytes_sent.
         for _ in 0..30 {
+            let acked = app.channels.get(&1).unwrap().ws_bytes_sent.saturating_sub(1);
+            let status_step = format!(
+                r#"{{"type":"printer_status","printer":{{"id":"ff1","name":"Lab Adv3","model":"flashforge-adventurer-3-lite","driver_id":"flashforge","host":"192.168.1.50","port":8899,"phase":{{"state":"uploading","percent":80,"bytes_sent":{acked},"total_bytes":{total_len},"filename":"big.gx"}}}}}}"#
+            );
+            app.on_ws_text(&mut host, &status_step);
             host.now += 10.0;
             app.on_timeout(&mut host, TAG_PUMP_UPLOAD);
         }
