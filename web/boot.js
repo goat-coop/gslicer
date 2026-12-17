@@ -50,6 +50,177 @@ let exp = null, mp = null, ws = null, rafPending = false, accountSignedIn = fals
 let pluginCache = [], goatPanels = [], lastToolError = "", watchTimer = null;
 const watchedTools = new Map();
 
+const DC_TAG_JSON = 0x01;
+const DC_TAG_BINARY = 0x02;
+const printerUnit = new Map();
+const webrtcPeers = new Map();
+const channelRoute = new Map();
+const webrtcCooldown = new Map();
+
+function unitCodeFromProxyUrl() {
+    if (!proxyWsUrl) return "";
+    const m = proxyWsUrl.match(/\/ws\/client\/([^/?#]+)/);
+    return m ? decodeURIComponent(m[1]) : "";
+}
+
+function sendDcJson(dc, txt) {
+    const body = enc.encode(txt);
+    const out = new Uint8Array(1 + body.byteLength);
+    out[0] = DC_TAG_JSON;
+    out.set(body, 1);
+    dc.send(out.buffer);
+}
+
+function sendDcBinary(dc, bytes) {
+    const out = new Uint8Array(1 + bytes.byteLength);
+    out[0] = DC_TAG_BINARY;
+    out.set(bytes, 1);
+    dc.send(out.buffer);
+}
+
+function teardownWebrtcPeer(unitCode, peer, notifyChannels = true) {
+    if (webrtcPeers.get(unitCode) === peer) webrtcPeers.delete(unitCode);
+    for (const [cid, p] of Array.from(channelRoute.entries())) {
+        if (p !== peer) continue;
+        channelRoute.delete(cid);
+        if (notifyChannels && exp) {
+            const errJson = JSON.stringify({ type: "channel_error", channel_id: cid, message: "WebRTC DataChannel closed" });
+            callStr((ptr, n) => exp.gslicer_app_ws_text(ptr, n), errJson);
+        }
+    }
+    try { peer.dc?.close(); } catch (_) {}
+    try { peer.pc?.close(); } catch (_) {}
+}
+
+function closeAllWebrtcPeers() {
+    for (const [u, peer] of Array.from(webrtcPeers.entries())) {
+        teardownWebrtcPeer(u, peer, false);
+    }
+    channelRoute.clear();
+}
+
+async function ensureWebrtcPeer(unitCode) {
+    if (!unitCode || !ws || ws.readyState !== 1 || typeof RTCPeerConnection !== "function") return;
+    const now = performance.now();
+    const cur = webrtcPeers.get(unitCode);
+    if (cur) {
+        if (cur.dc?.readyState === "open") return;
+        if (now - cur.startedMs < 15000) return;
+        teardownWebrtcPeer(unitCode, cur, true);
+    }
+    const lastFail = webrtcCooldown.get(unitCode) || 0;
+    if (now - lastFail < 15000) return;
+
+    const peerId = `p_${Math.random().toString(36).slice(2, 10)}`;
+    const pc = new RTCPeerConnection({ iceServers: [{ urls: "stun:stun.l.google.com:19302" }] });
+    const dc = pc.createDataChannel("gprint", { ordered: true });
+    dc.binaryType = "arraybuffer";
+
+    const peer = { unitCode, peerId, pc, dc, startedMs: now, remoteSet: false, pendingIce: [] };
+    webrtcPeers.set(unitCode, peer);
+
+    pc.onicecandidate = (ev) => {
+        if (webrtcPeers.get(unitCode) !== peer) return;
+        const cand = ev.candidate?.candidate;
+        if (cand && ws && ws.readyState === 1) {
+            ws.send(JSON.stringify({ type: "webrtc_ice", unit_code: unitCode, peer_id: peerId, candidate: cand }));
+        }
+    };
+    pc.onconnectionstatechange = () => {
+        if (webrtcPeers.get(unitCode) !== peer) return;
+        const st = pc.connectionState;
+        if (st === "failed" || st === "closed") {
+            webrtcCooldown.set(unitCode, performance.now());
+            teardownWebrtcPeer(unitCode, peer, true);
+        }
+    };
+    dc.onopen = () => {
+        if (webrtcPeers.get(unitCode) !== peer) return;
+        console.log(`[webrtc] Direct DataChannel open (${unitCode})`);
+        showToastMsg(`Direct WebRTC connected (${unitCode})`);
+    };
+    dc.onclose = () => {
+        if (webrtcPeers.get(unitCode) !== peer) return;
+        webrtcCooldown.set(unitCode, performance.now());
+        teardownWebrtcPeer(unitCode, peer, true);
+    };
+    dc.onmessage = (ev) => {
+        if (webrtcPeers.get(unitCode) !== peer || !exp) return;
+        if (!(ev.data instanceof ArrayBuffer)) return;
+        const u8 = new Uint8Array(ev.data);
+        if (u8.byteLength < 1) return;
+        if (u8[0] === DC_TAG_JSON) {
+            const text = dec.decode(u8.subarray(1));
+            try {
+                const msg = JSON.parse(text);
+                if ((msg?.type === "channel_closed" || msg?.type === "channel_error") && msg.channel_id !== undefined) {
+                    channelRoute.delete(msg.channel_id);
+                }
+            } catch (_) {}
+            callStr((p, n) => exp.gslicer_app_ws_text(p, n), text);
+        } else if (u8[0] === DC_TAG_BINARY) {
+            withBytes(u8.subarray(1), (p, n) => exp.gslicer_app_ws_binary(p, n));
+        }
+    };
+
+    try {
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+        if (webrtcPeers.get(unitCode) !== peer || !ws || ws.readyState !== 1) {
+            teardownWebrtcPeer(unitCode, peer, false);
+            return;
+        }
+        ws.send(JSON.stringify({ type: "webrtc_offer", unit_code: unitCode, peer_id: peerId, sdp: offer.sdp }));
+    } catch (err) {
+        console.warn("[webrtc] offer failed:", err);
+        webrtcCooldown.set(unitCode, performance.now());
+        teardownWebrtcPeer(unitCode, peer, false);
+    }
+}
+
+async function handleWebrtcSignal(msg) {
+    const t = msg?.type;
+    if (!t || !t.startsWith("webrtc_")) return false;
+    let peer = null;
+    if (msg.unit_code && webrtcPeers.get(msg.unit_code)?.peerId === msg.peer_id) {
+        peer = webrtcPeers.get(msg.unit_code);
+    } else {
+        for (const p of webrtcPeers.values()) {
+            if (p.peerId === msg.peer_id) { peer = p; break; }
+        }
+    }
+    if (t === "webrtc_error") {
+        console.warn("[webrtc] bridge signal error:", msg.message || msg);
+        if (peer) {
+            webrtcCooldown.set(peer.unitCode, performance.now());
+            teardownWebrtcPeer(peer.unitCode, peer, true);
+        }
+        return true;
+    }
+    if (!peer) return true;
+    if (t === "webrtc_answer" && msg.sdp) {
+        try {
+            await peer.pc.setRemoteDescription({ type: "answer", sdp: msg.sdp });
+            peer.remoteSet = true;
+            for (const c of peer.pendingIce) {
+                peer.pc.addIceCandidate({ candidate: c, sdpMid: "0", sdpMLineIndex: 0 }).catch(() => {});
+            }
+            peer.pendingIce = [];
+        } catch (err) {
+            console.warn("[webrtc] setRemoteDescription failed:", err);
+            webrtcCooldown.set(peer.unitCode, performance.now());
+            teardownWebrtcPeer(peer.unitCode, peer, true);
+        }
+    } else if (t === "webrtc_ice" && msg.candidate) {
+        if (peer.remoteSet) {
+            peer.pc.addIceCandidate({ candidate: msg.candidate, sdpMid: "0", sdpMLineIndex: 0 }).catch(() => {});
+        } else {
+            peer.pendingIce.push(msg.candidate);
+        }
+    }
+    return true;
+}
+
 function appendPyLog(line, isErr = false) {
     const el = document.getElementById("plugin-console");
     if (!el) return;
@@ -491,40 +662,120 @@ const env = {
         const sock = new WebSocket(proxyWsUrl);
         sock.binaryType = "arraybuffer"; ws = sock;
         sock.onopen = () => { if (ws === sock) exp.gslicer_app_ws_open(); };
-        sock.onclose = () => { if (ws === sock) exp.gslicer_app_ws_close(); };
+        sock.onclose = () => {
+            if (ws === sock) {
+                closeAllWebrtcPeers();
+                exp.gslicer_app_ws_close();
+            }
+        };
         sock.onmessage = (ev) => {
             if (ws !== sock) return;
-            if (ev.data instanceof ArrayBuffer) withBytes(new Uint8Array(ev.data), (p, n) => exp.gslicer_app_ws_binary(p, n));
-            else callStr((p, n) => exp.gslicer_app_ws_text(p, n), String(ev.data));
+            if (ev.data instanceof ArrayBuffer) {
+                withBytes(new Uint8Array(ev.data), (p, n) => exp.gslicer_app_ws_binary(p, n));
+                return;
+            }
+            const txt = String(ev.data);
+            try {
+                const msg = JSON.parse(txt);
+                if (msg?.type?.startsWith("webrtc_")) {
+                    void handleWebrtcSignal(msg);
+                    return;
+                }
+                const fallbackUnit = unitCodeFromProxyUrl();
+                if (msg?.type === "printers_snapshot" && Array.isArray(msg.printers)) {
+                    const liveUnits = new Set();
+                    for (const p of msg.printers) {
+                        const u = p?.unit_code || fallbackUnit;
+                        if (p?.id && u) printerUnit.set(p.id, u);
+                        const offline = p?.phase?.state === "error" && String(p?.phase?.message || "").toLowerCase().includes("offline");
+                        if (u && !offline) liveUnits.add(u);
+                    }
+                    for (const u of liveUnits) void ensureWebrtcPeer(u);
+                } else if (msg?.type === "printer_status" && msg.printer?.id) {
+                    const u = msg.printer.unit_code || fallbackUnit;
+                    if (u) printerUnit.set(msg.printer.id, u);
+                } else if ((msg?.type === "channel_closed" || msg?.type === "channel_error") && msg.channel_id !== undefined) {
+                    channelRoute.delete(msg.channel_id);
+                }
+            } catch (_) {}
+            callStr((p, n) => exp.gslicer_app_ws_text(p, n), txt);
         };
     },
     host_ws_send_text: (p, n) => {
         if (!ws || ws.readyState !== 1) return 0;
         const txt = str(p, n);
-        ws.send(txt);
-        if (accountSignedIn) {
-            try {
-                const msg = JSON.parse(txt);
-                if (msg && msg.type === "open_channel" && msg.purpose === "upload") {
-                    const grams = exp.gslicer_app_last_filament_grams ? exp.gslicer_app_last_filament_grams() : 0;
-                    fetch("/api/queue", {
-                        method: "POST",
-                        credentials: "same-origin",
-                        headers: { "Content-Type": "application/json" },
-                        body: JSON.stringify({
-                            printer_id: msg.printer_id,
-                            filename: msg.filename || "print.gx",
-                            filament_grams: grams,
-                            status: "printing",
-                        }),
-                    }).then(() => refreshQueueAndFilament()).catch(() => {});
+        let msg = null;
+        try { msg = JSON.parse(txt); } catch (_) {}
+        let sentViaDc = false;
+        if (msg?.type === "open_channel") {
+            const unit = printerUnit.get(msg.printer_id) || unitCodeFromProxyUrl();
+            const peer = unit ? webrtcPeers.get(unit) : null;
+            if (peer?.dc?.readyState === "open") {
+                try {
+                    sendDcJson(peer.dc, txt);
+                    channelRoute.set(msg.channel_id, peer);
+                    sentViaDc = true;
+                } catch (_) {
+                    teardownWebrtcPeer(unit, peer, true);
                 }
-            } catch (_) {}
+            }
+        } else if (msg?.type === "close_channel") {
+            const peer = channelRoute.get(msg.channel_id);
+            if (peer?.dc?.readyState === "open") {
+                try {
+                    sendDcJson(peer.dc, txt);
+                    sentViaDc = true;
+                } catch (_) {}
+            }
+        }
+        if (!sentViaDc) ws.send(txt);
+        if (accountSignedIn && msg && msg.type === "open_channel" && msg.purpose === "upload") {
+            const grams = exp.gslicer_app_last_filament_grams ? exp.gslicer_app_last_filament_grams() : 0;
+            fetch("/api/queue", {
+                method: "POST",
+                credentials: "same-origin",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                    printer_id: msg.printer_id,
+                    filename: msg.filename || "print.gx",
+                    filament_grams: grams,
+                    status: "printing",
+                }),
+            }).then(() => refreshQueueAndFilament()).catch(() => {});
         }
         return 1;
     },
-    host_ws_send_binary: (p, n) => { if (!ws || ws.readyState !== 1) return 0; ws.send(new Uint8Array(exp.memory.buffer, p, n).slice().buffer); return 1; },
-    host_ws_buffered_amount: () => (ws ? ws.bufferedAmount >>> 0 : 0),
+    host_ws_send_binary: (p, n) => {
+        const bytes = new Uint8Array(exp.memory.buffer, p, n);
+        if (bytes.byteLength >= 2) {
+            const cid = (bytes[0] << 8) | bytes[1];
+            const peer = channelRoute.get(cid);
+            if (peer) {
+                if (peer.dc?.readyState === "open") {
+                    try {
+                        sendDcBinary(peer.dc, bytes);
+                        return 1;
+                    } catch (_) {}
+                }
+                return 0;
+            }
+        }
+        if (!ws || ws.readyState !== 1) return 0;
+        ws.send(bytes.slice().buffer);
+        return 1;
+    },
+    host_ws_buffered_amount: () => {
+        if (channelRoute.size > 0) {
+            let maxBuf = 0;
+            for (const peer of channelRoute.values()) {
+                if (peer?.dc?.readyState === "open") {
+                    maxBuf = Math.max(maxBuf, peer.dc.bufferedAmount >>> 0);
+                }
+            }
+            return maxBuf;
+        }
+        return ws ? ws.bufferedAmount >>> 0 : 0;
+    },
     host_gl_upload_buffer: (slot, dp, fl, dyn) => {
         gl.bindBuffer(gl.ARRAY_BUFFER, bufs[slot]);
         gl.bufferData(gl.ARRAY_BUFFER, fl ? new Float32Array(exp.memory.buffer, dp, fl) : new Float32Array(0), dyn ? gl.DYNAMIC_DRAW : gl.STATIC_DRAW);
