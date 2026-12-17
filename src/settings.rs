@@ -534,7 +534,7 @@ impl PrinterProfile {
 /// assert_eq!(s.outer_perimeter_speed, 22.0);
 /// assert_eq!(s.first_layer_speed, 5.0);
 /// assert_eq!(s.travel_speed, 120.0);
-/// assert_eq!(s.retract_speed, 25.0);
+/// assert_eq!(s.retract_speed, 45.0);
 /// assert_eq!(s.retract_pause_ms, 0);
 /// assert_eq!(s.retract_resume_dwell_ms, 0);
 /// assert!((s.flow_multiplier - 1.0).abs() < 1.0e-9);
@@ -542,7 +542,7 @@ impl PrinterProfile {
 /// assert!((s.retract_min_travel - 1.5).abs() < 1.0e-9);
 /// assert!((s.retract_min_extrusion - 0.25).abs() < 1.0e-9);
 /// assert!((s.coast_distance - 1.0).abs() < 1.0e-9);
-/// assert!(!s.combing);
+/// assert!(s.combing);
 /// assert!((s.z_hop - 0.35).abs() < 1.0e-9);
 /// assert_eq!(s.exhaust_fan_speed, 0);
 /// assert_eq!(s.fan_speed_percent, 50);
@@ -690,14 +690,14 @@ impl Default for SliceSettings {
             extrusion_width: 0.42,
             flow_multiplier: 1.0,
             retract_length: 0.8,
-            retract_speed: 25.0,
+            retract_speed: 45.0,
             retract_pause_ms: 0,
             retract_resume_dwell_ms: 0,
             retract_min_travel: 1.5,
             retract_min_extrusion: 0.25,
             coast_distance: 1.0,
             z_hop: 0.35,
-            combing: false,
+            combing: true,
             fuzzy_skin: false,
             fuzzy_skin_thickness: 0.3,
             fuzzy_skin_point_dist: 0.8,

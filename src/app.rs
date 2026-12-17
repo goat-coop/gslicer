@@ -275,7 +275,7 @@ impl FrontendApp {
             add_form_open: false,
             show_mesh_pref: true,
             show_travel_pref: false,
-            combing_pref: false,
+            combing_pref: true,
             fuzzy_skin_pref: false,
             settings_overrides: None,
             selected_retract_length: 0.8,
@@ -780,14 +780,25 @@ impl FrontendApp {
         self.reset_pose_inputs(host);
         let profile = self.build_packaging_profile(host);
         let settings = self.read_slice_settings(host);
+        let retract_v = if profile.dialect.eq_ignore_ascii_case("flashforge-gx") {
+            settings.retract_speed.min(60.0)
+        } else {
+            settings.retract_speed
+        };
+        let retract_f = (retract_v * 60.0).round() as i32;
+        let hud_label =
+            format!("Retract & Dwell Test · 0.4mm · 100°C · {retract_v:.0} mm/s · F{retract_f} retract");
+        let toast_msg = format!(
+            "Retract & Dwell Test ready: 25 mm/s, 5.0mm @ {retract_v:.0}mm/s (F{retract_f}) retract, 0/250/500/1000/1500ms dwell, 120mm/s travel"
+        );
         match self.runtime.load_retract_test(&profile, &settings) {
             Ok(pkg) => self.present_diagnostic_result(
                 host,
                 pkg,
                 settings,
                 "retract_dwell_test",
-                "Retract & Dwell Test · 0.4mm · 100°C · 25 mm/s · F1500 retract",
-                "Retract & Dwell Test ready: 25 mm/s, 5.0mm @ 25mm/s (F1500) retract, 0/250/500/1000/1500ms dwell, 120mm/s travel",
+                &hud_label,
+                &toast_msg,
             ),
             Err(err) => {
                 self.show_toast(host, &format!("Retract test error: {err}"), true, 3500);
@@ -1922,7 +1933,7 @@ impl FrontendApp {
             "set-retract-length",
             &format!("{:.1}", self.selected_retract_length),
         );
-        host.dom_set_value("set-retract-speed", "25");
+        host.dom_set_value("set-retract-speed", "45");
         host.dom_set_value(
             "set-flow",
             &format!("{:.0}", preset.flow_multiplier * 100.0),
@@ -2381,7 +2392,7 @@ impl FrontendApp {
             self.selected_retract_length,
         )
         .clamp(0.0, 10.0);
-        let retract_speed = parse_f64(&host.dom_get_value("set-retract-speed"), 25.0).clamp(5.0, 100.0);
+        let retract_speed = parse_f64(&host.dom_get_value("set-retract-speed"), 45.0).clamp(5.0, 100.0);
         let flow_multiplier =
             (parse_f64(&host.dom_get_value("set-flow"), 100.0) / 100.0).clamp(0.2, 3.0);
         let cmyk_mix = if host.dom_get_checked("set-cmyk-enable") {
@@ -2713,15 +2724,15 @@ mod tests {
         assert!(gx_text.contains(";PURGE_LINE"));
         assert!(gx_text.contains("\nM652\n"));
         assert!(!gx_text.contains("M651"));
-        // FlashPrint/Orca-style M82 extrusion: 5.0 mm retract at F1500 (25 mm/s), M203 E30, M204 S50, G92 E0 resets, F before E, and no negative E.
-        assert!(gx_text.contains("M203 X150 Y150 Z20 E30"));
+        // FlashPrint/Orca-style M82 extrusion: 5.0 mm retract at F2700 (45 mm/s), M203 E60, M204 S50, G92 E0 resets, F before E, and no negative E.
+        assert!(gx_text.contains("M203 X150 Y150 Z20 E60"));
         assert!(gx_text.contains("M204 S50"));
         let body = gx_text.split(";PURGE_LINE").nth(1).unwrap();
         let retract_line = body
             .lines()
             .find(|l| l.starts_with("G1 E") && !l.contains('X') && !l.contains('Y'))
             .unwrap();
-        assert!(retract_line.contains("F1500"), "Expected F1500 retract, got {retract_line}");
+        assert!(retract_line.contains("F2700"), "Expected F2700 retract, got {retract_line}");
         assert!(!body.contains("G4 "));
         assert!(!gx_text.contains("E-"));
         assert!(body.matches("G92 E0").count() >= 39);
@@ -2846,7 +2857,7 @@ mod tests {
         assert!(ret_text.contains("G4 P500"));
         assert!(ret_text.contains("G4 P1000"));
         assert!(ret_text.contains("G4 P1500"));
-        assert!(ret_text.contains("G1 E5.0000 F1500"));
+        assert!(ret_text.contains("G1 E5.0000 F2700"));
         assert!(ret_text.contains("F1500 E"));
         assert!(ret_text.contains("F7200"));
         assert!(!ret_text.contains("E-"));
@@ -3124,7 +3135,7 @@ mod tests {
         assert_eq!(settings.support_tool, Some(5));
         let mix = settings.cmyk_mix.expect("CMYK mix should be populated");
         assert!((mix[0] - 1.0).abs() < 1.0e-6);
-        assert!(!settings.combing);
+        assert!(settings.combing);
         assert!((settings.coast_distance - 1.0).abs() < 1.0e-6);
         assert!(!settings.fuzzy_skin);
         assert!((settings.fuzzy_skin_thickness - 0.3).abs() < 1.0e-6);

@@ -298,8 +298,8 @@ impl GCodeEmitter {
     /// assert!(!no_purge.contains(";PURGE_LINE"));
     /// let e10 = 10.0 * settings.extrusion_per_mm(0.2, profile.filament_diameter);
     /// assert!(no_purge.contains(&format!("E{e10:.5}")));
-    /// assert!(no_purge.contains("G1 E0.00000 F1500\n"));
-    /// assert!(no_purge.contains(&format!("E{:.5} F1500", settings.retract_length)));
+    /// assert!(no_purge.contains("G1 E0.00000 F2700\n"));
+    /// assert!(no_purge.contains(&format!("E{:.5} F2700", settings.retract_length)));
     /// assert!(no_purge.contains("G92 E0"));
     /// assert!(!no_purge.contains("G4 "));
     /// assert!(!no_purge.contains("E-"));
@@ -315,15 +315,15 @@ impl GCodeEmitter {
     /// dwell_settings.retract_pause_ms = 150;
     /// dwell_settings.retract_resume_dwell_ms = 150;
     /// let dwell_gcode = GCodeEmitter::emit(&[layer.clone()], &profile, &dwell_settings);
-    /// assert!(dwell_gcode.contains("G1 E0.00000 F1500\nG4 P150\n"));
+    /// assert!(dwell_gcode.contains("G1 E0.00000 F2700\nG4 P150\n"));
     /// assert!(dwell_gcode.contains("G92 E0\nG4 P150\n"));
     ///
     /// let mut rel_prof = profile.clone();
     /// rel_prof.relative_extrusion = true;
     /// let rel_gcode = GCodeEmitter::emit(&[layer.clone()], &rel_prof, &settings);
     /// assert!(rel_gcode.contains("M83"));
-    /// assert!(rel_gcode.contains("G1 E-0.80000 F1500"));
-    /// assert!(rel_gcode.contains("G1 E0.80000 F1500"));
+    /// assert!(rel_gcode.contains("G1 E-0.80000 F2700"));
+    /// assert!(rel_gcode.contains("G1 E0.80000 F2700"));
     /// assert!((GCodeEmitter::estimate_filament_mm(&rel_gcode) - expected_e).abs() < 1.0e-3);
     ///
     /// let mut ff = PrinterProfile::default();
@@ -638,7 +638,7 @@ impl GCodeEmitter {
             }
 
             if is_flashforge {
-                let accel = if layer.index == 0 { 50 } else { 200 };
+                let accel = if layer.index == 0 { 50 } else { 800 };
                 let _ = writeln!(out, "M204 S{accel}");
             }
             let speed_layer_idx = if raft_offset > 0 && layer.index >= raft_offset {
@@ -713,7 +713,14 @@ impl GCodeEmitter {
                                     cur_x + dx * (wipe_len / seg_len),
                                     cur_y + dy * (wipe_len / seg_len),
                                 );
-                                emit_travel(&mut out, wipe_pt, 1200, travel_cmd, is_flashforge, &mut last_f);
+                                emit_travel(
+                                    &mut out,
+                                    wipe_pt,
+                                    layer_travel_f.min(3600),
+                                    travel_cmd,
+                                    is_flashforge,
+                                    &mut last_f,
+                                );
                             }
                         }
                         if z_hop > 0.0 && !z_hopped {

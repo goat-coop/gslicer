@@ -255,7 +255,7 @@ fn retract_dwell_test_packages_to_valid_gx() {
     let extracted = FlashForge::extract_gx_gcode(&gx).unwrap();
     assert!(!extracted.contains("G0 "));
     assert!(!extracted.contains("E-"));
-    assert!(extracted.contains("M203 X150 Y150 Z20 E30"));
+    assert!(extracted.contains("M203 X150 Y150 Z20 E60"));
     assert!(extracted.contains("M140 S100 T0"));
     assert!(extracted.contains("Nozzle: 0.40 mm"));
     assert!(extracted.contains("100% flow"));

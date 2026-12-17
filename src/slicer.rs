@@ -1724,6 +1724,7 @@ impl Slicer {
             &mut layer,
             &is_outer_perim,
             solid_start,
+            settings.infill_spacing() * 1.75,
             solid_spacing * 1.75,
             &depths,
             model_tool,
@@ -1988,6 +1989,11 @@ impl SliceJob {
 
         job.prev_tool = if raft_len > 0 {
             support_tool
+        } else if multi_part_tools {
+            job.tool_bins
+                .iter()
+                .find(|(_, tb)| !tb[0].is_empty())
+                .map_or_else(|| model_tool_for(0, settings), |(t, _)| *t)
         } else {
             model_tool_for(0, settings)
         };
@@ -2091,11 +2097,24 @@ impl SliceJob {
             let layer_h = self.layer_heights[model_idx];
             let slice_z = self.slice_zs[model_idx];
             let mut combined = SliceLayer::new(output_idx, print_z, layer_h);
-            let mut first_part = true;
-            for &(part_tool, ref tb) in &self.tool_bins {
-                if tb[model_idx].is_empty() {
-                    continue;
+            let mut active: Vec<usize> = self
+                .tool_bins
+                .iter()
+                .enumerate()
+                .filter_map(|(i, (_, tb))| (!tb[model_idx].is_empty()).then_some(i))
+                .collect();
+            if let Some(pos) = active.iter().position(|&i| self.tool_bins[i].0 == self.prev_tool) {
+                if pos != 0 {
+                    active.swap(0, pos);
                 }
+            }
+            let will_switch = active.len() > 1
+                || active
+                    .first()
+                    .is_some_and(|&i| self.tool_bins[i].0 != self.prev_tool);
+
+            for (ord_idx, &tb_idx) in active.iter().enumerate() {
+                let (part_tool, ref tb) = self.tool_bins[tb_idx];
                 let mut part_neighbors: Vec<Vec<Segment2D>> = Vec::new();
                 for &k in &neighbor_indices {
                     part_neighbors.push(slice_bin_segments(&tb[k], self.slice_zs[k]));
@@ -2103,6 +2122,13 @@ impl SliceJob {
                 let part_neighbor_refs: Vec<&[Segment2D]> =
                     part_neighbors.iter().map(|v| v.as_slice()).collect();
                 let support_tool = self.settings.support_tool.unwrap_or(part_tool);
+                let switching_now = part_tool != self.prev_tool;
+                let part_emit_shell = !will_switch && ord_idx == 0 && emit_tower_shell;
+                let part_prime_rect = if switching_now || part_emit_shell {
+                    self.prime_tower_rect
+                } else {
+                    None
+                };
                 let mut part_layer = Slicer::slice_layer_with_supports(
                     &tb[model_idx],
                     None,
@@ -2115,24 +2141,23 @@ impl SliceJob {
                     print_z,
                     layer_h,
                     &self.settings,
-                    if first_part { plan } else { None },
+                    if ord_idx == 0 { plan } else { None },
                     part_tool,
                     support_tool,
                     self.prev_tool,
-                    self.prime_tower_rect,
-                    emit_tower_shell && first_part,
+                    part_prime_rect,
+                    part_emit_shell,
                 );
-                if !first_part {
+                if ord_idx > 0 {
                     part_layer.toolpaths.retain(|s| s.kind != MoveKind::Skirt);
                 }
-                self.prev_tool = last_extrude_tool(&part_layer, self.prev_tool);
+                self.prev_tool = last_extrude_tool(&part_layer, part_tool);
                 combined.contours.extend(part_layer.contours);
                 combined.skirt.extend(part_layer.skirt);
                 combined.perimeters.extend(part_layer.perimeters);
                 combined.infill.extend(part_layer.infill);
                 combined.supports.extend(part_layer.supports);
                 combined.toolpaths.extend(part_layer.toolpaths);
-                first_part = false;
             }
             combined
         };
@@ -3870,6 +3895,7 @@ fn append_model_layer_moves(
     layer: &mut SliceLayer,
     is_outer_perim: &[bool],
     solid_start: usize,
+    infill_connect_max: f64,
     solid_connect_max: f64,
     depths: &[usize],
     model_tool: u8,
@@ -3885,13 +3911,6 @@ fn append_model_layer_moves(
         .enumerate()
         .filter_map(|(idx, poly)| (!is_outer_perim.get(idx).copied().unwrap_or(false)).then_some(poly))
         .collect();
-    append_polylines_nearest(
-        &mut layer.toolpaths,
-        &inner_perims,
-        MoveKind::Perimeter,
-        model_tool,
-        cur_pos,
-    );
 
     let outer_perims_owned: Vec<Polyline2D> = layer
         .perimeters
@@ -3910,14 +3929,99 @@ fn append_model_layer_moves(
             })
         })
         .collect();
-    let outer_perims: Vec<&Polyline2D> = outer_perims_owned.iter().collect();
-    append_polylines_nearest(
-        &mut layer.toolpaths,
-        &outer_perims,
-        MoveKind::OuterPerimeter,
-        model_tool,
-        cur_pos,
-    );
+
+    if outer_perims_owned.is_empty() {
+        append_polylines_nearest(
+            &mut layer.toolpaths,
+            &inner_perims,
+            MoveKind::Perimeter,
+            model_tool,
+            cur_pos,
+        );
+    } else {
+        // Group each inner perimeter with its containing outer island so an island finishes all walls before traveling.
+        let outer_areas: Vec<f64> = outer_perims_owned
+            .iter()
+            .map(|op| op.signed_area().abs())
+            .collect();
+        let mut island_inners: Vec<Vec<&Polyline2D>> = vec![Vec::new(); outer_perims_owned.len()];
+        for ip in inner_perims {
+            let Some(&probe) = ip.points.first() else {
+                continue;
+            };
+            let mut best_idx = None;
+            let mut best_area = f64::INFINITY;
+            for (oi, op) in outer_perims_owned.iter().enumerate() {
+                if op.closed && point_in_contour(probe, op) && outer_areas[oi] < best_area {
+                    best_area = outer_areas[oi];
+                    best_idx = Some(oi);
+                }
+            }
+            let target = best_idx.unwrap_or_else(|| {
+                outer_perims_owned
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, op)| !op.points.is_empty())
+                    .min_by(|(_, a), (_, b)| {
+                        probe
+                            .distance_to(a.points[0])
+                            .total_cmp(&probe.distance_to(b.points[0]))
+                    })
+                    .map(|(oi, _)| oi)
+                    .unwrap_or(0)
+            });
+            island_inners[target].push(ip);
+        }
+
+        let mut used = vec![false; outer_perims_owned.len()];
+        for _ in 0..outer_perims_owned.len() {
+            let chosen = if let Some(pos) = *cur_pos {
+                let mut best_oi = None;
+                let mut best_d = f64::INFINITY;
+                for (oi, op) in outer_perims_owned.iter().enumerate() {
+                    if used[oi] || op.points.is_empty() {
+                        continue;
+                    }
+                    let d_outer = op
+                        .points
+                        .iter()
+                        .map(|&p| pos.distance_to(p))
+                        .fold(f64::INFINITY, f64::min);
+                    let d_inner = island_inners[oi]
+                        .iter()
+                        .filter_map(|ip| ip.points.first())
+                        .map(|&p| pos.distance_to(p))
+                        .fold(f64::INFINITY, f64::min);
+                    let d = d_outer.min(d_inner);
+                    if d < best_d {
+                        best_d = d;
+                        best_oi = Some(oi);
+                    }
+                }
+                best_oi
+            } else {
+                used.iter().position(|&u| !u)
+            };
+            let Some(oi) = chosen else {
+                break;
+            };
+            used[oi] = true;
+            append_polylines_nearest(
+                &mut layer.toolpaths,
+                &island_inners[oi],
+                MoveKind::Perimeter,
+                model_tool,
+                cur_pos,
+            );
+            append_polyline(
+                &mut layer.toolpaths,
+                &outer_perims_owned[oi],
+                MoveKind::OuterPerimeter,
+                model_tool,
+                cur_pos,
+            );
+        }
+    }
 
     let split = solid_start.min(layer.infill.len());
     append_segments_serpentine_with_connect(
@@ -3926,9 +4030,9 @@ fn append_model_layer_moves(
         MoveKind::Infill,
         model_tool,
         cur_pos,
-        0.0,
-        &[],
-        &[],
+        infill_connect_max,
+        &layer.contours,
+        depths,
     );
     append_segments_serpentine_with_connect(
         &mut layer.toolpaths,
@@ -3947,6 +4051,7 @@ fn build_layer_toolpaths(
     layer: &mut SliceLayer,
     is_outer_perim: &[bool],
     solid_start: usize,
+    infill_connect_max: f64,
     solid_connect_max: f64,
     depths: &[usize],
     model_tool: u8,
@@ -3987,6 +4092,7 @@ fn build_layer_toolpaths(
                 layer,
                 is_outer_perim,
                 solid_start,
+                infill_connect_max,
                 solid_connect_max,
                 depths,
                 model_tool,
@@ -3998,6 +4104,7 @@ fn build_layer_toolpaths(
                 layer,
                 is_outer_perim,
                 solid_start,
+                infill_connect_max,
                 solid_connect_max,
                 depths,
                 model_tool,
@@ -4023,11 +4130,6 @@ fn build_layer_toolpaths(
                 &mut cur_pos,
             );
         }
-        if prime_and_wipe && layer.index >= 2 {
-            if let Some(rect) = prime_tower_rect {
-                apply_travel_wipes_to_tower(layer, depths, rect, ew);
-            }
-        }
         return;
     }
 
@@ -4049,6 +4151,7 @@ fn build_layer_toolpaths(
         layer,
         is_outer_perim,
         solid_start,
+        infill_connect_max,
         solid_connect_max,
         depths,
         model_tool,
@@ -4080,88 +4183,6 @@ fn build_layer_toolpaths(
     if combing {
         apply_combing_to_toolpaths(layer, depths, perim_k0, ew);
     }
-    if prime_and_wipe && layer.index >= 2 {
-        if let Some(rect) = prime_tower_rect {
-            apply_travel_wipes_to_tower(layer, depths, rect, ew);
-        }
-    }
-}
-
-fn nearest_tower_rim_wipe(start: Vec2, end: Vec2, rect: (f64, f64, f64, f64), ew: f64) -> (Vec2, Vec2) {
-    let (rx0, ry0, rx1, ry1) = rect;
-    let wx0 = rx0 + 0.5 * ew;
-    let wy0 = ry0 + 0.5 * ew;
-    let wx1 = (rx1 - 0.5 * ew).max(wx0 + 1.0);
-    let wy1 = (ry1 - 0.5 * ew).max(wy0 + 1.0);
-    let cx = start.x.clamp(wx0, wx1);
-    let cy = start.y.clamp(wy0, wy1);
-
-    let edges = [
-        (Vec2::new(wx0, cy), 0u8),
-        (Vec2::new(wx1, cy), 1u8),
-        (Vec2::new(cx, wy0), 2u8),
-        (Vec2::new(cx, wy1), 3u8),
-    ];
-    let (wipe_in, edge) = edges
-        .into_iter()
-        .min_by(|(a, _), (b, _)| a.distance_to(start).total_cmp(&b.distance_to(start)))
-        .unwrap();
-
-    let wipe_len = 3.0;
-    let wipe_out = if edge <= 1 {
-        let dir = if (end.y - wipe_in.y).abs() > 0.25 {
-            (end.y - wipe_in.y).signum()
-        } else if wipe_in.y + wipe_len <= wy1 {
-            1.0
-        } else {
-            -1.0
-        };
-        Vec2::new(wipe_in.x, (wipe_in.y + dir * wipe_len).clamp(wy0, wy1))
-    } else {
-        let dir = if (end.x - wipe_in.x).abs() > 0.25 {
-            (end.x - wipe_in.x).signum()
-        } else if wipe_in.x + wipe_len <= wx1 {
-            1.0
-        } else {
-            -1.0
-        };
-        Vec2::new((wipe_in.x + dir * wipe_len).clamp(wx0, wx1), wipe_in.y)
-    };
-    (wipe_in, wipe_out)
-}
-
-fn apply_travel_wipes_to_tower(
-    layer: &mut SliceLayer,
-    depths: &[usize],
-    rect: (f64, f64, f64, f64),
-    ew: f64,
-) {
-    let (rx0, ry0, rx1, ry1) = rect;
-    if rx1 - rx0 < ew * 3.0 || ry1 - ry0 < ew * 3.0 {
-        return;
-    }
-    let in_tower = |p: Vec2| {
-        p.x >= rx0 - 2.0 && p.x <= rx1 + 2.0 && p.y >= ry0 - 2.0 && p.y <= ry1 + 2.0
-    };
-    let mut out = Vec::with_capacity(layer.toolpaths.len());
-    for seg in layer.toolpaths.drain(..) {
-        if seg.kind != MoveKind::Travel
-            || in_tower(seg.start)
-            || in_tower(seg.end)
-            || seg.start.distance_to(seg.end) < 3.0
-            || segment_stays_inside_layered_contours(seg.start, seg.end, &layer.contours, depths)
-        {
-            out.push(seg);
-            continue;
-        }
-        let (wipe_in, wipe_out) = nearest_tower_rim_wipe(seg.start, seg.end, rect, ew);
-        out.push(ToolpathSegment::new(seg.start, wipe_in, MoveKind::Travel).with_tool(seg.tool));
-        if wipe_in.distance_to(wipe_out) > 1.0e-4 {
-            out.push(ToolpathSegment::new(wipe_in, wipe_out, MoveKind::Travel).with_tool(seg.tool));
-        }
-        out.push(ToolpathSegment::new(wipe_out, seg.end, MoveKind::Travel).with_tool(seg.tool));
-    }
-    layer.toolpaths = out;
 }
 
 fn segment_stays_inside_layered_contours(

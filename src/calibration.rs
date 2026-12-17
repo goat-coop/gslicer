@@ -540,7 +540,7 @@ impl CalibrationPattern {
     /// Targets a `0.4 mm` nozzle (`0.50 mm` first-layer squish width) on a `100°C` bed,
     /// printing every test bar at `25 mm/s` (`F1500`, or `first_layer_speed.max(25.0)`), priming with a
     /// `3.5x` pressurized lead-in purge, and using motor-safe Bowden retraction (`5.0 mm` fallback at
-    /// `25 mm/s` = `F1500`, capped to `30 mm/s` = `F1800` on `flashforge-gx` to match `M203 E30`) with
+    /// `25 mm/s` = `F1500`, capped to `60 mm/s` = `F3600` on `flashforge-gx` to match `M203 E60`) with
     /// `0 ms` default `G4` pauses and fast travel (`>= 120 mm/s` = `F7200`).
     ///
     /// ```
@@ -558,7 +558,7 @@ impl CalibrationPattern {
     /// assert!(gcode.contains("G4 P1000"));
     /// assert!(gcode.contains("G4 P1500"));
     /// assert!(gcode.contains("F1500 E"));
-    /// assert!(gcode.contains("F1500"));
+    /// assert!(gcode.contains("F2700"));
     /// assert!(gcode.contains("F7200"));
     /// assert!(!gcode.contains("E-"));
     /// ```
@@ -583,7 +583,7 @@ impl CalibrationPattern {
             25.0
         };
         let retract_speed = if is_flashforge {
-            raw_retract_v.min(30.0)
+            raw_retract_v.min(60.0)
         } else {
             raw_retract_v
         };

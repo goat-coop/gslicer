@@ -754,7 +754,7 @@ fn bowden_retraction_standalone_zhop_exhaust_and_brim() {
         .unwrap()
         .apply_to(&mut settings, &mut profile);
     assert!((settings.retract_length - 2.0).abs() < 1.0e-9);
-    assert!((settings.retract_speed - 25.0).abs() < 1.0e-9);
+    assert!((settings.retract_speed - 45.0).abs() < 1.0e-9);
     assert!((settings.flow_multiplier - 1.0).abs() < 1.0e-9);
     assert_eq!(settings.exhaust_fan_speed, 0);
 
@@ -776,7 +776,7 @@ fn bowden_retraction_standalone_zhop_exhaust_and_brim() {
     assert!(gcode.contains("\nM652\n"));
     assert!(!gcode.contains("M651"));
     assert!(!gcode.contains("M106"));
-    // FlashPrint-style M82 retract at F1500 (25 mm/s), wipe-on-retract before Z-hop, G92 E0 resets after de-retract, and no negative E.
+    // FlashPrint-style M82 retract at F2700 (45 mm/s), wipe-on-retract before Z-hop, G92 E0 resets after de-retract, and no negative E.
     let body = gcode.split(";PURGE_LINE").nth(1).unwrap();
     assert!(body.contains("G92 E0"), "Expected FlashPrint-style G92 E0 reset in M82 body");
     assert!(body.contains("M204 S50"), "Expected gentle first-layer M204 S50 acceleration");
@@ -791,13 +791,13 @@ fn bowden_retraction_standalone_zhop_exhaust_and_brim() {
                 && !line.contains(" Y")
                 && (e - (prev_e - 2.0)).abs() < 1.0e-4
             {
-                assert!(line.contains("F1500"));
+                assert!(line.contains("F2700"));
                 saw_2mm_retract = true;
             }
             prev_e = e;
         }
     }
-    assert!(saw_2mm_retract, "Expected 2.0 mm retract move at F1500");
+    assert!(saw_2mm_retract, "Expected 2.0 mm retract move at F2700");
     assert!(!gcode.contains("E-"));
     assert!(gcode.contains("G1 Z1.350 F1200"));
     for line in gcode.lines().filter(|l| l.starts_with("G1 ") && l.contains(" Z")) {
@@ -1723,15 +1723,15 @@ fn retract_resume_dwell_emits_g4_after_deretract() {
     let no_dwell = GCodeEmitter::emit(&[layer.clone()], &profile, &settings);
     assert!(!no_dwell.contains("G4 "), "Dwells disabled should omit G4");
     assert!(
-        no_dwell.contains("G1 E0.0000 F1500\nG1 X18.500 Y0.000 F1200\nG1 Z0.550"),
-        "Expected 1.5 mm wipe-on-retract at F1200 before Z-hop:\n{no_dwell}"
+        no_dwell.contains("G1 E0.0000 F1500\nG1 X18.500 Y0.000 F300\nG1 Z0.550"),
+        "Expected 1.5 mm wipe-on-retract before Z-hop:\n{no_dwell}"
     );
 
     settings.retract_pause_ms = 200;
     settings.retract_resume_dwell_ms = 250;
     let with_dwell = GCodeEmitter::emit(&[layer], &profile, &settings);
     assert!(
-        with_dwell.contains("G1 E0.0000 F1500\nG4 P200\nG1 X18.500 Y0.000 F1200\nG1 Z0.550"),
+        with_dwell.contains("G1 E0.0000 F1500\nG4 P200\nG1 X18.500 Y0.000 F300\nG1 Z0.550"),
         "Expected G4 P200 right after retract:\n{with_dwell}"
     );
     assert!(
@@ -2755,7 +2755,7 @@ fn coasting_stops_extrusion_before_travel_and_layer_end() {
     profile.relative_extrusion = true;
     let mut settings = SliceSettings::default();
     settings.purge_line = false;
-    assert!(!settings.combing);
+    assert!(settings.combing);
     assert!((settings.coast_distance - 1.0).abs() < 1.0e-9);
 
     let gcode = GCodeEmitter::emit(&[layer.clone()], &profile, &settings);
@@ -2953,41 +2953,154 @@ fn prime_and_wipe_works_on_single_filament_and_end_travel_breaks_string() {
 }
 
 #[test]
-fn open_air_travels_detour_through_prime_tower_when_prime_and_wipe_enabled() {
-    let mut left = StlParser::build_unit_cube(6.0);
+fn dual_part_mesh_ping_pongs_tools_with_one_switch_and_one_tower_per_layer() {
+    let mut mesh = Mesh::new("dual_ping_pong");
+    let left_box = StlParser::build_unit_cube(10.0);
+    for tri in left_box.triangles {
+        mesh.add_triangle_with_tool(tri, 0);
+    }
+    let mut right_box = StlParser::build_unit_cube(10.0);
+    right_box.translate(Vec3::new(20.0, 0.0, 0.0));
+    for tri in right_box.triangles {
+        mesh.add_triangle_with_tool(tri, 1);
+    }
+
+    let mut settings = SliceSettings::default();
+    settings.layer_height = 1.0;
+    settings.first_layer_height = 1.0;
+    settings.adhesion_type = AdhesionType::None;
+    settings.prime_tower = true;
+    let layers = Slicer::slice_mesh(&mesh, &settings);
+    assert!(layers.len() >= 6);
+
+    let mut expected_first = 0u8;
+    for l in &layers {
+        let mut tool_seq: Vec<u8> = Vec::new();
+        let mut tower_entries = 0usize;
+        let mut in_tower = false;
+        for tp in &l.toolpaths {
+            if tp.kind == MoveKind::Travel {
+                continue;
+            }
+            let tool = tp.tool;
+            if tool_seq.last().copied() != Some(tool) {
+                tool_seq.push(tool);
+            }
+            let is_tower = tp.kind == MoveKind::PrimeTower;
+            if is_tower && !in_tower {
+                tower_entries += 1;
+            }
+            in_tower = is_tower;
+        }
+        assert_eq!(
+            tool_seq.len(),
+            2,
+            "Layer {} should execute each active tool once without back-and-forth switches: {tool_seq:?}",
+            l.index
+        );
+        assert_eq!(
+            tool_seq[0], expected_first,
+            "Layer {} should continue with previous layer's finishing tool ({expected_first}) before switching",
+            l.index
+        );
+        assert_eq!(
+            tower_entries, 1,
+            "Layer {} should visit prime tower once per tool switch, got {tower_entries}",
+            l.index
+        );
+        expected_first = tool_seq[1];
+    }
+}
+
+#[test]
+fn island_perimeters_and_sparse_infill_stay_continuous_without_tower_detours() {
+    let mut left = StlParser::build_unit_cube(8.0);
     left.translate(Vec3::new(-12.0, 0.0, 0.0));
-    let mut right = StlParser::build_unit_cube(6.0);
+    let mut right = StlParser::build_unit_cube(8.0);
     right.translate(Vec3::new(12.0, 0.0, 0.0));
     let mut pillars = Mesh::new("two_pillars");
     for tri in left.triangles.into_iter().chain(right.triangles) {
         pillars.add_triangle(tri);
     }
 
-    let mut direct_settings = SliceSettings::default();
-    direct_settings.prime_tower = true;
-    direct_settings.prime_and_wipe = false;
-    let direct_layers = Slicer::slice_mesh(&pillars, &direct_settings);
+    let mut settings = SliceSettings::default();
+    settings.layer_height = 1.0;
+    settings.first_layer_height = 1.0;
+    settings.adhesion_type = AdhesionType::None;
+    settings.prime_tower = true;
+    settings.prime_and_wipe = true;
+    let layers = Slicer::slice_mesh(&pillars, &settings);
+    assert!(layers.len() >= 4);
 
-    let mut wipe_settings = direct_settings.clone();
-    wipe_settings.prime_and_wipe = true;
-    let wipe_layers = Slicer::slice_mesh(&pillars, &wipe_settings);
-    assert!(wipe_layers.len() >= 4);
+    // 1. Open-air travels between pillars must not detour through the prime tower.
+    let model_max_x = pillars.bounds().max.x;
+    for l in &layers[2..] {
+        let mut tower_entries = 0usize;
+        let mut in_tower = false;
+        let mut tower_reentry_travel = false;
+        let mut saw_model_move = false;
+        for s in &l.toolpaths {
+            if s.kind == MoveKind::Travel {
+                if saw_model_move && (s.start.x > model_max_x + 1.0 || s.end.x > model_max_x + 1.0) {
+                    tower_reentry_travel = true;
+                }
+                continue;
+            }
+            let is_tower = s.kind == MoveKind::PrimeTower;
+            if is_tower && !in_tower {
+                tower_entries += 1;
+            }
+            in_tower = is_tower;
+            if !is_tower {
+                saw_model_move = true;
+            }
+        }
+        assert_eq!(
+            tower_entries, 1,
+            "Layer {} should visit prime tower once, got {tower_entries}",
+            l.index
+        );
+        assert!(
+            !tower_reentry_travel,
+            "Layer {} must not detour back to prime tower between pillar travels",
+            l.index
+        );
+    }
 
-    // On layers >= 2, the tower sits right of the pillars (x >= 30); open-air crossing between
-    // pillars should route through the prime tower rim when prime_and_wipe is enabled.
-    let detour_hits = wipe_layers[2]
+    // 2. Island-grouped perimeters finish left island's inner+outer walls together before crossing to right island.
+    let mut side_transitions = 0usize;
+    let mut prev_side: Option<bool> = None;
+    for tp in &layers[2].toolpaths {
+        if matches!(tp.kind, MoveKind::Perimeter | MoveKind::OuterPerimeter) {
+            let is_right = tp.start.x > 0.0;
+            if let Some(ps) = prev_side {
+                if ps != is_right {
+                    side_transitions += 1;
+                }
+            }
+            prev_side = Some(is_right);
+        }
+    }
+    assert_eq!(
+        side_transitions, 1,
+        "Expected one crossing between left and right island perimeters, got {side_transitions}"
+    );
+
+    // 3. Sparse infill on a single cube connects adjacent scanlines continuously instead of traveling every row.
+    let cube = StlParser::build_unit_cube(20.0);
+    let mut cube_settings = SliceSettings::default();
+    cube_settings.layer_height = 1.0;
+    cube_settings.first_layer_height = 1.0;
+    cube_settings.infill_percent = 25;
+    let cube_layers = Slicer::slice_mesh(&cube, &cube_settings);
+    let sparse_travels = cube_layers[3]
         .toolpaths
         .iter()
-        .filter(|s| s.kind == MoveKind::Travel && (s.start.x > 25.0 || s.end.x > 25.0))
-        .count();
-    let direct_hits = direct_layers[2]
-        .toolpaths
-        .iter()
-        .filter(|s| s.kind == MoveKind::Travel && (s.start.x > 25.0 || s.end.x > 25.0))
+        .filter(|tp| tp.kind == MoveKind::Travel)
         .count();
     assert!(
-        detour_hits > direct_hits,
-        "Expected open-air travels to wipe on prime tower: detour_hits={detour_hits}, direct_hits={direct_hits}"
+        sparse_travels <= 4,
+        "Expected continuous serpentine infill with <= 4 travels inside 20mm cube, got {sparse_travels}"
     );
 }
 
