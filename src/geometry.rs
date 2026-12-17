@@ -735,6 +735,62 @@ impl Mesh {
         }
         buf
     }
+
+    /// Exports interleaved vertex positions, normals, and tool colors
+    /// `(px, py, pz, nx, ny, nz, r, g, b)` as 27 floats per triangle.
+    ///
+    /// ```
+    /// use gslicer::{Mesh, Triangle, Vec3, tool_rgb};
+    /// let mut mesh = Mesh::default();
+    /// mesh.add_triangle_with_tool(
+    ///     Triangle::new(Vec3::default(), Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0)),
+    ///     1,
+    /// );
+    /// let buf = mesh.to_vertex_normal_color_buffer(0);
+    /// assert_eq!(buf.len(), 27);
+    /// let (r, g, b) = tool_rgb(1);
+    /// assert!((buf[6] - r).abs() < 1.0e-6 && (buf[7] - g).abs() < 1.0e-6 && (buf[8] - b).abs() < 1.0e-6);
+    /// ```
+    pub fn to_vertex_normal_color_buffer(&self, default_tool: u8) -> Vec<f32> {
+        let mut buf = Vec::with_capacity(self.triangles.len() * 27);
+        let has_tools = self.triangle_tools.len() == self.triangles.len();
+        for (idx, tri) in self.triangles.iter().enumerate() {
+            let n = if tri.normal.length() <= 1.0e-12 {
+                tri.compute_normal()
+            } else {
+                tri.normal
+            };
+            let tool = if has_tools {
+                self.triangle_tools[idx]
+            } else {
+                default_tool
+            };
+            let rgb = tool_rgb(tool);
+            push_vertex_normal_color(&mut buf, tri.v0, n, rgb);
+            push_vertex_normal_color(&mut buf, tri.v1, n, rgb);
+            push_vertex_normal_color(&mut buf, tri.v2, n, rgb);
+        }
+        buf
+    }
+}
+
+/// Canonical 8-tool RGB palette (`T0`..=`T7`) shared by 3D mesh preview, toolpaths, and legend.
+///
+/// ```
+/// use gslicer::tool_rgb;
+/// assert_ne!(tool_rgb(0), tool_rgb(1));
+/// ```
+pub fn tool_rgb(tool: u8) -> (f32, f32, f32) {
+    match tool {
+        0 => (1.00, 0.55, 0.10), // #ff8c1a T0 Orange
+        1 => (0.20, 0.71, 1.00), // #33b5ff T1 Sky Blue
+        2 => (0.29, 0.87, 0.50), // #4ade80 T2 Green
+        3 => (0.96, 0.45, 0.71), // #f472b6 T3 Pink
+        4 => (0.98, 0.80, 0.08), // #facc15 T4 Yellow
+        5 => (0.75, 0.52, 0.99), // #c084fc T5 Purple
+        6 => (0.18, 0.83, 0.75), // #2dd4bf T6 Teal
+        _ => (0.97, 0.44, 0.44), // #f87171 T7 Coral Red
+    }
 }
 
 fn push_vertex_normal(buf: &mut Vec<f32>, v: Vec3, n: Vec3) {
@@ -744,6 +800,13 @@ fn push_vertex_normal(buf: &mut Vec<f32>, v: Vec3, n: Vec3) {
     buf.push(n.x as f32);
     buf.push(n.y as f32);
     buf.push(n.z as f32);
+}
+
+fn push_vertex_normal_color(buf: &mut Vec<f32>, v: Vec3, n: Vec3, rgb: (f32, f32, f32)) {
+    push_vertex_normal(buf, v, n);
+    buf.push(rgb.0);
+    buf.push(rgb.1);
+    buf.push(rgb.2);
 }
 
 /// Orbit/pan/zoom camera state for a Z-up 3D viewport.

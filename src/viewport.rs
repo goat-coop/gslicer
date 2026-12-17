@@ -156,6 +156,18 @@ impl ViewportState {
         self.mark_dirty(host);
     }
 
+    /// Uploads colored mesh vertices (`px, py, pz, nx, ny, nz, r, g, b` = 9 floats per vertex).
+    pub fn set_colored_mesh_floats(&mut self, host: &mut impl FrontendHost, floats: &[f32]) {
+        if floats.len() >= 27 {
+            host.gl_upload_buffer(GL_BUF_MESH, floats, false);
+            self.mesh_verts = (floats.len() / 9) as i32;
+        } else {
+            host.gl_upload_buffer(GL_BUF_MESH, &[], false);
+            self.mesh_verts = 0;
+        }
+        self.mark_dirty(host);
+    }
+
     /// Replaces the sliced toolpath buffer (`x, y, z, r, g, b` = 6 floats per vertex).
     pub fn set_toolpath_floats(&mut self, host: &mut impl FrontendHost, floats: &[f32]) {
         self.toolpath_data.clear();

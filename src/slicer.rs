@@ -195,16 +195,17 @@ impl ToolpathSegment {
 /// Sliced horizontal layer holding contours, perimeters, infill, and ordered toolpaths.
 ///
 /// ```
-/// use gslicer::{MoveKind, SliceLayer, ToolpathSegment, Vec2};
+/// use gslicer::{MoveKind, SliceLayer, ToolpathSegment, Vec2, tool_rgb};
 /// let mut layer = SliceLayer::new(0, 0.2, 0.2);
 /// layer.toolpaths.push(ToolpathSegment::new(Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0), MoveKind::Perimeter));
 /// layer.toolpaths.push(ToolpathSegment::new(Vec2::new(10.0, 0.0), Vec2::new(5.0, 5.0), MoveKind::Travel));
 /// layer.toolpaths.push(ToolpathSegment::new(Vec2::new(5.0, 5.0), Vec2::new(8.0, 5.0), MoveKind::Infill));
 /// let buf = layer.to_line_buffer();
 /// assert_eq!(buf.len(), 36);
-/// assert!((buf[3] - 1.0).abs() < 1.0e-5 && (buf[4] - 0.55).abs() < 1.0e-5);
+/// let (r0, g0, _) = tool_rgb(0);
+/// assert!((buf[3] - r0).abs() < 1.0e-5 && (buf[4] - g0).abs() < 1.0e-5);
 /// assert!((buf[15] - 0.45).abs() < 1.0e-5);
-/// assert!((buf[27] - 0.2).abs() < 1.0e-5 && (buf[28] - 0.85).abs() < 1.0e-5);
+/// assert!((buf[27] - r0 * 0.80).abs() < 1.0e-5 && (buf[28] - g0 * 0.80).abs() < 1.0e-5);
 /// ```
 #[derive(Debug, Clone, PartialEq)]
 pub struct SliceLayer {
@@ -256,19 +257,22 @@ impl SliceLayer {
     /// Appends toolpath line vertices `(x, y, z, r, g, b)` to `buf`, optionally omitting `Travel` moves.
     ///
     /// ```
-    /// use gslicer::{MoveKind, SliceLayer, ToolpathSegment, Vec2};
+    /// use gslicer::{MoveKind, SliceLayer, ToolpathSegment, Vec2, tool_rgb};
     /// let mut layer = SliceLayer::new(0, 0.2, 0.2);
-    /// layer.toolpaths.push(ToolpathSegment::new(Vec2::new(-5.0, 0.0), Vec2::new(0.0, 0.0), MoveKind::Skirt));
-    /// layer.toolpaths.push(ToolpathSegment::new(Vec2::new(0.0, 0.0), Vec2::new(5.0, 0.0), MoveKind::Perimeter));
+    /// layer.toolpaths.push(ToolpathSegment::new(Vec2::new(-5.0, 0.0), Vec2::new(0.0, 0.0), MoveKind::Skirt).with_tool(0));
+    /// layer.toolpaths.push(ToolpathSegment::new(Vec2::new(0.0, 0.0), Vec2::new(5.0, 0.0), MoveKind::Perimeter).with_tool(1));
     /// layer.toolpaths.push(ToolpathSegment::new(Vec2::new(5.0, 0.0), Vec2::new(8.0, 0.0), MoveKind::Travel));
-    /// layer.toolpaths.push(ToolpathSegment::new(Vec2::new(8.0, 0.0), Vec2::new(10.0, 0.0), MoveKind::SolidInfill));
-    /// layer.toolpaths.push(ToolpathSegment::new(Vec2::new(10.0, 0.0), Vec2::new(12.0, 0.0), MoveKind::Support));
+    /// layer.toolpaths.push(ToolpathSegment::new(Vec2::new(8.0, 0.0), Vec2::new(10.0, 0.0), MoveKind::SolidInfill).with_tool(0));
+    /// layer.toolpaths.push(ToolpathSegment::new(Vec2::new(10.0, 0.0), Vec2::new(12.0, 0.0), MoveKind::Support).with_tool(0));
     /// let mut no_travel = Vec::new();
     /// layer.append_to_line_buffer_filtered(&mut no_travel, false);
     /// assert_eq!(no_travel.len(), 48);
-    /// assert!((no_travel[3] - 0.98).abs() < 1.0e-5 && (no_travel[4] - 0.80).abs() < 1.0e-5);
-    /// assert!((no_travel[27] - 0.96).abs() < 1.0e-5 && (no_travel[28] - 0.45).abs() < 1.0e-5);
-    /// assert!((no_travel[39] - 0.35).abs() < 1.0e-5 && (no_travel[40] - 0.92).abs() < 1.0e-5);
+    /// let (r0, g0, b0) = tool_rgb(0);
+    /// let (r1, g1, b1) = tool_rgb(1);
+    /// assert!((no_travel[3] - r0 * 0.80).abs() < 1.0e-5 && (no_travel[4] - g0 * 0.80).abs() < 1.0e-5); // T0 Skirt
+    /// assert!((no_travel[15] - r1).abs() < 1.0e-5 && (no_travel[16] - g1).abs() < 1.0e-5 && (no_travel[17] - b1).abs() < 1.0e-5); // T1 Perimeter
+    /// assert!((no_travel[27] - r0).abs() < 1.0e-5 && (no_travel[28] - g0).abs() < 1.0e-5 && (no_travel[29] - b0).abs() < 1.0e-5); // T0 SolidInfill
+    /// assert!((no_travel[39] - r0 * 0.68).abs() < 1.0e-5 && (no_travel[40] - g0 * 0.68).abs() < 1.0e-5); // T0 Support
     /// ```
     pub fn append_to_line_buffer_filtered(&self, buf: &mut Vec<f32>, include_travel: bool) {
         let zf = self.z as f32;
@@ -315,21 +319,17 @@ impl SliceLayer {
 }
 
 fn move_kind_rgb(kind: MoveKind, tool: u8) -> (f32, f32, f32) {
-    match (kind, tool) {
-        (MoveKind::Travel, _) => (0.45f32, 0.45f32, 0.55f32),
-        (MoveKind::PrimeTower, _) => (0.72f32, 0.45f32, 0.98f32),
-        (MoveKind::Skirt, 0) => (0.98f32, 0.80f32, 0.15f32),
-        (MoveKind::Perimeter, 0) => (1.0f32, 0.55f32, 0.1f32),
-        (MoveKind::OuterPerimeter, 0) => (1.0f32, 0.48f32, 0.08f32),
-        (MoveKind::Infill, 0) => (0.2f32, 0.85f32, 0.95f32),
-        (MoveKind::SolidInfill, 0) => (0.96f32, 0.45f32, 0.71f32),
-        (MoveKind::Support, 0) => (0.35f32, 0.92f32, 0.45f32),
-        (MoveKind::Skirt, _) => (0.95f32, 0.62f32, 0.20f32),
-        (MoveKind::Perimeter | MoveKind::OuterPerimeter, _) => (0.25f32, 0.68f32, 1.0f32),
-        (MoveKind::Infill, _) => (0.15f32, 0.72f32, 0.78f32),
-        (MoveKind::SolidInfill, _) => (0.58f32, 0.48f32, 1.0f32),
-        (MoveKind::Support, _) => (0.18f32, 0.88f32, 0.72f32),
+    if kind == MoveKind::Travel {
+        return (0.45f32, 0.45f32, 0.55f32);
     }
+    let (r, g, b) = crate::geometry::tool_rgb(tool);
+    let scale = match kind {
+        MoveKind::OuterPerimeter | MoveKind::Perimeter | MoveKind::SolidInfill => 1.0f32,
+        MoveKind::Infill | MoveKind::Skirt | MoveKind::PrimeTower => 0.80f32,
+        MoveKind::Support => 0.68f32,
+        MoveKind::Travel => 1.0f32,
+    };
+    (r * scale, g * scale, b * scale)
 }
 
 /// Planar mesh slicer producing contours, inset perimeters, rectilinear infill, and toolpaths.
@@ -3961,7 +3961,6 @@ fn build_layer_toolpaths(
     perim_k0: &[Vec<Polyline2D>],
 ) {
     let mut cur_pos: Option<Vec2> = None;
-    let first_layer = layer.index == 0;
     let dual_in_layer = !layer.supports.is_empty() && support_tool != model_tool;
 
     if dual_in_layer {
@@ -4024,6 +4023,11 @@ fn build_layer_toolpaths(
                 &mut cur_pos,
             );
         }
+        if prime_and_wipe && layer.index >= 2 {
+            if let Some(rect) = prime_tower_rect {
+                apply_travel_wipes_to_tower(layer, depths, rect, ew);
+            }
+        }
         return;
     }
 
@@ -4076,6 +4080,88 @@ fn build_layer_toolpaths(
     if combing {
         apply_combing_to_toolpaths(layer, depths, perim_k0, ew);
     }
+    if prime_and_wipe && layer.index >= 2 {
+        if let Some(rect) = prime_tower_rect {
+            apply_travel_wipes_to_tower(layer, depths, rect, ew);
+        }
+    }
+}
+
+fn nearest_tower_rim_wipe(start: Vec2, end: Vec2, rect: (f64, f64, f64, f64), ew: f64) -> (Vec2, Vec2) {
+    let (rx0, ry0, rx1, ry1) = rect;
+    let wx0 = rx0 + 0.5 * ew;
+    let wy0 = ry0 + 0.5 * ew;
+    let wx1 = (rx1 - 0.5 * ew).max(wx0 + 1.0);
+    let wy1 = (ry1 - 0.5 * ew).max(wy0 + 1.0);
+    let cx = start.x.clamp(wx0, wx1);
+    let cy = start.y.clamp(wy0, wy1);
+
+    let edges = [
+        (Vec2::new(wx0, cy), 0u8),
+        (Vec2::new(wx1, cy), 1u8),
+        (Vec2::new(cx, wy0), 2u8),
+        (Vec2::new(cx, wy1), 3u8),
+    ];
+    let (wipe_in, edge) = edges
+        .into_iter()
+        .min_by(|(a, _), (b, _)| a.distance_to(start).total_cmp(&b.distance_to(start)))
+        .unwrap();
+
+    let wipe_len = 3.0;
+    let wipe_out = if edge <= 1 {
+        let dir = if (end.y - wipe_in.y).abs() > 0.25 {
+            (end.y - wipe_in.y).signum()
+        } else if wipe_in.y + wipe_len <= wy1 {
+            1.0
+        } else {
+            -1.0
+        };
+        Vec2::new(wipe_in.x, (wipe_in.y + dir * wipe_len).clamp(wy0, wy1))
+    } else {
+        let dir = if (end.x - wipe_in.x).abs() > 0.25 {
+            (end.x - wipe_in.x).signum()
+        } else if wipe_in.x + wipe_len <= wx1 {
+            1.0
+        } else {
+            -1.0
+        };
+        Vec2::new((wipe_in.x + dir * wipe_len).clamp(wx0, wx1), wipe_in.y)
+    };
+    (wipe_in, wipe_out)
+}
+
+fn apply_travel_wipes_to_tower(
+    layer: &mut SliceLayer,
+    depths: &[usize],
+    rect: (f64, f64, f64, f64),
+    ew: f64,
+) {
+    let (rx0, ry0, rx1, ry1) = rect;
+    if rx1 - rx0 < ew * 3.0 || ry1 - ry0 < ew * 3.0 {
+        return;
+    }
+    let in_tower = |p: Vec2| {
+        p.x >= rx0 - 2.0 && p.x <= rx1 + 2.0 && p.y >= ry0 - 2.0 && p.y <= ry1 + 2.0
+    };
+    let mut out = Vec::with_capacity(layer.toolpaths.len());
+    for seg in layer.toolpaths.drain(..) {
+        if seg.kind != MoveKind::Travel
+            || in_tower(seg.start)
+            || in_tower(seg.end)
+            || seg.start.distance_to(seg.end) < 3.0
+            || segment_stays_inside_layered_contours(seg.start, seg.end, &layer.contours, depths)
+        {
+            out.push(seg);
+            continue;
+        }
+        let (wipe_in, wipe_out) = nearest_tower_rim_wipe(seg.start, seg.end, rect, ew);
+        out.push(ToolpathSegment::new(seg.start, wipe_in, MoveKind::Travel).with_tool(seg.tool));
+        if wipe_in.distance_to(wipe_out) > 1.0e-4 {
+            out.push(ToolpathSegment::new(wipe_in, wipe_out, MoveKind::Travel).with_tool(seg.tool));
+        }
+        out.push(ToolpathSegment::new(wipe_out, seg.end, MoveKind::Travel).with_tool(seg.tool));
+    }
+    layer.toolpaths = out;
 }
 
 fn segment_stays_inside_layered_contours(

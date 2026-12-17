@@ -7,6 +7,8 @@ if (!gl) throw new Error("WebGL is not supported by this browser.");
 
 const MESH_VS = "attribute vec3 a_pos;attribute vec3 a_normal;uniform mat4 u_mvp;varying vec3 v_normal;void main(){v_normal=a_normal;gl_Position=u_mvp*vec4(a_pos,1.0);}";
 const MESH_FS = "precision mediump float;varying vec3 v_normal;uniform vec3 u_color;uniform float u_alpha;void main(){float nl=length(v_normal);vec3 n=nl>0.0001?v_normal/nl:vec3(0.0,0.0,1.0);vec3 l1=normalize(vec3(0.45,-0.55,0.70));vec3 l2=normalize(vec3(-0.40,0.55,0.35));float s=clamp(0.26+max(dot(n,l1),0.0)*0.68+max(dot(n,l2),0.0)*0.45+max(dot(-n,l1),0.0)*0.20,0.0,1.0);gl_FragColor=vec4(u_color*s,u_alpha);}";
+const COLOR_MESH_VS = "attribute vec3 a_pos;attribute vec3 a_normal;attribute vec3 a_color;uniform mat4 u_mvp;varying vec3 v_normal;varying vec3 v_color;void main(){v_normal=a_normal;v_color=a_color;gl_Position=u_mvp*vec4(a_pos,1.0);}";
+const COLOR_MESH_FS = "precision mediump float;varying vec3 v_normal;varying vec3 v_color;uniform float u_alpha;void main(){float nl=length(v_normal);vec3 n=nl>0.0001?v_normal/nl:vec3(0.0,0.0,1.0);vec3 l1=normalize(vec3(0.45,-0.55,0.70));vec3 l2=normalize(vec3(-0.40,0.55,0.35));float s=clamp(0.26+max(dot(n,l1),0.0)*0.68+max(dot(n,l2),0.0)*0.45+max(dot(-n,l1),0.0)*0.20,0.0,1.0);gl_FragColor=vec4(v_color*s,u_alpha);}";
 const LINE_VS = "attribute vec3 a_pos;attribute vec3 a_color;uniform mat4 u_mvp;varying vec3 v_color;void main(){v_color=a_color;gl_Position=u_mvp*vec4(a_pos,1.0);}";
 const LINE_FS = "precision mediump float;varying vec3 v_color;uniform float u_alpha;void main(){gl_FragColor=vec4(v_color,u_alpha);}";
 
@@ -19,8 +21,9 @@ function mkProg(vsSrc, fsSrc) {
     return p;
 }
 
-const meshProg = mkProg(MESH_VS, MESH_FS), lineProg = mkProg(LINE_VS, LINE_FS);
+const meshProg = mkProg(MESH_VS, MESH_FS), cmProg = mkProg(COLOR_MESH_VS, COLOR_MESH_FS), lineProg = mkProg(LINE_VS, LINE_FS);
 const mLoc = { pos: gl.getAttribLocation(meshProg, "a_pos"), norm: gl.getAttribLocation(meshProg, "a_normal"), mvp: gl.getUniformLocation(meshProg, "u_mvp"), col: gl.getUniformLocation(meshProg, "u_color"), alpha: gl.getUniformLocation(meshProg, "u_alpha") };
+const cmLoc = { pos: gl.getAttribLocation(cmProg, "a_pos"), norm: gl.getAttribLocation(cmProg, "a_normal"), col: gl.getAttribLocation(cmProg, "a_color"), mvp: gl.getUniformLocation(cmProg, "u_mvp"), alpha: gl.getUniformLocation(cmProg, "u_alpha") };
 const lLoc = { pos: gl.getAttribLocation(lineProg, "a_pos"), col: gl.getAttribLocation(lineProg, "a_color"), mvp: gl.getUniformLocation(lineProg, "u_mvp"), alpha: gl.getUniformLocation(lineProg, "u_alpha") };
 const bufs = [gl.createBuffer(), gl.createBuffer(), gl.createBuffer(), gl.createBuffer()];
 gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LEQUAL); gl.clearColor(0.067, 0.082, 0.114, 1.0);
@@ -550,6 +553,18 @@ const env = {
             gl.drawArrays(gl.TRIANGLES, 0, cnt);
             if (ghost) { gl.depthMask(true); gl.disable(gl.BLEND); }
         };
+        const drawColoredMesh = (buf, cnt, a, ghost) => {
+            gl.useProgram(cmProg); gl.uniformMatrix4fv(cmLoc.mvp, false, mvp);
+            gl.uniform1f(cmLoc.alpha, a);
+            if (ghost) { gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA); gl.depthMask(false); }
+            gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+            gl.enableVertexAttribArray(cmLoc.pos); gl.vertexAttribPointer(cmLoc.pos, 3, gl.FLOAT, false, 36, 0);
+            gl.enableVertexAttribArray(cmLoc.norm); gl.vertexAttribPointer(cmLoc.norm, 3, gl.FLOAT, false, 36, 12);
+            gl.enableVertexAttribArray(cmLoc.col); gl.vertexAttribPointer(cmLoc.col, 3, gl.FLOAT, false, 36, 24);
+            gl.drawArrays(gl.TRIANGLES, 0, cnt);
+            gl.disableVertexAttribArray(cmLoc.col);
+            if (ghost) { gl.depthMask(true); gl.disable(gl.BLEND); }
+        };
         const drawLines = (buf, cnt, a, blend) => {
             gl.useProgram(lineProg); gl.uniformMatrix4fv(lLoc.mvp, false, mvp); gl.uniform1f(lLoc.alpha, a);
             if (blend) { gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA); gl.depthMask(false); }
@@ -562,7 +577,7 @@ const env = {
         if (!below && plateV > 0) drawMesh(bufs[1], plateV, [0.10, 0.125, 0.175], 1.0, false);
         if (bedV > 0) drawLines(bufs[0], bedV, below ? 0.28 : 1.0, Boolean(below));
         if (tpV > 0) drawLines(bufs[3], tpV, 1.0, false);
-        if (showMesh && meshV > 0) drawMesh(bufs[2], meshV, [0.30, 0.65, 0.90], ghostMesh ? 0.28 : 1.0, Boolean(ghostMesh));
+        if (showMesh && meshV > 0) drawColoredMesh(bufs[2], meshV, ghostMesh ? 0.28 : 1.0, Boolean(ghostMesh));
     },
 };
 

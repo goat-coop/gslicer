@@ -23,7 +23,7 @@ pub use drivers::{
     FlashForgeSession, GxMetadata, PrusaDriver, RepRapDriver,
 };
 pub use gcode::GCodeEmitter;
-pub use geometry::{Bounds3, CameraState, Mesh, Triangle, Vec2, Vec3};
+pub use geometry::{Bounds3, CameraState, Mesh, Triangle, Vec2, Vec3, tool_rgb};
 pub use settings::{
     AdhesionType, MaterialPreset, OriginMode, PrinterProfile, SliceSettings, SupportPlacement,
     SupportType,

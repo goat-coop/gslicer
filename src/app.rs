@@ -457,6 +457,18 @@ impl FrontendApp {
                     host.dom_set_value("set-cmyk-k", &format!("{:.0}", k * 100.0));
                 }
             }
+            "set-model-tool" => {
+                if self.mesh_loaded && !self.slicing {
+                    let default_tool = self.read_slice_settings(host).model_tool;
+                    if let Some(mesh) = &self.runtime.mesh {
+                        if mesh.triangle_tools.is_empty() {
+                            let floats = mesh.to_vertex_normal_color_buffer(default_tool);
+                            self.viewport.set_colored_mesh_floats(host, &floats);
+                            self.viewport.render_if_needed(host);
+                        }
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -1125,9 +1137,10 @@ impl FrontendApp {
         } else {
             name.to_string()
         };
+        let default_tool = self.read_slice_settings(host).model_tool;
         if let Some(mesh) = &self.runtime.mesh {
-            let floats = mesh.to_vertex_normal_buffer();
-            self.viewport.set_mesh_floats(host, &floats);
+            let floats = mesh.to_vertex_normal_color_buffer(default_tool);
+            self.viewport.set_colored_mesh_floats(host, &floats);
         }
         let sx = bmax[0] - bmin[0];
         let sy = bmax[1] - bmin[1];

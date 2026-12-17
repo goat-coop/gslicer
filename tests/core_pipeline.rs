@@ -2950,3 +2950,42 @@ fn prime_and_wipe_works_on_single_filament_and_end_travel_breaks_string() {
         "Expected fast horizontal string-break travel before end_gcode, got: {last_line}"
     );
 }
+
+#[test]
+fn open_air_travels_detour_through_prime_tower_when_prime_and_wipe_enabled() {
+    let mut left = StlParser::build_unit_cube(6.0);
+    left.translate(Vec3::new(-12.0, 0.0, 0.0));
+    let mut right = StlParser::build_unit_cube(6.0);
+    right.translate(Vec3::new(12.0, 0.0, 0.0));
+    let mut pillars = Mesh::new("two_pillars");
+    for tri in left.triangles.into_iter().chain(right.triangles) {
+        pillars.add_triangle(tri);
+    }
+
+    let mut direct_settings = SliceSettings::default();
+    direct_settings.prime_tower = true;
+    direct_settings.prime_and_wipe = false;
+    let direct_layers = Slicer::slice_mesh(&pillars, &direct_settings);
+
+    let mut wipe_settings = direct_settings.clone();
+    wipe_settings.prime_and_wipe = true;
+    let wipe_layers = Slicer::slice_mesh(&pillars, &wipe_settings);
+    assert!(wipe_layers.len() >= 4);
+
+    // On layers >= 2, the tower sits right of the pillars (x >= 30); open-air crossing between
+    // pillars should route through the prime tower rim when prime_and_wipe is enabled.
+    let detour_hits = wipe_layers[2]
+        .toolpaths
+        .iter()
+        .filter(|s| s.kind == MoveKind::Travel && (s.start.x > 25.0 || s.end.x > 25.0))
+        .count();
+    let direct_hits = direct_layers[2]
+        .toolpaths
+        .iter()
+        .filter(|s| s.kind == MoveKind::Travel && (s.start.x > 25.0 || s.end.x > 25.0))
+        .count();
+    assert!(
+        detour_hits > direct_hits,
+        "Expected open-air travels to wipe on prime tower: detour_hits={detour_hits}, direct_hits={direct_hits}"
+    );
+}
