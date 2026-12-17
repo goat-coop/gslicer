@@ -56,6 +56,7 @@ const printerUnit = new Map();
 const webrtcPeers = new Map();
 const channelRoute = new Map();
 const webrtcCooldown = new Map();
+const accountOnlineUnits = new Set();
 
 function unitCodeFromProxyUrl() {
     if (!proxyWsUrl) return "";
@@ -129,6 +130,7 @@ async function ensureWebrtcPeer(unitCode) {
     pc.onconnectionstatechange = () => {
         if (webrtcPeers.get(unitCode) !== peer) return;
         const st = pc.connectionState;
+        console.log(`[webrtc] connectionState (${unitCode}): ${st}`);
         if (st === "failed" || st === "closed") {
             webrtcCooldown.set(unitCode, performance.now());
             teardownWebrtcPeer(unitCode, peer, true);
@@ -170,6 +172,7 @@ async function ensureWebrtcPeer(unitCode) {
             teardownWebrtcPeer(unitCode, peer, false);
             return;
         }
+        console.log(`[webrtc] sending offer (${unitCode}, peer=${peerId})`);
         ws.send(JSON.stringify({ type: "webrtc_offer", unit_code: unitCode, peer_id: peerId, sdp: offer.sdp }));
     } catch (err) {
         console.warn("[webrtc] offer failed:", err);
@@ -200,6 +203,7 @@ async function handleWebrtcSignal(msg) {
     if (!peer) return true;
     if (t === "webrtc_answer" && msg.sdp) {
         try {
+            console.log(`[webrtc] got answer (${peer.unitCode}, peer=${peer.peerId})`);
             await peer.pc.setRemoteDescription({ type: "answer", sdp: msg.sdp });
             peer.remoteSet = true;
             for (const c of peer.pendingIce) {
@@ -661,7 +665,14 @@ const env = {
         if (ws && (ws.readyState === 0 || ws.readyState === 1)) return;
         const sock = new WebSocket(proxyWsUrl);
         sock.binaryType = "arraybuffer"; ws = sock;
-        sock.onopen = () => { if (ws === sock) exp.gslicer_app_ws_open(); };
+        sock.onopen = () => {
+            if (ws === sock) {
+                exp.gslicer_app_ws_open();
+                const directUnit = unitCodeFromProxyUrl();
+                if (directUnit) void ensureWebrtcPeer(directUnit);
+                for (const u of accountOnlineUnits) void ensureWebrtcPeer(u);
+            }
+        };
         sock.onclose = () => {
             if (ws === sock) {
                 closeAllWebrtcPeers();
@@ -930,6 +941,17 @@ async function start() {
             if (resp.ok) {
                 accountSignedIn = true;
                 proxyWsUrl = `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws/account`;
+                const units = await resp.json().catch(() => []);
+                if (Array.isArray(units)) {
+                    for (const u of units) {
+                        if (u?.code && u.online) accountOnlineUnits.add(u.code);
+                        if (Array.isArray(u?.printers)) {
+                            for (const p of u.printers) {
+                                if (p?.id && u?.code) printerUnit.set(p.id, u.code);
+                            }
+                        }
+                    }
+                }
             }
         } catch (_) {}
     }
