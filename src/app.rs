@@ -20,6 +20,9 @@ use crate::{MeshLoadOpts, PackageJobRequest, WasmRuntime};
 const BG_POLL_INTERVAL_MS: i32 = 10000;
 const WS_RECONNECT_MS: i32 = 2500;
 const WS_BACKPRESSURE_BYTES: u32 = 32_768;
+const UPLOAD_INFLIGHT_MIN_BYTES: u64 = 131_072;
+const UPLOAD_M29_SETTLE_MS: f64 = 500.0;
+const UPLOAD_PROXY_PROGRESS_FALLBACK_MS: f64 = 5_000.0;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
@@ -180,6 +183,11 @@ struct ActiveChannel {
     op_kind: &'static str,
     op_spec: ChannelOpSpec,
     session: Option<FlashForgeSession>,
+    ws_bytes_sent: u64,
+    proxy_bytes_sent: u64,
+    saw_proxy_progress: bool,
+    last_ws_send_ms: f64,
+    m29_not_before_ms: Option<f64>,
 }
 
 /// Pure-Rust controller managing all GSlicer browser UI, slicing loop, WebGL viewport, and proxy protocol.
@@ -1014,6 +1022,18 @@ impl FrontendApp {
                 self.sync_controls(host);
             }
             WsServerMsg::PrinterStatus { printer: Some(p) } => {
+                let mut resume_cids = Vec::new();
+                if let PrinterPhaseView::Uploading { bytes_sent, .. } = p.phase {
+                    for (&cid, ch) in &mut self.channels {
+                        if ch.printer_id == p.id {
+                            ch.proxy_bytes_sent = ch.proxy_bytes_sent.max(bytes_sent);
+                            if bytes_sent > 0 {
+                                ch.saw_proxy_progress = true;
+                            }
+                            resume_cids.push(cid);
+                        }
+                    }
+                }
                 if let Some(existing) = self.printers.iter_mut().find(|cur| cur.id == p.id) {
                     *existing = p.clone();
                 } else {
@@ -1027,6 +1047,11 @@ impl FrontendApp {
                 }
                 self.render_printers(host);
                 self.sync_controls(host);
+                for cid in resume_cids {
+                    if self.channels.contains_key(&cid) {
+                        self.pump_channel(host, cid);
+                    }
+                }
             }
             WsServerMsg::PrinterStatus { printer: None } => {}
             WsServerMsg::ChannelOpened { channel_id } => {
@@ -1065,7 +1090,7 @@ impl FrontendApp {
                     } else {
                         reason
                     };
-                    let err_msg = format_channel_error_detail(&base, ch.session.as_ref());
+                    let err_msg = format_channel_error_detail(&base, Some(&ch));
                     if !ch.silent_error {
                         self.report_error_to_proxy(host, &ch.printer_id, &err_msg);
                         self.show_toast(host, &format!("{} failed: {err_msg}", ch.op_label), true, 8000);
@@ -1084,7 +1109,7 @@ impl FrontendApp {
                 };
                 if let Some(ch) = self.channels.remove(&channel_id) {
                     self.busy_printers.remove(&ch.printer_id);
-                    let detail = format_channel_error_detail(&msg_text, ch.session.as_ref());
+                    let detail = format_channel_error_detail(&msg_text, Some(&ch));
                     if !ch.silent_error {
                         self.report_error_to_proxy(host, &ch.printer_id, &detail);
                         self.show_toast(
@@ -1539,6 +1564,11 @@ impl FrontendApp {
                 op_kind,
                 op_spec,
                 session: None,
+                ws_bytes_sent: 0,
+                proxy_bytes_sent: 0,
+                saw_proxy_progress: false,
+                last_ws_send_ms: 0.0,
+                m29_not_before_ms: None,
             },
         );
         self.sync_controls(host);
@@ -1598,16 +1628,65 @@ impl FrontendApp {
     }
 
     fn pump_channel(&mut self, host: &mut impl FrontendHost, cid: u16) {
+        enum PumpOutcome {
+            Proceed(DriverAction),
+            DeferMs(i32),
+        }
+
         let mut send_count = 0usize;
         loop {
-            let action = {
+            let now = host.now_ms();
+            let outcome = {
                 let Some(ch) = self.channels.get_mut(&cid) else {
                     return;
                 };
                 let Some(session) = ch.session.as_mut() else {
                     return;
                 };
-                session.poll()
+                if session.is_raw_upload_streaming() {
+                    let total = session.upload_progress().map_or(0, |(_, t)| t as u64);
+                    // Must exceed gprint's 1%-of-total status broadcast interval so large uploads cannot stall.
+                    let window = UPLOAD_INFLIGHT_MIN_BYTES.max((total / 50).saturating_add(16_384));
+                    let inflight = ch.ws_bytes_sent.saturating_sub(ch.proxy_bytes_sent);
+                    let fallback_elapsed = !ch.saw_proxy_progress
+                        && now - ch.last_ws_send_ms >= UPLOAD_PROXY_PROGRESS_FALLBACK_MS;
+                    if inflight >= window && !fallback_elapsed {
+                        PumpOutcome::DeferMs(250)
+                    } else {
+                        PumpOutcome::Proceed(session.poll())
+                    }
+                } else if session.is_awaiting_raw_m29() {
+                    // Hold ~M29 until the bridge flushes the final data chunk so smoltcp cannot coalesce them.
+                    let proxy_caught_up = ch.proxy_bytes_sent >= ch.ws_bytes_sent
+                        || (!ch.saw_proxy_progress
+                            && now - ch.last_ws_send_ms >= UPLOAD_PROXY_PROGRESS_FALLBACK_MS);
+                    if !proxy_caught_up {
+                        PumpOutcome::DeferMs(200)
+                    } else {
+                        match ch.m29_not_before_ms {
+                            None => {
+                                ch.m29_not_before_ms = Some(now + UPLOAD_M29_SETTLE_MS);
+                                PumpOutcome::DeferMs(UPLOAD_M29_SETTLE_MS as i32)
+                            }
+                            Some(deadline) if now < deadline => {
+                                let rem = ((deadline - now).ceil() as i32)
+                                    .clamp(20, UPLOAD_M29_SETTLE_MS as i32);
+                                PumpOutcome::DeferMs(rem)
+                            }
+                            Some(_) => PumpOutcome::Proceed(session.poll()),
+                        }
+                    }
+                } else {
+                    PumpOutcome::Proceed(session.poll())
+                }
+            };
+
+            let action = match outcome {
+                PumpOutcome::Proceed(act) => act,
+                PumpOutcome::DeferMs(delay_ms) => {
+                    host.set_timeout(TAG_PUMP_UPLOAD, delay_ms);
+                    return;
+                }
             };
 
             match action {
@@ -1618,6 +1697,10 @@ impl FrontendApp {
                     if !host.ws_send_binary(&frame) {
                         self.close_channel(host, cid, Some("Proxy WebSocket disconnected"));
                         return;
+                    }
+                    if let Some(ch) = self.channels.get_mut(&cid) {
+                        ch.ws_bytes_sent = ch.ws_bytes_sent.saturating_add(bytes.len() as u64);
+                        ch.last_ws_send_ms = now;
                     }
                     send_count += 1;
                     if host.ws_buffered_amount() > WS_BACKPRESSURE_BYTES || send_count >= 4 {
@@ -1697,7 +1780,7 @@ impl FrontendApp {
             self.busy_printers.remove(&ch.printer_id);
             self.send_ws_json(host, &WsClientMsg::CloseChannel { channel_id: cid });
             if let Some(msg) = err_msg {
-                let detail = format_channel_error_detail(msg, ch.session.as_ref());
+                let detail = format_channel_error_detail(msg, Some(&ch));
                 if !ch.silent_error {
                     self.report_error_to_proxy(host, &ch.printer_id, &detail);
                     self.show_toast(host, &format!("{} failed: {detail}", ch.op_label), true, 8000);
@@ -2450,13 +2533,23 @@ impl FrontendApp {
     }
 }
 
-fn format_channel_error_detail(base: &str, session: Option<&FlashForgeSession>) -> String {
-    let Some(session) = session else {
+fn format_channel_error_detail(base: &str, ch: Option<&ActiveChannel>) -> String {
+    let Some(ch) = ch else {
+        return base.to_string();
+    };
+    let Some(session) = ch.session.as_ref() else {
         return base.to_string();
     };
     let phase = session.phase_label();
     if let Some((sent, total)) = session.upload_progress() {
-        format!("{base} [during {phase}, {sent}/{total} bytes]")
+        if ch.saw_proxy_progress {
+            format!(
+                "{base} [during {phase}, {sent}/{total} bytes, proxy {}/{} bytes]",
+                ch.proxy_bytes_sent, ch.ws_bytes_sent
+            )
+        } else {
+            format!("{base} [during {phase}, {sent}/{total} bytes]")
+        }
     } else {
         format!("{base} [during {phase}]")
     }
@@ -3082,6 +3175,7 @@ mod tests {
             .iter()
             .any(|b| String::from_utf8_lossy(&b[2..]).contains("~M29"))
         {
+            host.now += 500.0;
             app.on_timeout(&mut host, TAG_PUMP_UPLOAD);
         }
         app.on_ws_binary(&mut host, &ok(b"ok\n")); // M29 -> M23
@@ -3106,5 +3200,95 @@ mod tests {
         let reported = host.ws_sent_text.iter().rfind(|m| m.contains("\"report_status\"")).unwrap();
         assert!(reported.contains("M601 login"), "expected phase in error report: {reported}");
         assert!(reported.contains("bytes]"), "expected byte progress in error report: {reported}");
+    }
+
+    #[test]
+    fn raw_upload_paces_to_proxy_progress_and_delays_m29_until_drained() {
+        let mut host = MockHost::default();
+        let mut app = FrontendApp::new();
+        app.init(&mut host);
+        app.on_ws_open(&mut host);
+        let snap = r#"{
+            "type": "printers_snapshot",
+            "printers": [{
+                "id": "ff1",
+                "name": "Lab Adv3",
+                "model": "flashforge-adventurer-3-lite",
+                "driver_id": "flashforge",
+                "host": "192.168.1.50",
+                "port": 8899,
+                "phase": { "state": "ready" }
+            }]
+        }"#;
+        app.on_ws_text(&mut host, snap);
+
+        let payload = vec![b'G'; 200_000];
+        let total_len = payload.len() as u64;
+        app.open_channel_session(
+            &mut host,
+            &app.printers[0].clone(),
+            "upload",
+            "Upload",
+            false,
+            true,
+            "big.gx",
+            total_len,
+            ChannelOpSpec::Upload {
+                filename: "big.gx".into(),
+                data: payload,
+                start_after: true,
+            },
+        );
+        app.on_ws_text(&mut host, r#"{"type":"channel_opened","channel_id":1}"#);
+        let ok = |msg: &[u8]| {
+            let mut v = vec![0u8, 1];
+            v.extend_from_slice(msg);
+            v
+        };
+        app.on_ws_binary(&mut host, &ok(b"Control Success V2.1.\nok\n"));
+        app.on_ws_binary(&mut host, &ok(b"ok\n"));
+
+        // Pump without proxy progress: must stop once in-flight >= UPLOAD_INFLIGHT_MIN_BYTES (131,072).
+        for _ in 0..20 {
+            host.now += 10.0;
+            app.on_timeout(&mut host, TAG_PUMP_UPLOAD);
+        }
+        let sent_before_progress = app.channels.get(&1).unwrap().ws_bytes_sent;
+        assert!(sent_before_progress >= UPLOAD_INFLIGHT_MIN_BYTES);
+        assert!(sent_before_progress < total_len);
+        assert_eq!(host.timeouts.last().copied(), Some((TAG_PUMP_UPLOAD, 250)));
+
+        // Feeding PrinterStatus Uploading progress must immediately resume sending chunks.
+        let status_mid = format!(
+            r#"{{"type":"printer_status","printer":{{"id":"ff1","name":"Lab Adv3","model":"flashforge-adventurer-3-lite","driver_id":"flashforge","host":"192.168.1.50","port":8899,"phase":{{"state":"uploading","percent":50,"bytes_sent":{sent_before_progress},"total_bytes":{total_len},"filename":"big.gx"}}}}}}"#
+        );
+        app.on_ws_text(&mut host, &status_mid);
+        assert!(app.channels.get(&1).unwrap().ws_bytes_sent > sent_before_progress);
+
+        // Pump the remaining data chunks, keeping proxy progress 1 byte behind total ws_bytes_sent.
+        for _ in 0..30 {
+            host.now += 10.0;
+            app.on_timeout(&mut host, TAG_PUMP_UPLOAD);
+        }
+        assert!(app.channels.get(&1).unwrap().session.as_ref().unwrap().is_awaiting_raw_m29());
+        assert!(!host.ws_sent_binary.iter().any(|b| String::from_utf8_lossy(&b[2..]).contains("~M29")));
+
+        // Mark proxy caught up: must still defer ~M29 by UPLOAD_M29_SETTLE_MS (500 ms).
+        let final_ws_bytes = app.channels.get(&1).unwrap().ws_bytes_sent;
+        let status_done = format!(
+            r#"{{"type":"printer_status","printer":{{"id":"ff1","name":"Lab Adv3","model":"flashforge-adventurer-3-lite","driver_id":"flashforge","host":"192.168.1.50","port":8899,"phase":{{"state":"uploading","percent":100,"bytes_sent":{final_ws_bytes},"total_bytes":{total_len},"filename":"big.gx"}}}}}}"#
+        );
+        app.on_ws_text(&mut host, &status_done);
+        assert!(!host.ws_sent_binary.iter().any(|b| String::from_utf8_lossy(&b[2..]).contains("~M29")));
+
+        // Before 500 ms elapses, ~M29 stays held.
+        host.now += 250.0;
+        app.on_timeout(&mut host, TAG_PUMP_UPLOAD);
+        assert!(!host.ws_sent_binary.iter().any(|b| String::from_utf8_lossy(&b[2..]).contains("~M29")));
+
+        // Once 500 ms settle window completes, ~M29\r\n is emitted.
+        host.now += 250.0;
+        app.on_timeout(&mut host, TAG_PUMP_UPLOAD);
+        assert!(host.ws_sent_binary.iter().any(|b| &b[2..] == b"~M29\r\n"));
     }
 }

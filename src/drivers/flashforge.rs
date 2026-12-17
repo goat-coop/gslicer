@@ -1179,6 +1179,59 @@ impl FlashForgeSession {
         }
     }
 
+    /// Returns true while a V2.1 raw upload still has file data chunks left to send.
+    ///
+    /// ```
+    /// use gslicer::DriverAction;
+    /// use gslicer::drivers::{FlashForgeOp, FlashForgeSession};
+    /// let mut s = FlashForgeSession::new(FlashForgeOp::Upload {
+    ///     filename: "cube.gx".into(),
+    ///     data: vec![b'G'; 5000],
+    ///     start_after: true,
+    /// });
+    /// assert!(!s.is_raw_upload_streaming());
+    /// assert!(matches!(s.poll(), DriverAction::SendBytes { .. })); // ~M601 S1
+    /// s.feed(b"Control Success V2.1.\nok\n");
+    /// assert!(matches!(s.poll(), DriverAction::SendBytes { .. })); // ~M28
+    /// s.feed(b"ok\n");
+    /// assert!(matches!(s.poll(), DriverAction::SendBytes { .. })); // 4096-byte chunk
+    /// assert!(s.is_raw_upload_streaming());
+    /// assert!(!s.is_awaiting_raw_m29());
+    /// ```
+    pub fn is_raw_upload_streaming(&self) -> bool {
+        self.phase == SessionPhase::SendUploadChunk
+            && self.use_raw_upload
+            && matches!(&self.op, FlashForgeOp::Upload { data, .. } if self.upload_offset < data.len())
+    }
+
+    /// Returns true once all V2.1 raw file bytes have been queued and the next
+    /// `poll()` call will emit `~M29\r\n`.
+    ///
+    /// ```
+    /// use gslicer::DriverAction;
+    /// use gslicer::drivers::{FlashForgeOp, FlashForgeSession};
+    /// let mut s = FlashForgeSession::new(FlashForgeOp::Upload {
+    ///     filename: "cube.gx".into(),
+    ///     data: b"G28\n".to_vec(),
+    ///     start_after: true,
+    /// });
+    /// assert!(matches!(s.poll(), DriverAction::SendBytes { .. })); // ~M601 S1
+    /// s.feed(b"Control Success V2.1.\nok\n");
+    /// assert!(matches!(s.poll(), DriverAction::SendBytes { .. })); // ~M28
+    /// s.feed(b"ok\n");
+    /// assert!(matches!(s.poll(), DriverAction::SendBytes { .. })); // raw data
+    /// assert!(matches!(s.poll(), DriverAction::Progress { .. }));
+    /// assert!(s.is_awaiting_raw_m29());
+    /// assert!(!s.is_raw_upload_streaming());
+    /// assert!(matches!(s.poll(), DriverAction::SendBytes { .. })); // ~M29
+    /// assert!(!s.is_awaiting_raw_m29());
+    /// ```
+    pub fn is_awaiting_raw_m29(&self) -> bool {
+        self.phase == SessionPhase::SendUploadChunk
+            && self.use_raw_upload
+            && matches!(&self.op, FlashForgeOp::Upload { data, .. } if self.upload_offset >= data.len())
+    }
+
     /// Advances the protocol state machine and returns the next `DriverAction`.
     pub fn poll(&mut self) -> DriverAction {
         if let Some(act) = self.queued_actions.pop_front() {
