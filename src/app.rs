@@ -1023,14 +1023,40 @@ impl FrontendApp {
             WsServerMsg::ChannelClosed { channel_id, reason } => {
                 if let Some(ch) = self.channels.remove(&channel_id) {
                     self.busy_printers.remove(&ch.printer_id);
-                    let err_msg = if reason.is_empty() {
+                    if let Some(sess) = ch.session.as_ref().filter(|s| s.is_post_commit_closing()) {
+                        if ch.op_kind == "upload_last_package" {
+                            let msg = sess.done_message();
+                            let toast = if msg.is_empty() {
+                                "Upload complete".to_string()
+                            } else {
+                                msg.to_string()
+                            };
+                            self.show_toast(host, &toast, false, 3500);
+                            if ch.start_after {
+                                host.set_timeout(TAG_POST_UPLOAD_POLL, 3000);
+                            }
+                        } else if ch.op_kind != "fetch_status" {
+                            let msg = sess.done_message();
+                            let toast = if msg.is_empty() {
+                                format!("{} sent", ch.op_label)
+                            } else {
+                                msg.to_string()
+                            };
+                            self.show_toast(host, &toast, false, 3500);
+                            self.start_control_op(host, "fetch_status", "Poll Status", true);
+                        }
+                        self.sync_controls(host);
+                        return;
+                    }
+                    let base = if reason.is_empty() {
                         "Channel closed".to_string()
                     } else {
                         reason
                     };
+                    let err_msg = format_channel_error_detail(&base, ch.session.as_ref());
                     if !ch.silent_error {
                         self.report_error_to_proxy(host, &ch.printer_id, &err_msg);
-                        self.show_toast(host, &format!("{} failed: {err_msg}", ch.op_label), true, 3500);
+                        self.show_toast(host, &format!("{} failed: {err_msg}", ch.op_label), true, 8000);
                     }
                     self.sync_controls(host);
                 }
@@ -1046,18 +1072,19 @@ impl FrontendApp {
                 };
                 if let Some(ch) = self.channels.remove(&channel_id) {
                     self.busy_printers.remove(&ch.printer_id);
+                    let detail = format_channel_error_detail(&msg_text, ch.session.as_ref());
                     if !ch.silent_error {
-                        self.report_error_to_proxy(host, &ch.printer_id, &msg_text);
+                        self.report_error_to_proxy(host, &ch.printer_id, &detail);
                         self.show_toast(
                             host,
-                            &format!("{} failed: {msg_text}", ch.op_label),
+                            &format!("{} failed: {detail}", ch.op_label),
                             true,
-                            3500,
+                            8000,
                         );
                     }
                     self.sync_controls(host);
                 } else {
-                    self.show_toast(host, &msg_text, true, 3500);
+                    self.show_toast(host, &msg_text, true, 8000);
                 }
             }
             WsServerMsg::Error { message } => {
@@ -1631,7 +1658,7 @@ impl FrontendApp {
                         };
                         self.show_toast(host, &toast, false, 3500);
                         if ch.start_after {
-                            host.set_timeout(TAG_POST_UPLOAD_POLL, 600);
+                            host.set_timeout(TAG_POST_UPLOAD_POLL, 3000);
                         }
                     } else if ch.op_kind != "fetch_status" {
                         let toast = if message.is_empty() {
@@ -1657,9 +1684,10 @@ impl FrontendApp {
             self.busy_printers.remove(&ch.printer_id);
             self.send_ws_json(host, &WsClientMsg::CloseChannel { channel_id: cid });
             if let Some(msg) = err_msg {
+                let detail = format_channel_error_detail(msg, ch.session.as_ref());
                 if !ch.silent_error {
-                    self.report_error_to_proxy(host, &ch.printer_id, msg);
-                    self.show_toast(host, &format!("{} failed: {msg}", ch.op_label), true, 3500);
+                    self.report_error_to_proxy(host, &ch.printer_id, &detail);
+                    self.show_toast(host, &format!("{} failed: {detail}", ch.op_label), true, 8000);
                 }
             }
             self.sync_controls(host);
@@ -2409,6 +2437,18 @@ impl FrontendApp {
     }
 }
 
+fn format_channel_error_detail(base: &str, session: Option<&FlashForgeSession>) -> String {
+    let Some(session) = session else {
+        return base.to_string();
+    };
+    let phase = session.phase_label();
+    if let Some((sent, total)) = session.upload_progress() {
+        format!("{base} [during {phase}, {sent}/{total} bytes]")
+    } else {
+        format!("{base} [during {phase}]")
+    }
+}
+
 fn parse_f64(raw: &str, default: f64) -> f64 {
     raw.trim()
         .parse::<f64>()
@@ -2979,5 +3019,79 @@ mod tests {
         assert!(overridden.fuzzy_skin);
         assert!((overridden.fuzzy_skin_thickness - 0.45).abs() < 1.0e-6);
         assert_eq!(app.apply_settings_overrides("{}"), 0);
+    }
+
+    #[test]
+    fn post_commit_channel_closed_completes_cleanly_and_mid_upload_error_reports_detail() {
+        let mut host = MockHost::default();
+        let mut app = FrontendApp::new();
+        app.init(&mut host);
+        app.on_ws_open(&mut host);
+        let snap = r#"{
+            "type": "printers_snapshot",
+            "printers": [{
+                "id": "ff1",
+                "name": "Lab Adv3",
+                "model": "flashforge-adventurer-3-lite",
+                "driver_id": "flashforge",
+                "host": "192.168.1.50",
+                "port": 8899,
+                "phase": { "state": "ready" },
+                "nozzle_temp": 25,
+                "nozzle_target": 0,
+                "bed_temp": 24,
+                "bed_target": 0,
+                "active_file": ""
+            }]
+        }"#;
+        app.on_ws_text(&mut host, snap);
+        host.values.insert("set-layer-height".into(), "2.0".into());
+        host.values.insert("set-first-layer".into(), "2.0".into());
+        app.on_click(&mut host, "btn-demo-cube");
+        app.on_click(&mut host, "btn-slice");
+        while app.slicing {
+            host.now += 20.0;
+            app.on_frame(&mut host);
+        }
+
+        // Advance upload all the way through M23 -> WaitStartM119, then simulate printer closing TCP early.
+        app.on_click(&mut host, "btn-upload-print");
+        app.on_ws_text(&mut host, r#"{"type":"channel_opened","channel_id":1}"#);
+        let ok = |msg: &[u8]| {
+            let mut v = vec![0u8, 1];
+            v.extend_from_slice(msg);
+            v
+        };
+        app.on_ws_binary(&mut host, &ok(b"Control Success V2.1.\nok\n")); // M601 -> M28
+        app.on_ws_binary(&mut host, &ok(b"ok\n")); // M28 -> start data stream
+        while !host
+            .ws_sent_binary
+            .iter()
+            .any(|b| String::from_utf8_lossy(&b[2..]).contains("~M29"))
+        {
+            app.on_timeout(&mut host, TAG_PUMP_UPLOAD);
+        }
+        app.on_ws_binary(&mut host, &ok(b"ok\n")); // M29 -> M23
+        app.on_ws_binary(&mut host, &ok(b"ok\n")); // M23 -> M119 (post-commit)
+
+        host.ws_sent_text.clear();
+        app.on_ws_text(
+            &mut host,
+            r#"{"type":"channel_closed","channel_id":1,"reason":"printer closed TCP connection (EOF)"}"#,
+        );
+        // Must NOT report error to proxy; should toast "Started print ..." cleanly.
+        assert!(!host.ws_sent_text.iter().any(|m| m.contains("\"report_status\"") && m.contains("\"error\"")));
+        assert!(host.texts.get("toast-bar").is_some_and(|t| t.contains("Started print")));
+
+        // Now verify mid-upload error includes phase and byte progress.
+        app.on_click(&mut host, "btn-upload-print");
+        app.on_ws_text(&mut host, r#"{"type":"channel_opened","channel_id":2}"#);
+        app.on_ws_text(
+            &mut host,
+            r#"{"type":"channel_error","channel_id":2,"message":"printer TCP write failed (TimedOut) at 0/100 bytes"}"#,
+        );
+        let reported = host.ws_sent_text.iter().rfind(|m| m.contains("\"report_status\"")).unwrap();
+        assert!(reported.contains("M601 login"), "expected phase in error report: {reported}");
+        assert!(reported.contains("bytes]"), "expected byte progress in error report: {reported}");
     }
 }

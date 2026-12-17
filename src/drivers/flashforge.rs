@@ -1104,6 +1104,81 @@ impl FlashForgeSession {
         }
     }
 
+    /// Returns true once the print job has already been committed (past `~M23`) and the
+    /// session is only verifying start or logging out (`~M602`), so an early TCP close
+    /// by the printer should not be surfaced as an upload failure.
+    ///
+    /// ```
+    /// use gslicer::DriverAction;
+    /// use gslicer::drivers::{FlashForgeOp, FlashForgeSession};
+    /// let mut s = FlashForgeSession::new(FlashForgeOp::Upload {
+    ///     filename: "cube.gx".into(),
+    ///     data: b"G28\n".to_vec(),
+    ///     start_after: true,
+    /// });
+    /// assert!(!s.is_post_commit_closing());
+    /// assert!(matches!(s.poll(), DriverAction::SendBytes { .. })); // ~M601 S1
+    /// s.feed(b"Control Success V2.1.\nok\n");
+    /// assert!(matches!(s.poll(), DriverAction::SendBytes { .. })); // ~M28
+    /// s.feed(b"ok\n");
+    /// assert!(matches!(s.poll(), DriverAction::SendBytes { .. })); // raw data
+    /// assert!(matches!(s.poll(), DriverAction::Progress { .. })); // upload progress
+    /// assert!(matches!(s.poll(), DriverAction::SendBytes { .. })); // ~M29
+    /// s.feed(b"ok\n");
+    /// assert!(matches!(s.poll(), DriverAction::SendBytes { .. })); // ~M23
+    /// assert!(!s.is_post_commit_closing());
+    /// s.feed(b"ok\n");
+    /// assert!(matches!(s.poll(), DriverAction::SendBytes { .. })); // ~M119
+    /// assert!(s.is_post_commit_closing());
+    /// assert_eq!(s.done_message(), "Started print cube.gx");
+    /// ```
+    pub fn is_post_commit_closing(&self) -> bool {
+        matches!(
+            self.phase,
+            SessionPhase::WaitStartM119
+                | SessionPhase::WaitM24AfterStart
+                | SessionPhase::SendM602
+                | SessionPhase::WaitM602
+                | SessionPhase::Finished
+        )
+    }
+
+    /// Returns the completion message built for this session.
+    pub fn done_message(&self) -> &str {
+        &self.done_message
+    }
+
+    /// Returns a human-readable label for the current protocol phase.
+    pub fn phase_label(&self) -> &'static str {
+        match self.phase {
+            SessionPhase::SendM601 | SessionPhase::WaitM601 => "M601 login",
+            SessionPhase::OpStart => "command start",
+            SessionPhase::WaitM115 => "M115 info",
+            SessionPhase::WaitStatusM119 => "M119 status",
+            SessionPhase::WaitStatusM105 => "M105 temps",
+            SessionPhase::WaitStatusM27 => "M27 progress",
+            SessionPhase::WaitM661 => "M661 files",
+            SessionPhase::WaitM28 => "M28 upload open",
+            SessionPhase::SendUploadChunk => "uploading data",
+            SessionPhase::WaitLegacyPacketAck => "waiting packet ack",
+            SessionPhase::WaitM29 => "M29 finish upload",
+            SessionPhase::WaitM23 => "M23 start print",
+            SessionPhase::WaitStartM119 => "M119 verify start",
+            SessionPhase::WaitM24AfterStart => "M24 start",
+            SessionPhase::WaitSimpleCmd => "command reply",
+            SessionPhase::SendM602 | SessionPhase::WaitM602 => "M602 logout",
+            SessionPhase::Finished => "finished",
+        }
+    }
+
+    /// Returns `(sent_bytes, total_bytes)` when executing an upload operation.
+    pub fn upload_progress(&self) -> Option<(usize, usize)> {
+        match &self.op {
+            FlashForgeOp::Upload { data, .. } => Some((self.upload_offset, data.len())),
+            _ => None,
+        }
+    }
+
     /// Advances the protocol state machine and returns the next `DriverAction`.
     pub fn poll(&mut self) -> DriverAction {
         if let Some(act) = self.queued_actions.pop_front() {
@@ -1124,7 +1199,10 @@ impl FlashForgeSession {
                     if lower.contains("control failed") {
                         self.phase = SessionPhase::Finished;
                         return DriverAction::Error {
-                            message: "Printer refused control session (~M601 S1)".into(),
+                            message: format!(
+                                "Printer refused control session (~M601 S1): {}",
+                                reply.trim()
+                            ),
                         };
                     }
                     if lower.contains("v2.1") {
@@ -1328,6 +1406,7 @@ impl FlashForgeSession {
                     let Some(_) = self.take_reply() else {
                         return DriverAction::NeedInput;
                     };
+                    self.done_message = format!("Started print {}", self.remote_name);
                     self.status = PrinterStatus::default();
                     self.phase = SessionPhase::WaitStartM119;
                     return send_cmd("M119");
