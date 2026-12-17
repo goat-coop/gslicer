@@ -3213,3 +3213,63 @@ fn threemf_parser_handles_deflated_components_transforms_and_bambu_tools() {
     assert!((mesh.triangles[1].v0.y - 5.0).abs() < 1.0e-9);
     assert!((mesh.triangles[1].v0.z - 1.0).abs() < 1.0e-9);
 }
+
+#[test]
+fn wipe_wall_extends_skirt_vertically_and_wipes_long_open_air_travels() {
+    let mut left = StlParser::build_unit_cube(8.0);
+    left.translate(Vec3::new(-12.0, 0.0, 0.0));
+    let mut right = StlParser::build_unit_cube(8.0);
+    right.translate(Vec3::new(12.0, 0.0, 0.0));
+    let mut pillars = Mesh::new("wipe_wall_pillars");
+    for tri in left.triangles.into_iter().chain(right.triangles) {
+        pillars.add_triangle(tri);
+    }
+
+    let mut settings = SliceSettings::default();
+    settings.layer_height = 1.0;
+    settings.first_layer_height = 1.0;
+    settings.adhesion_type = AdhesionType::WipeWall;
+    settings.skirt_loops = 2;
+    settings.skirt_distance = 3.0;
+    settings.drool_level = 0.85; // max_unwiped_travel = 3.0 mm
+    let layers = Slicer::slice_mesh(&pillars, &settings);
+    assert!(layers.len() >= 4);
+
+    // Layer 0 anchors with 2 skirt loops; upper layers extend the innermost loop vertically at the same XY.
+    assert_eq!(layers[0].skirt.len(), 2);
+    let wall_ref = layers[0].skirt.last().unwrap();
+    for l in &layers[1..] {
+        assert_eq!(l.skirt.len(), 1, "Expected 1 vertical wipe wall loop on layer {}", l.index);
+        assert_eq!(l.skirt[0].points.len(), wall_ref.points.len());
+        assert!((l.skirt[0].points[0].x - wall_ref.points[0].x).abs() < 1.0e-6);
+        assert!((l.skirt[0].points[0].y - wall_ref.points[0].y).abs() < 1.0e-6);
+        assert!(l.toolpaths.iter().any(|tp| tp.kind == MoveKind::Skirt));
+    }
+
+    // Long open-air travel between left (x <= -8) and right (x >= 8) must wipe along the outer wall
+    // (reaching |y| > 4.0 outside the pillars) instead of cutting straight across x=0 at y=0.
+    let model_y_max = pillars.bounds().max.y;
+    let wiped_around_wall = layers[2].toolpaths.iter().any(|tp| {
+        tp.kind == MoveKind::Travel
+            && (tp.start.y.abs() > model_y_max + 1.0 || tp.end.y.abs() > model_y_max + 1.0)
+    });
+    assert!(
+        wiped_around_wall,
+        "Expected long island-to-island travel to route around the wipe wall"
+    );
+}
+
+#[test]
+fn material_drool_level_scales_max_unwiped_travel_and_interior_combing() {
+    let petg = MaterialPreset::find("petg").unwrap();
+    let pla = MaterialPreset::find("pla").unwrap();
+    assert!(petg.drool_level > pla.drool_level);
+    assert!(petg.max_unwiped_travel_mm() < pla.max_unwiped_travel_mm());
+
+    let mut s = SliceSettings::default();
+    let mut p = PrinterProfile::default();
+    pla.apply_to(&mut s, &mut p);
+    assert!((s.drool_level - pla.drool_level).abs() < 1.0e-9);
+    petg.apply_to(&mut s, &mut p);
+    assert!((s.drool_level - petg.drool_level).abs() < 1.0e-9);
+}

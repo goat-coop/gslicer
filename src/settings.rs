@@ -129,13 +129,15 @@ impl SupportPlacement {
     }
 }
 
-/// First-layer build-plate adhesion strategy.
+/// First-layer and ooze-shield build-plate adhesion strategy.
 ///
 /// ```
 /// use gslicer::AdhesionType;
 /// assert_eq!(AdhesionType::default(), AdhesionType::Skirt);
+/// assert_eq!(AdhesionType::WipeWall.as_str(), "wipe_wall");
 /// assert_eq!(AdhesionType::Brim.as_str(), "brim");
 /// assert_eq!(AdhesionType::Raft.as_str(), "raft");
+/// assert_eq!(AdhesionType::from_str_lossy("wipe_wall"), AdhesionType::WipeWall);
 /// assert_eq!(AdhesionType::from_str_lossy("BRIM"), AdhesionType::Brim);
 /// assert_eq!(AdhesionType::from_str_lossy("RAFT"), AdhesionType::Raft);
 /// assert_eq!(AdhesionType::from_str_lossy("none"), AdhesionType::None);
@@ -147,16 +149,18 @@ pub enum AdhesionType {
     None,
     #[default]
     Skirt,
+    WipeWall,
     Brim,
     Raft,
 }
 
 impl AdhesionType {
-    /// Serializes `AdhesionType` to `"none"`, `"skirt"`, `"brim"`, or `"raft"`.
+    /// Serializes `AdhesionType` to `"none"`, `"skirt"`, `"wipe_wall"`, `"brim"`, or `"raft"`.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::None => "none",
             Self::Skirt => "skirt",
+            Self::WipeWall => "wipe_wall",
             Self::Brim => "brim",
             Self::Raft => "raft",
         }
@@ -167,6 +171,11 @@ impl AdhesionType {
         let trimmed = raw.trim();
         if trimmed.eq_ignore_ascii_case("none") {
             Self::None
+        } else if trimmed.eq_ignore_ascii_case("wipe_wall")
+            || trimmed.eq_ignore_ascii_case("wipe-wall")
+            || trimmed.eq_ignore_ascii_case("wipewall")
+        {
+            Self::WipeWall
         } else if trimmed.eq_ignore_ascii_case("brim") {
             Self::Brim
         } else if trimmed.eq_ignore_ascii_case("raft") {
@@ -577,6 +586,10 @@ fn default_prime_tower_size() -> f64 {
     15.0
 }
 
+fn default_drool_level() -> f64 {
+    0.85
+}
+
 fn default_tool_change_retract() -> f64 {
     6.0
 }
@@ -626,6 +639,9 @@ pub struct SliceSettings {
     pub z_hop: f64,
     #[serde(default)]
     pub combing: bool,
+    /// Material ooze/stringing tendency in `[0.0, 1.0]` used to bound unwiped travel and interior combing.
+    #[serde(default = "default_drool_level")]
+    pub drool_level: f64,
     /// Enable random lateral perturbation along outer perimeters for a textured surface.
     #[serde(default)]
     pub fuzzy_skin: bool,
@@ -698,6 +714,7 @@ impl Default for SliceSettings {
             coast_distance: 1.0,
             z_hop: 0.35,
             combing: true,
+            drool_level: default_drool_level(),
             fuzzy_skin: false,
             fuzzy_skin_thickness: 0.3,
             fuzzy_skin_point_dist: 0.8,
@@ -720,7 +737,7 @@ impl Default for SliceSettings {
             model_tool: 0,
             support_tool: None,
             swap_at_layer: None,
-            prime_tower: true,
+            prime_tower: false,
             prime_and_wipe: false,
             prime_tower_size: 15.0,
             tool_change_retract: 6.0,
@@ -868,6 +885,9 @@ impl SliceSettings {
             || self.retract_min_extrusion < 0.0
             || !self.z_hop.is_finite()
             || self.z_hop < 0.0
+            || !self.drool_level.is_finite()
+            || self.drool_level < 0.0
+            || self.drool_level > 1.0
             || !self.fuzzy_skin_thickness.is_finite()
             || self.fuzzy_skin_thickness < 0.0
             || self.fuzzy_skin_thickness > 2.0
@@ -996,6 +1016,20 @@ impl SliceSettings {
         (self.extrusion_width * layer_h) / (PI * r * r)
     }
 
+    /// Computes the maximum open-air travel distance (mm) allowed before wiping/combing is needed.
+    ///
+    /// ```
+    /// use gslicer::SliceSettings;
+    /// let mut s = SliceSettings::default();
+    /// s.drool_level = 0.85;
+    /// assert!((s.max_unwiped_travel_mm() - 3.0).abs() < 1.0e-6);
+    /// s.drool_level = 0.35;
+    /// assert!((s.max_unwiped_travel_mm() - 13.0).abs() < 1.0e-6);
+    /// ```
+    pub fn max_unwiped_travel_mm(&self) -> f64 {
+        ((1.0 - self.drool_level.clamp(0.0, 0.95)) * 20.0).max(2.0)
+    }
+
     /// Computes center-to-center infill line spacing in millimeters.
     ///
     /// ```
@@ -1072,6 +1106,8 @@ pub struct MaterialPreset {
     pub retract_length: f64,
     pub retract_scale: f64,
     pub flow_multiplier: f64,
+    /// Relative filament ooze tendency in `[0.0, 1.0]` (`0.85` for PET-G, `0.35` for PLA).
+    pub drool_level: f64,
 }
 
 const BUILTIN_MATERIALS: &[MaterialPreset] = &[
@@ -1090,6 +1126,7 @@ const BUILTIN_MATERIALS: &[MaterialPreset] = &[
         retract_length: 0.8,
         retract_scale: 1.0,
         flow_multiplier: 1.0,
+        drool_level: 0.85,
     },
     MaterialPreset {
         id: "pla",
@@ -1106,6 +1143,7 @@ const BUILTIN_MATERIALS: &[MaterialPreset] = &[
         retract_length: 0.8,
         retract_scale: 1.0,
         flow_multiplier: 1.0,
+        drool_level: 0.35,
     },
     MaterialPreset {
         id: "tpu",
@@ -1122,6 +1160,7 @@ const BUILTIN_MATERIALS: &[MaterialPreset] = &[
         retract_length: 0.4,
         retract_scale: 0.5,
         flow_multiplier: 1.0,
+        drool_level: 0.70,
     },
     MaterialPreset {
         id: "abs",
@@ -1138,6 +1177,7 @@ const BUILTIN_MATERIALS: &[MaterialPreset] = &[
         retract_length: 0.8,
         retract_scale: 1.0,
         flow_multiplier: 1.0,
+        drool_level: 0.25,
     },
     MaterialPreset {
         id: "asa",
@@ -1154,6 +1194,7 @@ const BUILTIN_MATERIALS: &[MaterialPreset] = &[
         retract_length: 0.8,
         retract_scale: 1.0,
         flow_multiplier: 1.0,
+        drool_level: 0.25,
     },
 ];
 
@@ -1185,6 +1226,17 @@ impl MaterialPreset {
         (profile_default_retract.max(0.0) * self.retract_scale).max(0.0)
     }
 
+    /// Returns the maximum unwiped open-air travel distance (mm) before a wipe is needed.
+    ///
+    /// ```
+    /// use gslicer::MaterialPreset;
+    /// assert!((MaterialPreset::find("petg").unwrap().max_unwiped_travel_mm() - 3.0).abs() < 1.0e-6);
+    /// assert!((MaterialPreset::find("pla").unwrap().max_unwiped_travel_mm() - 13.0).abs() < 1.0e-6);
+    /// ```
+    pub fn max_unwiped_travel_mm(&self) -> f64 {
+        ((1.0 - self.drool_level.clamp(0.0, 0.95)) * 20.0).max(2.0)
+    }
+
     /// Applies this preset's temperatures, speeds, Z-hop, retraction, and cooling settings.
     pub fn apply_to(&self, settings: &mut SliceSettings, profile: &mut PrinterProfile) {
         profile.hotend_temp = self.hotend_temp.clamp(0, profile.max_hotend_temp.max(0));
@@ -1197,6 +1249,7 @@ impl MaterialPreset {
         settings.first_layer_speed = self.first_layer_speed;
         settings.travel_speed = self.travel_speed;
         settings.z_hop = self.z_hop;
+        settings.drool_level = self.drool_level;
         settings.retract_length = self.effective_retract_length(profile.default_retract_length);
         settings.flow_multiplier = self.flow_multiplier;
     }

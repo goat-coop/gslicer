@@ -1400,6 +1400,7 @@ impl Slicer {
             model_tool,
             None,
             false,
+            &[],
         )
     }
 
@@ -1422,6 +1423,7 @@ impl Slicer {
         start_tool: u8,
         prime_tower_rect: Option<(f64, f64, f64, f64)>,
         emit_tower_shell: bool,
+        wipe_wall_loops: &[Polyline2D],
     ) -> SliceLayer {
         let mut layer = SliceLayer::new(output_index, print_z, layer_h);
         let owned_segs;
@@ -1712,13 +1714,46 @@ impl Slicer {
                     out.extend(collar);
                     out
                 }
+                AdhesionType::WipeWall => {
+                    if !wipe_wall_loops.is_empty() {
+                        wipe_wall_loops.to_vec()
+                    } else {
+                        Self::generate_skirt(
+                            &layer.contours,
+                            &layer.supports,
+                            settings.skirt_loops.max(2),
+                            settings.skirt_distance,
+                            settings.extrusion_width,
+                        )
+                    }
+                }
                 AdhesionType::Brim => Self::generate_brim(
                     &outer_contours,
                     settings.brim_width.max(collar_width),
                     settings.extrusion_width,
                 ),
             };
+        } else if settings.adhesion_type == AdhesionType::WipeWall {
+            layer.skirt = if let Some(wall) = wipe_wall_loops.last() {
+                vec![wall.clone()]
+            } else {
+                Self::generate_skirt(
+                    &layer.contours,
+                    &layer.supports,
+                    1,
+                    settings.skirt_distance,
+                    settings.extrusion_width,
+                )
+            };
         }
+
+        let inner_comb_loops: Vec<Polyline2D> = perim_levels
+            .last()
+            .into_iter()
+            .flat_map(|lvl| lvl.iter())
+            .filter(|(lp, depth)| depth % 2 == 0 && lp.closed && lp.points.len() >= 3)
+            .map(|(lp, _)| lp.clone())
+            .collect();
 
         build_layer_toolpaths(
             &mut layer,
@@ -1735,10 +1770,14 @@ impl Slicer {
             settings.prime_and_wipe,
             settings.extrusion_width,
             settings.combing,
+            settings.drool_level,
+            settings.max_unwiped_travel_mm(),
+            settings.adhesion_type == AdhesionType::WipeWall,
             settings
                 .fuzzy_skin
                 .then_some((settings.fuzzy_skin_thickness, settings.fuzzy_skin_point_dist)),
             &perim_k0,
+            &inner_comb_loops,
         );
         layer
     }
@@ -1790,6 +1829,7 @@ pub struct SliceJob {
     raft_layers: Vec<SliceLayer>,
     raft_z_offset: f64,
     shadow_area: f64,
+    wipe_wall_loops: Vec<Polyline2D>,
     prime_tower_rect: Option<(f64, f64, f64, f64)>,
     prime_tower_max_output_layer: usize,
     prev_tool: u8,
@@ -1812,6 +1852,7 @@ impl SliceJob {
             raft_layers: Vec::new(),
             raft_z_offset: 0.0,
             shadow_area: 0.0,
+            wipe_wall_loops: Vec::new(),
             prime_tower_rect: None,
             prime_tower_max_output_layer: 0,
             prev_tool: settings.model_tool,
@@ -1898,6 +1939,32 @@ impl SliceJob {
         job.shadow_area = mesh_shadow_hull(mesh, &[])
             .map(|h| h.signed_area().abs())
             .unwrap_or(0.0);
+
+        if settings.adhesion_type == AdhesionType::WipeWall {
+            let mut support_pts = Vec::new();
+            if settings.support_type != SupportType::None {
+                let segs0 = slice_bin_segments(&job.bins[0], job.slice_zs[0]);
+                let contours0: Vec<Polyline2D> = Slicer::stitch_contours(&segs0, 1.0e-4)
+                    .into_iter()
+                    .map(|c| Slicer::simplify_contour(&c, 0.025))
+                    .collect();
+                for seg in job.support_plan.layer_segments(0, &contours0, 0.55) {
+                    support_pts.push(seg.a);
+                    support_pts.push(seg.b);
+                }
+                job.raw_slices[0] = Some(segs0);
+            }
+            if let Some(hull) = mesh_shadow_hull(mesh, &support_pts) {
+                let loops = settings.skirt_loops.max(2);
+                job.wipe_wall_loops = Slicer::generate_skirt(
+                    &[hull],
+                    &[],
+                    loops,
+                    settings.skirt_distance,
+                    settings.extrusion_width,
+                );
+            }
+        }
 
         if settings.adhesion_type == AdhesionType::Raft && settings.raft_layers > 0 {
             let segs0 = slice_bin_segments(&job.bins[0], job.slice_zs[0]);
@@ -2089,6 +2156,7 @@ impl SliceJob {
                 self.prev_tool,
                 self.prime_tower_rect,
                 emit_tower_shell,
+                &self.wipe_wall_loops,
             );
             self.prev_tool = last_extrude_tool(&l, self.prev_tool);
             l
@@ -2147,6 +2215,7 @@ impl SliceJob {
                     self.prev_tool,
                     part_prime_rect,
                     part_emit_shell,
+                    &self.wipe_wall_loops,
                 );
                 if ord_idx > 0 {
                     part_layer.toolpaths.retain(|s| s.kind != MoveKind::Skirt);
@@ -4062,8 +4131,12 @@ fn build_layer_toolpaths(
     prime_and_wipe: bool,
     ew: f64,
     combing: bool,
+    drool_level: f64,
+    max_unwiped_travel: f64,
+    use_wipe_wall: bool,
     fuzzy_skin: Option<(f64, f64)>,
     perim_k0: &[Vec<Polyline2D>],
+    inner_comb_loops: &[Polyline2D],
 ) {
     let mut cur_pos: Option<Vec2> = None;
     let dual_in_layer = !layer.supports.is_empty() && support_tool != model_tool;
@@ -4130,58 +4203,72 @@ fn build_layer_toolpaths(
                 &mut cur_pos,
             );
         }
-        return;
-    }
+    } else {
+        if let Some(rect) = prime_tower_rect {
+            if start_tool != model_tool || (prime_and_wipe && emit_tower_shell) {
+                append_prime_tower(
+                    &mut layer.toolpaths,
+                    rect,
+                    start_tool != model_tool,
+                    layer.index,
+                    ew,
+                    model_tool,
+                    &mut cur_pos,
+                );
+            }
+        }
 
-    if let Some(rect) = prime_tower_rect {
-        if start_tool != model_tool || (prime_and_wipe && emit_tower_shell) {
-            append_prime_tower(
-                &mut layer.toolpaths,
-                rect,
-                start_tool != model_tool,
-                layer.index,
-                ew,
-                model_tool,
-                &mut cur_pos,
-            );
+        append_model_layer_moves(
+            layer,
+            is_outer_perim,
+            solid_start,
+            infill_connect_max,
+            solid_connect_max,
+            depths,
+            model_tool,
+            fuzzy_skin,
+            &mut cur_pos,
+        );
+        append_support_segments_chained(
+            &mut layer.toolpaths,
+            &layer.supports,
+            MoveKind::Support,
+            support_tool,
+            &mut cur_pos,
+        );
+
+        if let Some(rect) = prime_tower_rect {
+            if start_tool == model_tool && !prime_and_wipe && emit_tower_shell {
+                append_prime_tower(
+                    &mut layer.toolpaths,
+                    rect,
+                    false,
+                    layer.index,
+                    ew,
+                    model_tool,
+                    &mut cur_pos,
+                );
+            }
         }
     }
 
-    append_model_layer_moves(
-        layer,
-        is_outer_perim,
-        solid_start,
-        infill_connect_max,
-        solid_connect_max,
-        depths,
-        model_tool,
-        fuzzy_skin,
-        &mut cur_pos,
-    );
-    append_support_segments_chained(
-        &mut layer.toolpaths,
-        &layer.supports,
-        MoveKind::Support,
-        support_tool,
-        &mut cur_pos,
-    );
-
-    if let Some(rect) = prime_tower_rect {
-        if start_tool == model_tool && !prime_and_wipe && emit_tower_shell {
-            append_prime_tower(
-                &mut layer.toolpaths,
-                rect,
-                false,
-                layer.index,
-                ew,
-                model_tool,
-                &mut cur_pos,
-            );
-        }
-    }
-
-    if combing {
-        apply_combing_to_toolpaths(layer, depths, perim_k0, ew);
+    let wipe_wall = if use_wipe_wall {
+        layer.skirt.last().cloned()
+    } else {
+        None
+    };
+    if combing || wipe_wall.is_some() {
+        apply_combing_to_toolpaths(
+            layer,
+            depths,
+            perim_k0,
+            inner_comb_loops,
+            ew,
+            combing,
+            drool_level,
+            max_unwiped_travel,
+            wipe_wall.as_ref(),
+        );
     }
 }
 
@@ -4209,6 +4296,7 @@ fn comb_travel_along_loop(
     contours: &[Polyline2D],
     depths: &[usize],
     straight_dist: f64,
+    max_detour_factor: f64,
 ) -> Option<Vec<Vec2>> {
     let n = lp.points.len();
     if n < 3 {
@@ -4261,7 +4349,7 @@ fn comb_travel_along_loop(
     } else {
         (rev_pts, rev_len)
     };
-    if chosen_len > straight_dist * 4.0 {
+    if chosen_len > straight_dist * max_detour_factor {
         return None;
     }
     if !segment_stays_inside_layered_contours(start, chosen_pts[0], contours, depths)
@@ -4277,30 +4365,92 @@ fn comb_travel_along_loop(
     Some(chosen_pts)
 }
 
-/// Reroutes open-air `MoveKind::Travel` segments along `perim_k0` when both endpoints
-/// belong to the same solid contour and the detour stays within 4x straight-line distance.
+fn wipe_travel_along_wall(start: Vec2, end: Vec2, wall: &Polyline2D) -> Option<Vec<Vec2>> {
+    let n = wall.points.len();
+    if n < 3 {
+        return None;
+    }
+    let mut ia = 0usize;
+    let mut ib = 0usize;
+    let mut da_min = f64::INFINITY;
+    let mut db_min = f64::INFINITY;
+    for (idx, &p) in wall.points.iter().enumerate() {
+        let da = start.distance_to(p);
+        if da < da_min {
+            da_min = da;
+            ia = idx;
+        }
+        let db = end.distance_to(p);
+        if db < db_min {
+            db_min = db;
+            ib = idx;
+        }
+    }
+    if ia == ib {
+        let next = (ia + 1) % n;
+        return Some(vec![wall.points[ia], wall.points[next], wall.points[ia]]);
+    }
+
+    let mut fwd_pts = Vec::new();
+    let mut fwd_len = 0.0;
+    let mut cur = ia;
+    fwd_pts.push(wall.points[cur]);
+    while cur != ib {
+        let next = (cur + 1) % n;
+        fwd_len += wall.points[cur].distance_to(wall.points[next]);
+        cur = next;
+        fwd_pts.push(wall.points[cur]);
+    }
+
+    let mut rev_pts = Vec::new();
+    let mut rev_len = 0.0;
+    cur = ia;
+    rev_pts.push(wall.points[cur]);
+    while cur != ib {
+        let next = (cur + n - 1) % n;
+        rev_len += wall.points[cur].distance_to(wall.points[next]);
+        cur = next;
+        rev_pts.push(wall.points[cur]);
+    }
+
+    Some(if fwd_len <= rev_len { fwd_pts } else { rev_pts })
+}
+
+/// Reroutes open-air `MoveKind::Travel` segments along interior perimeters (combing) or,
+/// when a wipe wall is active and open-air travel exceeds `max_unwiped_travel`, around the wipe wall.
+#[allow(clippy::too_many_arguments)]
 fn apply_combing_to_toolpaths(
     layer: &mut SliceLayer,
     depths: &[usize],
     perim_k0: &[Vec<Polyline2D>],
+    inner_comb_loops: &[Polyline2D],
     ew: f64,
+    combing: bool,
+    drool_level: f64,
+    max_unwiped_travel: f64,
+    wipe_wall: Option<&Polyline2D>,
 ) {
-    if layer.contours.is_empty() || perim_k0.is_empty() {
+    if !combing && wipe_wall.is_none() {
         return;
     }
-    let comb_loops: Vec<Polyline2D> = perim_k0
+    let mut comb_loops: Vec<Polyline2D> = inner_comb_loops
         .iter()
-        .enumerate()
-        .filter(|(i, _)| depths.get(*i).copied().unwrap_or(0) % 2 == 0)
-        .flat_map(|(_, loops)| loops.iter())
         .filter(|lp| lp.closed && lp.points.len() >= 3)
         .map(|lp| Slicer::simplify_contour(lp, 0.08))
         .collect();
-    if comb_loops.is_empty() {
-        return;
-    }
+    comb_loops.extend(
+        perim_k0
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| depths.get(*i).copied().unwrap_or(0) % 2 == 0)
+            .flat_map(|(_, loops)| loops.iter())
+            .filter(|lp| lp.closed && lp.points.len() >= 3)
+            .map(|lp| Slicer::simplify_contour(lp, 0.08)),
+    );
 
     let max_snap = (ew * 4.0).max(1.5);
+    let min_comb_dist = max_unwiped_travel.min(1.5);
+    let max_detour_factor = 4.0 + 4.0 * drool_level.clamp(0.0, 1.0);
     let mut out = Vec::with_capacity(layer.toolpaths.len());
     for tp in layer.toolpaths.drain(..) {
         if tp.kind != MoveKind::Travel {
@@ -4308,25 +4458,45 @@ fn apply_combing_to_toolpaths(
             continue;
         }
         let straight = tp.start.distance_to(tp.end);
-        if straight < 1.5
-            || segment_stays_inside_layered_contours(tp.start, tp.end, &layer.contours, depths)
+        if straight < min_comb_dist
+            || (!layer.contours.is_empty()
+                && segment_stays_inside_layered_contours(tp.start, tp.end, &layer.contours, depths))
         {
             out.push(tp);
             continue;
         }
 
         let mut routed = None;
-        for lp in &comb_loops {
-            let near_start = point_in_contour(tp.start, lp)
-                || lp.points.iter().any(|&p| tp.start.distance_to(p) <= max_snap);
-            let near_end = point_in_contour(tp.end, lp)
-                || lp.points.iter().any(|&p| tp.end.distance_to(p) <= max_snap);
-            if near_start && near_end {
-                if let Some(pts) =
-                    comb_travel_along_loop(tp.start, tp.end, lp, &layer.contours, depths, straight)
-                {
-                    routed = Some(pts);
-                    break;
+        if combing && !layer.contours.is_empty() {
+            for lp in &comb_loops {
+                let near_start = point_in_contour(tp.start, lp)
+                    || lp.points.iter().any(|&p| tp.start.distance_to(p) <= max_snap);
+                let near_end = point_in_contour(tp.end, lp)
+                    || lp.points.iter().any(|&p| tp.end.distance_to(p) <= max_snap);
+                if near_start && near_end {
+                    if let Some(pts) = comb_travel_along_loop(
+                        tp.start,
+                        tp.end,
+                        lp,
+                        &layer.contours,
+                        depths,
+                        straight,
+                        max_detour_factor,
+                    ) {
+                        routed = Some(pts);
+                        break;
+                    }
+                }
+            }
+        }
+
+        if routed.is_none() && straight >= max_unwiped_travel {
+            if let Some(wall) = wipe_wall {
+                // Skip wiping on the wall itself if we are already on the wall (e.g. skirt-to-skirt).
+                let on_wall_start = wall.points.iter().any(|&p| tp.start.distance_to(p) <= max_snap);
+                let on_wall_end = wall.points.iter().any(|&p| tp.end.distance_to(p) <= max_snap);
+                if !(on_wall_start && on_wall_end) {
+                    routed = wipe_travel_along_wall(tp.start, tp.end, wall);
                 }
             }
         }

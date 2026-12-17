@@ -242,6 +242,7 @@ pub struct FrontendApp {
     selected_retract_length: f64,
     selected_outer_perimeter_speed: f64,
     selected_exhaust_fan_speed: u8,
+    selected_drool_level: f64,
 }
 
 impl Default for FrontendApp {
@@ -287,6 +288,7 @@ impl FrontendApp {
             selected_retract_length: 0.8,
             selected_outer_perimeter_speed: 22.0,
             selected_exhaust_fan_speed: 0,
+            selected_drool_level: 0.85,
         }
     }
 
@@ -2025,6 +2027,7 @@ impl FrontendApp {
         );
         self.selected_outer_perimeter_speed = preset.outer_perimeter_speed;
         self.selected_exhaust_fan_speed = preset.exhaust_fan_speed;
+        self.selected_drool_level = preset.drool_level;
     }
 
     fn select_settings_tab(&self, host: &mut impl FrontendHost, active_tab: &str) {
@@ -2494,7 +2497,7 @@ impl FrontendApp {
             .active_profile
             .as_ref()
             .is_some_and(|p| p.extruder_count > 1);
-        let (model_tool, support_tool, swap_at_layer, prime_tower, prime_and_wipe, tool_change_retract, tool_standby_temp_drop) =
+        let (model_tool, support_tool, swap_at_layer, tool_change_retract, tool_standby_temp_drop) =
             if is_dual {
                 let mt = host
                     .dom_get_value("set-model-tool")
@@ -2507,18 +2510,12 @@ impl FrontendApp {
                 let swap_n = (parse_f64(&host.dom_get_value("set-swap-layer"), 0.0).round() as i64)
                     .clamp(0, 5000) as usize;
                 let swap = (swap_n > 0).then_some(swap_n);
-                let pt_val = host.dom_get_value("set-prime-tower");
-                let pt_mode = pt_val.trim();
-                let pt = pt_mode != "off";
-                let pw = pt_mode == "prime_wipe";
                 let tr = parse_f64(&host.dom_get_value("set-tool-retract"), 6.0).clamp(0.0, 20.0);
                 let drop = (parse_f64(&host.dom_get_value("set-standby-drop"), 0.0).round() as i64)
                     .clamp(0, 100) as i32;
-                (mt, st, swap, pt, pw, tr, drop)
+                (mt, st, swap, tr, drop)
             } else {
-                let pt_val = host.dom_get_value("set-prime-tower");
-                let pw = pt_val.trim() == "prime_wipe";
-                (0, None, None, true, pw, 6.0, 0)
+                (0, None, None, 6.0, 0)
             };
 
         let mut base = SliceSettings {
@@ -2547,6 +2544,7 @@ impl FrontendApp {
             coast_distance: parse_f64(&host.dom_get_value("set-coast-distance"), 1.0).clamp(0.0, 5.0),
             z_hop,
             combing: self.combing_pref,
+            drool_level: self.selected_drool_level,
             fuzzy_skin: self.fuzzy_skin_pref,
             fuzzy_skin_thickness: parse_f64(&host.dom_get_value("set-fuzzy-thickness"), 0.3)
                 .clamp(0.0, 2.0),
@@ -2571,8 +2569,8 @@ impl FrontendApp {
             model_tool,
             support_tool,
             swap_at_layer,
-            prime_tower,
-            prime_and_wipe,
+            prime_tower: false,
+            prime_and_wipe: false,
             prime_tower_size: 15.0,
             tool_change_retract,
             tool_standby_temp_drop,
