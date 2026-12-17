@@ -1419,10 +1419,10 @@ impl FlashForgeSession {
                     let Some(reply) = self.take_reply() else {
                         return DriverAction::NeedInput;
                     };
-                    if reply.to_ascii_lowercase().contains("error") {
+                    if reply_indicates_failure(&reply, &self.remote_name) {
                         self.phase = SessionPhase::Finished;
                         return DriverAction::Error {
-                            message: format!("Printer rejected M28 upload open: {reply}"),
+                            message: format!("Printer rejected M28 upload open: {}", reply.trim()),
                         };
                     }
                     self.phase = SessionPhase::SendUploadChunk;
@@ -1494,9 +1494,18 @@ impl FlashForgeSession {
                     };
                 }
                 SessionPhase::WaitM29 => {
-                    let Some(_) = self.take_reply() else {
+                    let Some(reply) = self.take_reply() else {
                         return DriverAction::NeedInput;
                     };
+                    if reply_indicates_failure(&reply, &self.remote_name) {
+                        self.phase = SessionPhase::Finished;
+                        return DriverAction::Error {
+                            message: format!(
+                                "Printer rejected M29 finish upload: {}",
+                                reply.trim()
+                            ),
+                        };
+                    }
                     let start_after = matches!(
                         self.op,
                         FlashForgeOp::Upload {
@@ -1519,6 +1528,12 @@ impl FlashForgeSession {
                     let lower = reply.to_ascii_lowercase();
                     if lower.contains("cmd m29") && !lower.contains("m23") {
                         continue;
+                    }
+                    if reply_indicates_failure(&reply, &self.remote_name) {
+                        self.phase = SessionPhase::Finished;
+                        return DriverAction::Error {
+                            message: format!("Printer rejected M23 start print: {}", reply.trim()),
+                        };
                     }
                     self.done_message = format!("Started print {}", self.remote_name);
                     self.status = PrinterStatus::default();
@@ -1595,6 +1610,19 @@ impl FlashForgeSession {
         }
         None
     }
+}
+
+fn reply_indicates_failure(reply: &str, remote_name: &str) -> bool {
+    let mut lower = reply.to_ascii_lowercase();
+    let remote_lower = remote_name.to_ascii_lowercase();
+    if !remote_lower.is_empty() {
+        lower = lower.replace(&remote_lower, "");
+    }
+    lower.contains("error")
+        || lower.contains("fail")
+        || lower.contains("cannot ")
+        || lower.contains("can't ")
+        || lower.contains("not found")
 }
 
 fn send_cmd(cmd: &str) -> DriverAction {

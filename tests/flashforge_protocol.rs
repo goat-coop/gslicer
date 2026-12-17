@@ -315,3 +315,50 @@ fn dreamer_profile_dual_gx_and_m105_t1() {
     assert_eq!((st.nozzle_temp_t1, st.nozzle_target_t1), (194, 195));
     assert_eq!((st.bed_temp, st.bed_target), (59, 60));
 }
+
+#[test]
+fn upload_surfaces_m23_file_open_failed_and_accepts_error_named_file() {
+    // Rejection on M23 must emit DriverAction::Error with details.
+    let mut s = FlashForgeSession::new(FlashForgeOp::Upload {
+        filename: "fail_test.gx".into(),
+        data: b"G28\n".to_vec(),
+        start_after: true,
+    });
+    assert!(matches!(s.poll(), DriverAction::SendBytes { .. })); // ~M601 S1
+    s.feed(b"Control Success V2.1.\nok\n");
+    assert!(matches!(s.poll(), DriverAction::SendBytes { .. })); // ~M28
+    s.feed(b"ok\n");
+    assert!(matches!(s.poll(), DriverAction::SendBytes { .. })); // raw data
+    assert!(matches!(s.poll(), DriverAction::Progress { .. }));
+    assert!(matches!(s.poll(), DriverAction::SendBytes { .. })); // ~M29
+    s.feed(b"ok\n");
+    assert!(matches!(s.poll(), DriverAction::SendBytes { .. })); // ~M23
+    s.feed(b"CMD M23 Received.\nFile open failed\nok\n");
+    match s.poll() {
+        DriverAction::Error { message } => {
+            assert!(message.contains("File open failed"), "unexpected error: {message}");
+        }
+        other => panic!("expected Error for M23 rejection, got {other:?}"),
+    }
+
+    // Filenames containing "fail" or "error" must not trigger a false-positive rejection.
+    let mut ok_s = FlashForgeSession::new(FlashForgeOp::Upload {
+        filename: "fail_test.gx".into(),
+        data: b"G28\n".to_vec(),
+        start_after: true,
+    });
+    assert!(matches!(ok_s.poll(), DriverAction::SendBytes { .. })); // ~M601 S1
+    ok_s.feed(b"Control Success V2.1.\nok\n");
+    assert!(matches!(ok_s.poll(), DriverAction::SendBytes { .. })); // ~M28
+    ok_s.feed(b"ok\n");
+    assert!(matches!(ok_s.poll(), DriverAction::SendBytes { .. })); // raw data
+    assert!(matches!(ok_s.poll(), DriverAction::Progress { .. }));
+    assert!(matches!(ok_s.poll(), DriverAction::SendBytes { .. })); // ~M29
+    ok_s.feed(b"ok\n");
+    assert!(matches!(ok_s.poll(), DriverAction::SendBytes { .. })); // ~M23
+    ok_s.feed(b"File opened: 0:/user/fail_test.gx\nFile selected\nok\n");
+    match ok_s.poll() {
+        DriverAction::SendBytes { bytes, .. } => assert_eq!(bytes, b"~M119\r\n"),
+        other => panic!("expected M119 verify start, got {other:?}"),
+    }
+}

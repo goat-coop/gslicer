@@ -79,6 +79,15 @@ function sendDcBinary(dc, bytes) {
     dc.send(out.buffer);
 }
 
+function logFfFrame(dir, frame) {
+    if (!frame || frame.byteLength < 3 || frame.byteLength > 256) return;
+    const cid = (frame[0] << 8) | frame[1];
+    const payload = frame.subarray(2);
+    if (dir === "tx" && payload[0] !== 0x7e) return;
+    if (dir === "rx" && payload[0] === 0x5a && payload[1] === 0x5a) return;
+    console.log(`[ff ${dir} ch=${cid}]`, dec.decode(payload).replace(/[\r\n]+/g, " | ").trim());
+}
+
 function teardownWebrtcPeer(unitCode, peer, notifyChannels = true) {
     if (webrtcPeers.get(unitCode) === peer) webrtcPeers.delete(unitCode);
     for (const [cid, p] of Array.from(channelRoute.entries())) {
@@ -163,7 +172,9 @@ async function ensureWebrtcPeer(unitCode) {
             } catch (_) {}
             callStr((p, n) => exp.gslicer_app_ws_text(p, n), text);
         } else if (u8[0] === DC_TAG_BINARY) {
-            withBytes(u8.subarray(1), (p, n) => exp.gslicer_app_ws_binary(p, n));
+            const inner = u8.subarray(1);
+            logFfFrame("rx", inner);
+            withBytes(inner, (p, n) => exp.gslicer_app_ws_binary(p, n));
         }
     };
 
@@ -684,7 +695,9 @@ const env = {
         sock.onmessage = (ev) => {
             if (ws !== sock) return;
             if (ev.data instanceof ArrayBuffer) {
-                withBytes(new Uint8Array(ev.data), (p, n) => exp.gslicer_app_ws_binary(p, n));
+                const inner = new Uint8Array(ev.data);
+                logFfFrame("rx", inner);
+                withBytes(inner, (p, n) => exp.gslicer_app_ws_binary(p, n));
                 return;
             }
             const txt = String(ev.data);
@@ -769,6 +782,7 @@ const env = {
     },
     host_ws_send_binary: (p, n) => {
         const bytes = new Uint8Array(exp.memory.buffer, p, n);
+        logFfFrame("tx", bytes);
         if (bytes.byteLength >= 2) {
             const cid = (bytes[0] << 8) | bytes[1];
             const peer = channelRoute.get(cid);
