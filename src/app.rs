@@ -22,7 +22,9 @@ const CHANNEL_STALE_TIMEOUT_MS: f64 = 10_000.0;
 const WS_RECONNECT_MS: i32 = 2500;
 const WS_BACKPRESSURE_BYTES: u32 = 65_536;
 const UPLOAD_INFLIGHT_MIN_BYTES: u64 = 49_152;
-const UPLOAD_M29_SETTLE_MS: f64 = 500.0;
+const UPLOAD_M29_SETTLE_MS: f64 = 1500.0;
+const UPLOAD_M29_RETRY_MS: f64 = 8_000.0;
+const UPLOAD_M29_MAX_RETRIES: u8 = 2;
 const UPLOAD_PROXY_PROGRESS_FALLBACK_MS: f64 = 5_000.0;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -189,6 +191,8 @@ struct ActiveChannel {
     saw_proxy_progress: bool,
     last_ws_send_ms: f64,
     m29_not_before_ms: Option<f64>,
+    m29_sent_ms: Option<f64>,
+    m29_retries: u8,
     last_activity_ms: f64,
 }
 
@@ -1630,6 +1634,8 @@ impl FrontendApp {
                 saw_proxy_progress: false,
                 last_ws_send_ms: 0.0,
                 m29_not_before_ms: None,
+                m29_sent_ms: None,
+                m29_retries: 0,
                 last_activity_ms: now,
             },
         );
@@ -1740,6 +1746,26 @@ impl FrontendApp {
                             Some(_) => PumpOutcome::Proceed(session.poll()),
                         }
                     }
+                } else if session.is_waiting_m29() {
+                    match session.poll() {
+                        DriverAction::NeedInput => {
+                            let retry_due = ch.m29_retries < UPLOAD_M29_MAX_RETRIES
+                                && ch.m29_sent_ms
+                                    .is_some_and(|sent| now - sent >= UPLOAD_M29_RETRY_MS);
+                            if retry_due {
+                                if let Some(retry_act) = session.retry_m29() {
+                                    ch.m29_retries += 1;
+                                    ch.m29_sent_ms = Some(now);
+                                    PumpOutcome::Proceed(retry_act)
+                                } else {
+                                    PumpOutcome::Proceed(DriverAction::NeedInput)
+                                }
+                            } else {
+                                PumpOutcome::Proceed(DriverAction::NeedInput)
+                            }
+                        }
+                        other => PumpOutcome::Proceed(other),
+                    }
                 } else {
                     PumpOutcome::Proceed(session.poll())
                 }
@@ -1762,10 +1788,25 @@ impl FrontendApp {
                         self.close_channel(host, cid, Some("Proxy WebSocket disconnected"));
                         return;
                     }
+                    let mut schedule_m29_retry = false;
                     if let Some(ch) = self.channels.get_mut(&cid) {
                         ch.ws_bytes_sent = ch.ws_bytes_sent.saturating_add(bytes.len() as u64);
                         ch.last_ws_send_ms = now;
                         ch.last_activity_ms = now;
+                        if ch.session.as_ref().is_some_and(FlashForgeSession::is_waiting_m29) {
+                            if ch.m29_sent_ms.is_none() {
+                                ch.m29_sent_ms = Some(now);
+                                schedule_m29_retry = true;
+                            } else if ch.m29_sent_ms == Some(now)
+                                && ch.m29_retries > 0
+                                && ch.m29_retries < UPLOAD_M29_MAX_RETRIES
+                            {
+                                schedule_m29_retry = true;
+                            }
+                        }
+                    }
+                    if schedule_m29_retry {
+                        host.set_timeout(TAG_PUMP_UPLOAD, UPLOAD_M29_RETRY_MS as i32);
                     }
                     send_count += 1;
                     if host.ws_buffered_amount() > WS_BACKPRESSURE_BYTES || send_count >= 2 {
@@ -3343,7 +3384,7 @@ mod tests {
         assert!(app.channels.get(&1).unwrap().session.as_ref().unwrap().is_awaiting_raw_m29());
         assert!(!host.ws_sent_binary.iter().any(|b| String::from_utf8_lossy(&b[2..]).contains("~M29")));
 
-        // Mark proxy caught up: must still defer ~M29 by UPLOAD_M29_SETTLE_MS (500 ms).
+        // Mark proxy caught up: must still defer ~M29 by UPLOAD_M29_SETTLE_MS (1500 ms).
         let final_ws_bytes = app.channels.get(&1).unwrap().ws_bytes_sent;
         let status_done = format!(
             r#"{{"type":"printer_status","printer":{{"id":"ff1","name":"Lab Adv3","model":"flashforge-adventurer-3-lite","driver_id":"flashforge","host":"192.168.1.50","port":8899,"phase":{{"state":"uploading","percent":100,"bytes_sent":{final_ws_bytes},"total_bytes":{total_len},"filename":"big.gx"}}}}}}"#
@@ -3351,15 +3392,104 @@ mod tests {
         app.on_ws_text(&mut host, &status_done);
         assert!(!host.ws_sent_binary.iter().any(|b| String::from_utf8_lossy(&b[2..]).contains("~M29")));
 
-        // Before 500 ms elapses, ~M29 stays held.
-        host.now += 250.0;
+        // Before 1500 ms elapses, ~M29 stays held.
+        host.now += 750.0;
         app.on_timeout(&mut host, TAG_PUMP_UPLOAD);
         assert!(!host.ws_sent_binary.iter().any(|b| String::from_utf8_lossy(&b[2..]).contains("~M29")));
 
-        // Once 500 ms settle window completes, ~M29\r\n is emitted.
-        host.now += 250.0;
+        // Once 1500 ms settle window completes, ~M29\r\n is emitted.
+        host.now += 750.0;
         app.on_timeout(&mut host, TAG_PUMP_UPLOAD);
         assert!(host.ws_sent_binary.iter().any(|b| &b[2..] == b"~M29\r\n"));
+    }
+
+    #[test]
+    fn raw_upload_retries_m29_after_silence_and_skips_stale_m29_reply() {
+        let mut host = MockHost::default();
+        let mut app = FrontendApp::new();
+        app.init(&mut host);
+        app.on_ws_open(&mut host);
+        let snap = r#"{
+            "type": "printers_snapshot",
+            "printers": [{
+                "id": "ff1",
+                "name": "Lab Adv3",
+                "model": "flashforge-adventurer-3-lite",
+                "driver_id": "flashforge",
+                "host": "192.168.1.50",
+                "port": 8899,
+                "phase": { "state": "ready" }
+            }]
+        }"#;
+        app.on_ws_text(&mut host, snap);
+
+        let payload = b"G28\n".to_vec();
+        let total_len = payload.len() as u64;
+        app.open_channel_session(
+            &mut host,
+            &app.printers[0].clone(),
+            "upload",
+            "Upload",
+            false,
+            true,
+            "big.gx",
+            total_len,
+            ChannelOpSpec::Upload {
+                filename: "big.gx".into(),
+                data: payload,
+                start_after: true,
+            },
+        );
+        app.on_ws_text(&mut host, r#"{"type":"channel_opened","channel_id":1}"#);
+        let ok = |msg: &[u8]| {
+            let mut v = vec![0u8, 1];
+            v.extend_from_slice(msg);
+            v
+        };
+        app.on_ws_binary(&mut host, &ok(b"Control Success V2.1.\nok\n"));
+        app.on_ws_binary(&mut host, &ok(b"ok\n"));
+
+        // Mark proxy caught up and elapse settle window so first ~M29\r\n is emitted.
+        let final_ws_bytes = app.channels.get(&1).unwrap().ws_bytes_sent;
+        let status_done = format!(
+            r#"{{"type":"printer_status","printer":{{"id":"ff1","name":"Lab Adv3","model":"flashforge-adventurer-3-lite","driver_id":"flashforge","host":"192.168.1.50","port":8899,"phase":{{"state":"uploading","percent":100,"bytes_sent":{final_ws_bytes},"total_bytes":{total_len},"filename":"big.gx"}}}}}}"#
+        );
+        app.on_ws_text(&mut host, &status_done);
+        host.now += UPLOAD_M29_SETTLE_MS;
+        app.on_timeout(&mut host, TAG_PUMP_UPLOAD);
+
+        let m29_count = |sent: &[Vec<u8>]| sent.iter().filter(|b| &b[2..] == b"~M29\r\n").count();
+        assert_eq!(m29_count(&host.ws_sent_binary), 1);
+
+        // Before 8000 ms, spurious TAG_PUMP_UPLOAD does not retry ~M29.
+        host.now += 4_000.0;
+        app.on_timeout(&mut host, TAG_PUMP_UPLOAD);
+        assert_eq!(m29_count(&host.ws_sent_binary), 1);
+
+        // Two retries spaced by UPLOAD_M29_RETRY_MS, then capped at 3 total sends.
+        host.now += 4_000.0;
+        app.on_timeout(&mut host, TAG_PUMP_UPLOAD);
+        assert_eq!(m29_count(&host.ws_sent_binary), 2);
+
+        host.now += UPLOAD_M29_RETRY_MS;
+        app.on_timeout(&mut host, TAG_PUMP_UPLOAD);
+        assert_eq!(m29_count(&host.ws_sent_binary), 3);
+
+        host.now += UPLOAD_M29_RETRY_MS;
+        app.on_timeout(&mut host, TAG_PUMP_UPLOAD);
+        assert_eq!(m29_count(&host.ws_sent_binary), 3);
+
+        // Printer answers M29 -> emits ~M23 0:/user/big.gx\r\n.
+        app.on_ws_binary(&mut host, &ok(b"CMD M29 Received.\nok\n"));
+        assert!(host.ws_sent_binary.iter().any(|b| &b[2..] == b"~M23 0:/user/big.gx\r\n"));
+
+        // Stale duplicate M29 reply while in WaitM23 must not trigger ~M119.
+        app.on_ws_binary(&mut host, &ok(b"CMD M29 Received.\nok\n"));
+        assert!(!host.ws_sent_binary.iter().any(|b| &b[2..] == b"~M119\r\n"));
+
+        // Actual M23 reply advances to ~M119 verify start.
+        app.on_ws_binary(&mut host, &ok(b"CMD M23 Received.\nok\n"));
+        assert!(host.ws_sent_binary.iter().any(|b| &b[2..] == b"~M119\r\n"));
     }
 
     #[test]

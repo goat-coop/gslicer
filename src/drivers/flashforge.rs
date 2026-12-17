@@ -1234,6 +1234,61 @@ impl FlashForgeSession {
             && matches!(&self.op, FlashForgeOp::Upload { data, .. } if self.upload_offset >= data.len())
     }
 
+    /// Returns true while the session is waiting for the printer's `~M29` save reply.
+    ///
+    /// ```
+    /// use gslicer::DriverAction;
+    /// use gslicer::drivers::{FlashForgeOp, FlashForgeSession};
+    /// let mut s = FlashForgeSession::new(FlashForgeOp::Upload {
+    ///     filename: "cube.gx".into(),
+    ///     data: b"G28\n".to_vec(),
+    ///     start_after: false,
+    /// });
+    /// assert!(!s.is_waiting_m29());
+    /// assert!(matches!(s.poll(), DriverAction::SendBytes { .. })); // ~M601 S1
+    /// s.feed(b"Control Success V2.1.\nok\n");
+    /// assert!(matches!(s.poll(), DriverAction::SendBytes { .. })); // ~M28
+    /// s.feed(b"ok\n");
+    /// assert!(matches!(s.poll(), DriverAction::SendBytes { .. })); // raw data
+    /// assert!(matches!(s.poll(), DriverAction::Progress { .. }));
+    /// assert!(matches!(s.poll(), DriverAction::SendBytes { .. })); // ~M29
+    /// assert!(s.is_waiting_m29());
+    /// ```
+    pub fn is_waiting_m29(&self) -> bool {
+        self.phase == SessionPhase::WaitM29
+    }
+
+    /// Re-emits `~M29\r\n` while stuck in `WaitM29`.
+    ///
+    /// V2.1 firmware can discard an early `~M29` coalesced in its `recv()` buffer with the tail
+    /// of `~M28` raw data, leaving the printer idle in command mode without sending `ok`.
+    ///
+    /// ```
+    /// use gslicer::DriverAction;
+    /// use gslicer::drivers::{FlashForgeOp, FlashForgeSession};
+    /// let mut s = FlashForgeSession::new(FlashForgeOp::Upload {
+    ///     filename: "cube.gx".into(),
+    ///     data: b"G28\n".to_vec(),
+    ///     start_after: false,
+    /// });
+    /// assert!(s.retry_m29().is_none());
+    /// assert!(matches!(s.poll(), DriverAction::SendBytes { .. })); // ~M601 S1
+    /// s.feed(b"Control Success V2.1.\nok\n");
+    /// assert!(matches!(s.poll(), DriverAction::SendBytes { .. })); // ~M28
+    /// s.feed(b"ok\n");
+    /// assert!(matches!(s.poll(), DriverAction::SendBytes { .. })); // raw data
+    /// assert!(matches!(s.poll(), DriverAction::Progress { .. }));
+    /// assert!(matches!(s.poll(), DriverAction::SendBytes { .. })); // ~M29
+    /// assert!(matches!(s.retry_m29(), Some(DriverAction::SendBytes { bytes, .. }) if bytes == b"~M29\r\n"));
+    /// ```
+    pub fn retry_m29(&mut self) -> Option<DriverAction> {
+        if self.phase == SessionPhase::WaitM29 {
+            Some(send_cmd("M29"))
+        } else {
+            None
+        }
+    }
+
     /// Advances the protocol state machine and returns the next `DriverAction`.
     pub fn poll(&mut self) -> DriverAction {
         if let Some(act) = self.queued_actions.pop_front() {
@@ -1458,9 +1513,13 @@ impl FlashForgeSession {
                     self.phase = SessionPhase::SendM602;
                 }
                 SessionPhase::WaitM23 => {
-                    let Some(_) = self.take_reply() else {
+                    let Some(reply) = self.take_reply() else {
                         return DriverAction::NeedInput;
                     };
+                    let lower = reply.to_ascii_lowercase();
+                    if lower.contains("cmd m29") && !lower.contains("m23") {
+                        continue;
+                    }
                     self.done_message = format!("Started print {}", self.remote_name);
                     self.status = PrinterStatus::default();
                     self.phase = SessionPhase::WaitStartM119;
