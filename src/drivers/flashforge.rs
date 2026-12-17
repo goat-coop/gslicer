@@ -62,7 +62,7 @@ impl FlashForge {
     pub const GX_GCODE_OFFSET: usize = 14512;
     pub const PACKET_SIZE: usize = 4112;
     pub const PACKET_PAYLOAD_SIZE: usize = 4096;
-    pub const RAW_CHUNK_SIZE: usize = 4096;
+    pub const RAW_CHUNK_SIZE: usize = 8192;
     pub const ADVENTURER_3_LITE_MODEL_ID: &'static str = "flashforge-adventurer-3-lite";
     pub const DREAMER_MODEL_ID: &'static str = "flashforge-dreamer";
 
@@ -430,7 +430,8 @@ impl FlashForge {
                 let min_x = if center_origin { -safe_w * 0.5 } else { 0.0 };
                 let min_y = if center_origin { -safe_d * 0.5 } else { 0.0 };
 
-                for tri in &m.triangles {
+                let step = (m.triangles.len() / 8000).max(1);
+                for tri in m.triangles.iter().step_by(step) {
                     let (x0, y0) = project_bmp_point(tri.v0, min_x, safe_w, min_y, safe_d);
                     let (x1, y1) = project_bmp_point(tri.v1, min_x, safe_w, min_y, safe_d);
                     let (x2, y2) = project_bmp_point(tri.v2, min_x, safe_w, min_y, safe_d);
@@ -1186,7 +1187,7 @@ impl FlashForgeSession {
     /// use gslicer::drivers::{FlashForgeOp, FlashForgeSession};
     /// let mut s = FlashForgeSession::new(FlashForgeOp::Upload {
     ///     filename: "cube.gx".into(),
-    ///     data: vec![b'G'; 5000],
+    ///     data: vec![b'G'; 10_000],
     ///     start_after: true,
     /// });
     /// assert!(!s.is_raw_upload_streaming());
@@ -1194,7 +1195,7 @@ impl FlashForgeSession {
     /// s.feed(b"Control Success V2.1.\nok\n");
     /// assert!(matches!(s.poll(), DriverAction::SendBytes { .. })); // ~M28
     /// s.feed(b"ok\n");
-    /// assert!(matches!(s.poll(), DriverAction::SendBytes { .. })); // 4096-byte chunk
+    /// assert!(matches!(s.poll(), DriverAction::SendBytes { .. })); // 8192-byte chunk
     /// assert!(s.is_raw_upload_streaming());
     /// assert!(!s.is_awaiting_raw_m29());
     /// ```

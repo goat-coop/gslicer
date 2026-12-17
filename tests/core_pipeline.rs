@@ -1,7 +1,8 @@
 use gslicer::{
     AdhesionType, CalibrationPattern, GCodeEmitter, MaterialPreset, Mesh, MoveKind, OriginMode,
     Polyline2D, PrinterProfile, SliceJob, SliceLayer, SliceSettings, Slicer, StlParser,
-    SupportPlacement, SupportPlan, SupportType, ToolpathSegment, Triangle, Vec2, Vec3,
+    SupportPlacement, SupportPlan, SupportType, ThreeMfParser, ToolpathSegment, Triangle, Vec2,
+    Vec3,
 };
 
 fn add_box(mesh: &mut Mesh, min: Vec3, max: Vec3) {
@@ -2988,4 +2989,114 @@ fn open_air_travels_detour_through_prime_tower_when_prime_and_wipe_enabled() {
         detour_hits > direct_hits,
         "Expected open-air travels to wipe on prime tower: detour_hits={detour_hits}, direct_hits={direct_hits}"
     );
+}
+
+#[test]
+fn threemf_parser_handles_deflated_components_transforms_and_bambu_tools() {
+    fn build_zip(entries: &[(&str, u16, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut cd = Vec::new();
+        for &(name, method, raw) in entries {
+            let payload: Vec<u8> = if method == 8 {
+                let len = raw.len() as u16;
+                let nlen = !len;
+                let mut v = Vec::with_capacity(5 + raw.len());
+                v.push(0x01);
+                v.extend_from_slice(&len.to_le_bytes());
+                v.extend_from_slice(&nlen.to_le_bytes());
+                v.extend_from_slice(raw);
+                v
+            } else {
+                raw.to_vec()
+            };
+            let lfh_off = out.len() as u32;
+            let nb = name.as_bytes();
+            let nlen = nb.len() as u16;
+            let csz = payload.len() as u32;
+            let usz = raw.len() as u32;
+
+            out.extend_from_slice(b"PK\x03\x04");
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&method.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&csz.to_le_bytes());
+            out.extend_from_slice(&usz.to_le_bytes());
+            out.extend_from_slice(&nlen.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(nb);
+            out.extend_from_slice(&payload);
+
+            cd.extend_from_slice(b"PK\x01\x02");
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&method.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&csz.to_le_bytes());
+            cd.extend_from_slice(&usz.to_le_bytes());
+            cd.extend_from_slice(&nlen.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&lfh_off.to_le_bytes());
+            cd.extend_from_slice(nb);
+        }
+        let cd_off = out.len() as u32;
+        let cd_sz = cd.len() as u32;
+        let count = entries.len() as u16;
+        out.extend_from_slice(&cd);
+        out.extend_from_slice(b"PK\x05\x06");
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&cd_sz.to_le_bytes());
+        out.extend_from_slice(&cd_off.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    let root_xml = br#"<model><resources>
+<object id="5" type="model"><components>
+  <component p:path="/3D/Objects/object_1.model" objectid="1" transform="1 0 0 0 1 0 0 0 1 10 0 0"/>
+  <component p:path="/3D/Objects/object_1.model" objectid="2"/>
+</components></object>
+</resources><build><item objectid="5" transform="1 0 0 0 1 0 0 0 1 0 5 0"/></build></model>"#;
+
+    let part_xml = br#"<model><resources>
+<object id="1"><mesh><vertices>
+  <vertex x="0" y="0" z="0"/><vertex x="2" y="0" z="0"/><vertex x="0" y="2" z="0"/>
+</vertices><triangles><triangle v1="0" v2="1" v3="2"/></triangles></mesh></object>
+<object id="2"><mesh><vertices>
+  <vertex x="0" y="0" z="1"/><vertex x="2" y="0" z="1"/><vertex x="0" y="2" z="1"/>
+</vertices><triangles><triangle v1="0" v2="1" v3="2"/></triangles></mesh></object>
+</resources></model>"#;
+
+    let settings_xml = br#"<config>
+<object id="5">
+  <part id="1"><metadata key="extruder" value="1"/></part>
+  <part id="2"><metadata key="extruder" value="2"/></part>
+</object>
+</config>"#;
+
+    let zip_bytes = build_zip(&[
+        ("3D/3dmodel.model", 8, root_xml),
+        ("3D/Objects/object_1.model", 8, part_xml),
+        ("Metadata/model_settings.config", 0, settings_xml),
+    ]);
+    assert!(ThreeMfParser::is_3mf(&zip_bytes, "dual.3mf"));
+    let mesh = ThreeMfParser::parse_bytes(&zip_bytes, "dual.3mf").unwrap();
+    assert_eq!(mesh.triangle_count(), 2);
+    assert_eq!(mesh.distinct_tools(), vec![0, 1]);
+    // First component shifted (+10, +5, 0) via component * item transform composition.
+    assert!((mesh.triangles[0].v0.x - 10.0).abs() < 1.0e-9);
+    assert!((mesh.triangles[0].v0.y - 5.0).abs() < 1.0e-9);
+    // Second component has no component transform, shifted (0, +5, +1).
+    assert!((mesh.triangles[1].v0.x - 0.0).abs() < 1.0e-9);
+    assert!((mesh.triangles[1].v0.y - 5.0).abs() < 1.0e-9);
+    assert!((mesh.triangles[1].v0.z - 1.0).abs() < 1.0e-9);
 }

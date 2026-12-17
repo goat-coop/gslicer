@@ -11,6 +11,7 @@ pub mod settings;
 pub mod slicer;
 pub mod stl;
 pub mod support;
+pub mod threemf;
 pub mod viewport;
 
 pub use calibration::CalibrationPattern;
@@ -31,6 +32,7 @@ pub use settings::{
 pub use slicer::{MoveKind, Polyline2D, Segment2D, SliceJob, SliceLayer, Slicer, ToolpathSegment};
 pub use stl::{StlError, StlParser};
 pub use support::SupportPlan;
+pub use threemf::ThreeMfParser;
 
 use std::collections::BTreeMap;
 use std::slice;
@@ -269,7 +271,11 @@ impl WasmRuntime {
     }
 
     pub fn load_stl(&mut self, stl_bytes: &[u8], opts: &MeshLoadOpts) -> Result<MeshStats, String> {
-        let mut mesh = StlParser::parse_bytes(stl_bytes, &opts.name).map_err(|e| e.to_string())?;
+        let mut mesh = if ThreeMfParser::is_3mf(stl_bytes, &opts.name) {
+            ThreeMfParser::parse_bytes(stl_bytes, &opts.name)?
+        } else {
+            StlParser::parse_bytes(stl_bytes, &opts.name).map_err(|e| e.to_string())?
+        };
         mesh.center_on_bed_with_origin(opts.bed_width, opts.bed_depth, opts.center_origin);
         self.base_mesh = Some(mesh.clone());
         self.store_mesh_and_buffers(mesh)

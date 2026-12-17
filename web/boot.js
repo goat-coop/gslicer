@@ -601,9 +601,18 @@ async function loadMicroPythonWasm() {
 }
 
 async function handleModelFile(file) {
+    showToastMsg(`Loading ${file.name}...`, false);
+    await new Promise((r) => requestAnimationFrame(r));
     const ab = await file.arrayBuffer();
     const bytes = new Uint8Array(ab);
-    if (mp) {
+    const low = file.name.toLowerCase();
+    const isNativeFmt = low.endsWith(".stl") || low.endsWith(".3mf");
+    const vals = getAllPluginValues();
+    const multiPlate = Boolean(vals?.model_loader?.multi_plate);
+    const otherImportersEnabled = pluginCache.some(
+        (p) => p.enabled && p.id !== "model_loader" && /\bregister_importer\s*\(/.test(p.code || "")
+    );
+    if (mp && (!isNativeFmt || multiPlate || otherImportersEnabled)) {
         try {
             const g = mp.pyimport("goat");
             if (g._has_importer(file.name)) {
@@ -778,7 +787,8 @@ async function start() {
     wrap.addEventListener("dragleave", (e) => { e.preventDefault(); dragDepth = Math.max(0, dragDepth - 1); if (!dragDepth) drop.classList.add("hidden"); });
     wrap.addEventListener("drop", async (e) => {
         e.preventDefault(); dragDepth = 0; drop.classList.add("hidden");
-        const files = Array.from(e.dataTransfer?.files || []), f = files.find((x) => x.name.toLowerCase().endsWith(".stl")) || files[0];
+        const files = Array.from(e.dataTransfer?.files || []);
+        const f = files.find((x) => /\.(stl|3mf)$/i.test(x.name)) || files[0];
         if (f) await handleModelFile(f);
     });
 

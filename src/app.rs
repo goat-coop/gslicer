@@ -19,8 +19,8 @@ use crate::{MeshLoadOpts, PackageJobRequest, WasmRuntime};
 
 const BG_POLL_INTERVAL_MS: i32 = 10000;
 const WS_RECONNECT_MS: i32 = 2500;
-const WS_BACKPRESSURE_BYTES: u32 = 32_768;
-const UPLOAD_INFLIGHT_MIN_BYTES: u64 = 131_072;
+const WS_BACKPRESSURE_BYTES: u32 = 65_536;
+const UPLOAD_INFLIGHT_MIN_BYTES: u64 = 196_608;
 const UPLOAD_M29_SETTLE_MS: f64 = 500.0;
 const UPLOAD_PROXY_PROGRESS_FALLBACK_MS: f64 = 5_000.0;
 
@@ -219,6 +219,7 @@ pub struct FrontendApp {
     slice_pending_settings: Option<SliceSettings>,
     sliced_layers: usize,
     sliced_settings: Option<SliceSettings>,
+    packaged_key: String,
     proxy_enabled: bool,
     standalone_model_id: String,
     ws_connected: bool,
@@ -263,6 +264,7 @@ impl FrontendApp {
             slice_pending_settings: None,
             sliced_layers: 0,
             sliced_settings: None,
+            packaged_key: String::new(),
             proxy_enabled: true,
             standalone_model_id: "flashforge-adventurer-3-lite".into(),
             ws_connected: false,
@@ -554,16 +556,26 @@ impl FrontendApp {
         }
     }
 
-    /// Parses and displays an uploaded or dropped STL file on the bed.
+    /// Parses and displays an uploaded or dropped STL or 3MF file on the bed.
     pub fn load_stl(&mut self, host: &mut impl FrontendHost, name: &str, bytes: &[u8]) {
         self.reset_pose_inputs(host);
         let opts = self.mesh_load_opts(name, 20.0);
         match self.runtime.load_stl(bytes, &opts) {
             Ok(stats) => {
                 self.upload_loaded_mesh(host, &stats.name, stats.triangle_count, &stats.bounds.min, &stats.bounds.max);
+                self.show_toast(
+                    host,
+                    &format!(
+                        "Loaded {} ({} tris)",
+                        stats.name,
+                        format_with_commas(stats.triangle_count)
+                    ),
+                    false,
+                    2500,
+                );
             }
             Err(err) => {
-                self.show_toast(host, &format!("Failed to load STL: {err}"), true, 3500);
+                self.show_toast(host, &format!("Failed to load model: {err}"), true, 3500);
             }
         }
     }
@@ -647,23 +659,10 @@ impl FrontendApp {
         self.sliced_layers = total;
         self.slice_include_travel = host.dom_get_checked("chk-show-travel");
         self.refresh_toolpath_preview(host);
+        self.packaged_key.clear();
 
-        let profile = self.build_packaging_profile(host);
-        match self.runtime.package_job(PackageJobRequest {
-            profile,
-            settings,
-            filename: self.mesh_name.clone(),
-        }) {
-            Ok(pkg) => {
-                host.dom_set_text("hud-layers", &format!("Layers: {}", pkg.layers));
-                host.dom_set_text(
-                    "hud-filament",
-                    &format!("Filament: {:.1} mm", pkg.filament_mm),
-                );
-                host.dom_set_text(
-                    "hud-time",
-                    &format!("Est. Time: {}", format_duration(pkg.print_time_sec)),
-                );
+        match self.ensure_packaged(host, &settings) {
+            Ok(()) => {
                 self.sync_controls(host);
                 0
             }
@@ -1186,6 +1185,7 @@ impl FrontendApp {
     fn clear_slice_preview(&mut self, host: &mut impl FrontendHost) {
         self.sliced_layers = 0;
         self.sliced_settings = None;
+        self.packaged_key.clear();
         self.runtime.last_package = None;
         self.viewport.set_toolpath_floats(host, &[]);
         host.dom_set_attr("layer-slider", "min", "1");
@@ -1215,6 +1215,7 @@ impl FrontendApp {
         self.slicing = true;
         self.sliced_layers = 0;
         self.sliced_settings = None;
+        self.packaged_key.clear();
         self.runtime.last_package = None;
         self.slice_total_layers = total;
         self.slice_rendered_layers = 0;
@@ -1306,26 +1307,8 @@ impl FrontendApp {
             host.dom_set_disabled("layer-slider", false);
             host.dom_set_text("layer-label", &format!("{rendered} / {rendered}"));
 
-            let profile = self.build_packaging_profile(host);
-            match self.runtime.package_job(PackageJobRequest {
-                profile,
-                settings,
-                filename: self.mesh_name.clone(),
-            }) {
-                Ok(pkg) => {
-                    host.dom_set_text("hud-layers", &format!("Layers: {}", pkg.layers));
-                    host.dom_set_text(
-                        "hud-filament",
-                        &format!("Filament: {:.1} mm", pkg.filament_mm),
-                    );
-                    host.dom_set_text(
-                        "hud-time",
-                        &format!("Est. Time: {}", format_duration(pkg.print_time_sec)),
-                    );
-                }
-                Err(err) => {
-                    self.show_toast(host, &format!("Packaging error: {err}"), true, 3500);
-                }
+            if let Err(err) = self.ensure_packaged(host, &settings) {
+                self.show_toast(host, &format!("Packaging error: {err}"), true, 3500);
             }
             host.goat_notify_sliced(rendered);
         }
@@ -1410,6 +1393,43 @@ impl FrontendApp {
         }
     }
 
+    fn ensure_packaged(
+        &mut self,
+        host: &mut impl FrontendHost,
+        settings: &SliceSettings,
+    ) -> Result<(), String> {
+        let profile = self.build_packaging_profile(host);
+        let key = format!(
+            "{}|{}|{}|{}|{}|{}|{}",
+            self.active_profile_key,
+            self.mesh_name,
+            self.sliced_layers,
+            profile.hotend_temp,
+            profile.second_hotend_temp,
+            profile.bed_temp,
+            serde_json::to_string(settings).unwrap_or_default(),
+        );
+        if self.runtime.last_package.is_some() && self.packaged_key == key {
+            return Ok(());
+        }
+        let pkg = self.runtime.package_job(PackageJobRequest {
+            profile,
+            settings: settings.clone(),
+            filename: self.mesh_name.clone(),
+        })?;
+        self.packaged_key = key;
+        host.dom_set_text("hud-layers", &format!("Layers: {}", pkg.layers));
+        host.dom_set_text(
+            "hud-filament",
+            &format!("Filament: {:.1} mm", pkg.filament_mm),
+        );
+        host.dom_set_text(
+            "hud-time",
+            &format!("Est. Time: {}", format_duration(pkg.print_time_sec)),
+        );
+        Ok(())
+    }
+
     fn download_job(&mut self, host: &mut impl FrontendHost) {
         if self.sliced_layers == 0 {
             self.show_toast(host, "Slice the model first", true, 3500);
@@ -1419,17 +1439,12 @@ impl FrontendApp {
             .sliced_settings
             .clone()
             .unwrap_or_else(|| self.read_slice_settings(host));
-        let profile = self.build_packaging_profile(host);
-        match self.runtime.package_job(PackageJobRequest {
-            profile,
-            settings,
-            filename: self.mesh_name.clone(),
-        }) {
-            Ok(pkg) => {
+        match self.ensure_packaged(host, &settings) {
+            Ok(()) => {
                 if let Some((name, bytes)) = &self.runtime.last_package {
                     host.download_bytes(name, bytes);
                 } else {
-                    host.download_bytes(&pkg.filename, &self.runtime.last_binary);
+                    host.download_bytes("print.gcode", &self.runtime.last_binary);
                 }
             }
             Err(err) => {
@@ -1473,12 +1488,7 @@ impl FrontendApp {
             .sliced_settings
             .clone()
             .unwrap_or_else(|| self.read_slice_settings(host));
-        let profile = self.build_packaging_profile(host);
-        if let Err(err) = self.runtime.package_job(PackageJobRequest {
-            profile,
-            settings,
-            filename: self.mesh_name.clone(),
-        }) {
+        if let Err(err) = self.ensure_packaged(host, &settings) {
             self.show_toast(host, &format!("Upload failed: {err}"), true, 3500);
             return;
         }
@@ -3222,7 +3232,7 @@ mod tests {
         }"#;
         app.on_ws_text(&mut host, snap);
 
-        let payload = vec![b'G'; 200_000];
+        let payload = vec![b'G'; 260_000];
         let total_len = payload.len() as u64;
         app.open_channel_session(
             &mut host,
@@ -3248,7 +3258,7 @@ mod tests {
         app.on_ws_binary(&mut host, &ok(b"Control Success V2.1.\nok\n"));
         app.on_ws_binary(&mut host, &ok(b"ok\n"));
 
-        // Pump without proxy progress: must stop once in-flight >= UPLOAD_INFLIGHT_MIN_BYTES (131,072).
+        // Pump without proxy progress: must stop once in-flight >= UPLOAD_INFLIGHT_MIN_BYTES (196,608).
         for _ in 0..20 {
             host.now += 10.0;
             app.on_timeout(&mut host, TAG_PUMP_UPLOAD);
