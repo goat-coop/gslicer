@@ -1723,15 +1723,15 @@ fn retract_resume_dwell_emits_g4_after_deretract() {
     let no_dwell = GCodeEmitter::emit(&[layer.clone()], &profile, &settings);
     assert!(!no_dwell.contains("G4 "), "Dwells disabled should omit G4");
     assert!(
-        no_dwell.contains("G1 E0.0000 F1500\nG1 X17.300 Y0.000 F300\nG1 Z0.550"),
-        "Expected 2.7 mm wipe-on-retract before Z-hop for default drool_level:\n{no_dwell}"
+        no_dwell.contains("G1 E0.0000 F1500\nG1 X15.450 Y0.000 F300\nG1 Z0.550"),
+        "Expected 4.55 mm wipe-on-retract before Z-hop for default drool_level:\n{no_dwell}"
     );
 
     settings.retract_pause_ms = 200;
     settings.retract_resume_dwell_ms = 250;
     let with_dwell = GCodeEmitter::emit(&[layer], &profile, &settings);
     assert!(
-        with_dwell.contains("G1 E0.0000 F1500\nG4 P200\nG1 X17.300 Y0.000 F300\nG1 Z0.550"),
+        with_dwell.contains("G1 E0.0000 F1500\nG4 P200\nG1 X15.450 Y0.000 F300\nG1 Z0.550"),
         "Expected G4 P200 right after retract:\n{with_dwell}"
     );
     assert!(

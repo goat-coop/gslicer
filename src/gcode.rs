@@ -515,7 +515,7 @@ impl GCodeEmitter {
         // Startup macros can leave the head anywhere, including on an offset bed.
         let mut cur_x = f64::NAN;
         let mut cur_y = f64::NAN;
-        let mut prev_extrude_start: Option<Vec2> = None;
+        let mut prev_extrude_trail: Vec<Vec2> = Vec::new();
         let mut prev_extrude_dir: Option<Vec2>;
         let mut e_residual = 0.0_f64;
         let mut e_since_retract = 0.0_f64;
@@ -662,6 +662,7 @@ impl GCodeEmitter {
             let layer_travel_f = (layer_travel_v * 60.0).round() as i32;
             let mut last_f: Option<i32> = Some(1200);
             prev_extrude_dir = None;
+            prev_extrude_trail.clear();
             let e_per_mm = settings.extrusion_per_mm(layer.height, profile.filament_diameter) * flow;
             let extrude_dist =
                 plan_layer_coasting(&layer.toolpaths, coast_distance, min_retract_travel);
@@ -705,27 +706,50 @@ impl GCodeEmitter {
                         if settings.retract_pause_ms > 0 {
                             let _ = writeln!(out, "G4 P{}", settings.retract_pause_ms);
                         }
-                        if let Some(prev_start) = prev_extrude_start.take() {
-                            let dx = prev_start.x - cur_x;
-                            let dy = prev_start.y - cur_y;
+                        let mut rem_wipe = 2.0 + 3.0 * settings.drool_level.clamp(0.0, 1.0);
+                        let mut wipe_cur = Vec2::new(cur_x, cur_y);
+                        while rem_wipe > 1.0e-4 {
+                            let Some(prev_pt) = prev_extrude_trail.pop() else {
+                                break;
+                            };
+                            let dx = prev_pt.x - wipe_cur.x;
+                            let dy = prev_pt.y - wipe_cur.y;
                             let seg_len = (dx * dx + dy * dy).sqrt();
-                            let max_wipe = 1.0 + 2.0 * settings.drool_level.clamp(0.0, 1.0);
-                            if seg_len >= 0.5 {
-                                let wipe_len = seg_len.min(max_wipe);
-                                let wipe_pt = Vec2::new(
-                                    cur_x + dx * (wipe_len / seg_len),
-                                    cur_y + dy * (wipe_len / seg_len),
-                                );
+                            if seg_len < 1.0e-4 {
+                                continue;
+                            }
+                            if seg_len <= rem_wipe {
                                 emit_travel(
                                     &mut out,
-                                    wipe_pt,
-                                    layer_travel_f.min(3600),
+                                    prev_pt,
+                                    layer_travel_f,
                                     travel_cmd,
                                     is_flashforge,
                                     &mut last_f,
                                 );
+                                wipe_cur = prev_pt;
+                                cur_x = prev_pt.x;
+                                cur_y = prev_pt.y;
+                                rem_wipe -= seg_len;
+                            } else {
+                                let wipe_pt = Vec2::new(
+                                    wipe_cur.x + dx * (rem_wipe / seg_len),
+                                    wipe_cur.y + dy * (rem_wipe / seg_len),
+                                );
+                                emit_travel(
+                                    &mut out,
+                                    wipe_pt,
+                                    layer_travel_f,
+                                    travel_cmd,
+                                    is_flashforge,
+                                    &mut last_f,
+                                );
+                                cur_x = wipe_pt.x;
+                                cur_y = wipe_pt.y;
+                                break;
                             }
                         }
+                        prev_extrude_trail.clear();
                         if z_hop > 0.0 && !z_hopped {
                             let _ = writeln!(out, "{travel_cmd} Z{:.3} F1200", layer.z + z_hop);
                             last_f = Some(1200);
@@ -736,6 +760,7 @@ impl GCodeEmitter {
                     cur_x = s.end.x;
                     cur_y = s.end.y;
                     prev_extrude_dir = None;
+                    prev_extrude_trail.clear();
                 } else {
                     let target_tool = s.tool.min(7);
                     if target_tool != active_tool {
@@ -766,7 +791,7 @@ impl GCodeEmitter {
                             tool_retract_amt[out_idx] = park_retract;
                         }
                         e_since_retract = 0.0;
-                        prev_extrude_start = None;
+                        prev_extrude_trail.clear();
                         prev_extrude_dir = None;
 
                         if z_hop > 0.0 && !z_hopped {
@@ -809,6 +834,7 @@ impl GCodeEmitter {
                         cur_x = s.start.x;
                         cur_y = s.start.y;
                         prev_extrude_dir = None;
+                        prev_extrude_trail.clear();
                     }
                     if z_hopped {
                         let _ = writeln!(out, "{travel_cmd} Z{:.3} F1200", layer.z);
@@ -936,7 +962,14 @@ impl GCodeEmitter {
                         }
                         cur_x = s.end.x;
                         cur_y = s.end.y;
-                        prev_extrude_start = Some(s.start);
+                        if prev_extrude_trail.is_empty()
+                            || !prev_extrude_trail.last().is_some_and(|p| p.approx_eq(s.start, 1.0e-4))
+                        {
+                            prev_extrude_trail.push(s.start);
+                        }
+                        if prev_extrude_trail.len() > 16 {
+                            prev_extrude_trail.remove(0);
+                        }
                         prev_extrude_dir = Some(cur_dir);
                     }
                 }
