@@ -709,8 +709,9 @@ impl GCodeEmitter {
                             let dx = prev_start.x - cur_x;
                             let dy = prev_start.y - cur_y;
                             let seg_len = (dx * dx + dy * dy).sqrt();
+                            let max_wipe = 1.0 + 2.0 * settings.drool_level.clamp(0.0, 1.0);
                             if seg_len >= 0.5 {
-                                let wipe_len = seg_len.min(1.5);
+                                let wipe_len = seg_len.min(max_wipe);
                                 let wipe_pt = Vec2::new(
                                     cur_x + dx * (wipe_len / seg_len),
                                     cur_y + dy * (wipe_len / seg_len),

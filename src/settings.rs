@@ -1237,6 +1237,18 @@ impl MaterialPreset {
         ((1.0 - self.drool_level.clamp(0.0, 0.95)) * 20.0).max(2.0)
     }
 
+    /// Returns the recommended coasting distance (mm) derived from `drool_level`.
+    ///
+    /// ```
+    /// use gslicer::MaterialPreset;
+    /// let petg = MaterialPreset::find("petg").unwrap();
+    /// let pla = MaterialPreset::find("pla").unwrap();
+    /// assert!(petg.recommended_coast_mm() > pla.recommended_coast_mm());
+    /// ```
+    pub fn recommended_coast_mm(&self) -> f64 {
+        ((0.4 + 1.4 * self.drool_level.clamp(0.0, 1.0)) * 10.0).round() / 10.0
+    }
+
     /// Applies this preset's temperatures, speeds, Z-hop, retraction, and cooling settings.
     pub fn apply_to(&self, settings: &mut SliceSettings, profile: &mut PrinterProfile) {
         profile.hotend_temp = self.hotend_temp.clamp(0, profile.max_hotend_temp.max(0));
@@ -1250,6 +1262,7 @@ impl MaterialPreset {
         settings.travel_speed = self.travel_speed;
         settings.z_hop = self.z_hop;
         settings.drool_level = self.drool_level;
+        settings.coast_distance = self.recommended_coast_mm();
         settings.retract_length = self.effective_retract_length(profile.default_retract_length);
         settings.flow_multiplier = self.flow_multiplier;
     }

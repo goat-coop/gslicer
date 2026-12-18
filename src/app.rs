@@ -2026,6 +2026,7 @@ impl FrontendApp {
         host.dom_set_value("set-travel-speed", &preset.travel_speed.to_string());
         host.dom_set_value("set-fan-speed", &self.effective_preset_fan(preset).to_string());
         host.dom_set_value("set-z-hop", &preset.z_hop.to_string());
+        host.dom_set_value("set-coast-distance", &format!("{:.1}", preset.recommended_coast_mm()));
         let default_retract = self
             .active_profile
             .as_ref()
@@ -3234,7 +3235,7 @@ mod tests {
         let mix = settings.cmyk_mix.expect("CMYK mix should be populated");
         assert!((mix[0] - 1.0).abs() < 1.0e-6);
         assert!(settings.combing);
-        assert!((settings.coast_distance - 1.0).abs() < 1.0e-6);
+        assert!((settings.coast_distance - 1.6).abs() < 1.0e-6);
         assert!(!settings.fuzzy_skin);
         assert!((settings.fuzzy_skin_thickness - 0.3).abs() < 1.0e-6);
         assert!((settings.fuzzy_skin_point_dist - 0.8).abs() < 1.0e-6);
