@@ -1531,7 +1531,7 @@ impl FlashForgeSession {
                     if lower.contains("cmd m29") && !lower.contains("m23") {
                         continue;
                     }
-                    if reply_indicates_failure(&reply, &self.remote_name) {
+                    if reply_indicates_failure(&reply, &self.remote_name) || m23_reports_zero_size(&reply) {
                         self.phase = SessionPhase::Finished;
                         return DriverAction::Error {
                             message: format!("Printer rejected M23 start print: {}", reply.trim()),
@@ -1612,6 +1612,16 @@ impl FlashForgeSession {
         }
         None
     }
+}
+
+fn m23_reports_zero_size(reply: &str) -> bool {
+    let lower = reply.to_ascii_lowercase();
+    let Some(idx) = lower.find("size:") else {
+        return false;
+    };
+    let rest = lower[idx + 5..].trim_start();
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    !digits.is_empty() && digits.chars().all(|c| c == '0')
 }
 
 fn reply_indicates_failure(reply: &str, remote_name: &str) -> bool {

@@ -341,6 +341,29 @@ fn upload_surfaces_m23_file_open_failed_and_accepts_error_named_file() {
         other => panic!("expected Error for M23 rejection, got {other:?}"),
     }
 
+    // M23 reporting Size: 0 must also fail instead of starting a 0-byte print.
+    let mut zero_s = FlashForgeSession::new(FlashForgeOp::Upload {
+        filename: "3DBenchy.gx".into(),
+        data: b"G28\n".to_vec(),
+        start_after: true,
+    });
+    assert!(matches!(zero_s.poll(), DriverAction::SendBytes { .. })); // ~M601 S1
+    zero_s.feed(b"Control Success V2.1.\nok\n");
+    assert!(matches!(zero_s.poll(), DriverAction::SendBytes { .. })); // ~M28
+    zero_s.feed(b"ok\n");
+    assert!(matches!(zero_s.poll(), DriverAction::SendBytes { .. })); // raw data
+    assert!(matches!(zero_s.poll(), DriverAction::Progress { .. }));
+    assert!(matches!(zero_s.poll(), DriverAction::SendBytes { .. })); // ~M29
+    zero_s.feed(b"ok\n");
+    assert!(matches!(zero_s.poll(), DriverAction::SendBytes { .. })); // ~M23
+    zero_s.feed(b"CMD M23 Received. File opened: 3DBenchy.gx Size: 0 File selected ok\n");
+    match zero_s.poll() {
+        DriverAction::Error { message } => {
+            assert!(message.contains("Size: 0"), "unexpected error: {message}");
+        }
+        other => panic!("expected Error for M23 Size: 0, got {other:?}"),
+    }
+
     // Filenames containing "fail" or "error" must not trigger a false-positive rejection.
     let mut ok_s = FlashForgeSession::new(FlashForgeOp::Upload {
         filename: "fail_test.gx".into(),
