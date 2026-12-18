@@ -1717,14 +1717,14 @@ impl Slicer {
                 AdhesionType::WipeWall => {
                     let wall_dist = settings
                         .skirt_distance
-                        .max(5.0 + 2.0 * settings.drool_level.clamp(0.0, 1.0));
+                        .max(6.0 + 2.0 * settings.drool_level.clamp(0.0, 1.0));
                     if !wipe_wall_loops.is_empty() {
                         wipe_wall_loops.to_vec()
                     } else {
                         Self::generate_skirt(
                             &layer.contours,
                             &layer.supports,
-                            settings.skirt_loops.max(2),
+                            settings.skirt_loops.max(4),
                             wall_dist,
                             settings.extrusion_width,
                         )
@@ -1739,14 +1739,16 @@ impl Slicer {
         } else if settings.adhesion_type == AdhesionType::WipeWall {
             let wall_dist = settings
                 .skirt_distance
-                .max(5.0 + 2.0 * settings.drool_level.clamp(0.0, 1.0));
-            layer.skirt = if let Some(wall) = wipe_wall_loops.last() {
-                vec![wall.clone()]
+                .max(6.0 + 2.0 * settings.drool_level.clamp(0.0, 1.0));
+            let want_loops = if model_index == 1 { 2 } else { 1 };
+            layer.skirt = if !wipe_wall_loops.is_empty() {
+                let start = wipe_wall_loops.len().saturating_sub(want_loops);
+                wipe_wall_loops[start..].to_vec()
             } else {
                 Self::generate_skirt(
                     &layer.contours,
                     &layer.supports,
-                    1,
+                    want_loops as u32,
                     wall_dist,
                     settings.extrusion_width,
                 )
@@ -1961,10 +1963,10 @@ impl SliceJob {
                 job.raw_slices[0] = Some(segs0);
             }
             if let Some(hull) = mesh_shadow_hull(mesh, &support_pts) {
-                let loops = settings.skirt_loops.max(2);
+                let loops = settings.skirt_loops.max(4);
                 let wall_dist = settings
                     .skirt_distance
-                    .max(5.0 + 2.0 * settings.drool_level.clamp(0.0, 1.0));
+                    .max(6.0 + 2.0 * settings.drool_level.clamp(0.0, 1.0));
                 job.wipe_wall_loops = Slicer::generate_skirt(
                     &[hull],
                     &[],

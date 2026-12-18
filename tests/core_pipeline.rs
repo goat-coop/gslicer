@@ -3235,14 +3235,23 @@ fn wipe_wall_extends_skirt_vertically_and_wipes_long_open_air_travels() {
     let layers = Slicer::slice_mesh(&pillars, &settings);
     assert!(layers.len() >= 4);
 
-    // Layer 0 anchors with 2 skirt loops; upper layers extend the innermost loop vertically at the same XY.
-    assert_eq!(layers[0].skirt.len(), 2);
+    // Layer 0 anchors with 4 skirt loops, layer 1 reinforces with 2 loops, and upper layers
+    // extend the innermost loop vertically at the exact same XY.
+    assert_eq!(layers[0].skirt.len(), 4);
+    assert_eq!(layers[1].skirt.len(), 2);
     let wall_ref = layers[0].skirt.last().unwrap();
     for l in &layers[1..] {
-        assert_eq!(l.skirt.len(), 1, "Expected 1 vertical wipe wall loop on layer {}", l.index);
-        assert_eq!(l.skirt[0].points.len(), wall_ref.points.len());
-        assert!((l.skirt[0].points[0].x - wall_ref.points[0].x).abs() < 1.0e-6);
-        assert!((l.skirt[0].points[0].y - wall_ref.points[0].y).abs() < 1.0e-6);
+        let expected_loops = if l.index == 1 { 2 } else { 1 };
+        assert_eq!(
+            l.skirt.len(),
+            expected_loops,
+            "Expected {expected_loops} wipe wall loop(s) on layer {}",
+            l.index
+        );
+        let inner = l.skirt.last().unwrap();
+        assert_eq!(inner.points.len(), wall_ref.points.len());
+        assert!((inner.points[0].x - wall_ref.points[0].x).abs() < 1.0e-6);
+        assert!((inner.points[0].y - wall_ref.points[0].y).abs() < 1.0e-6);
         assert!(l.toolpaths.iter().any(|tp| tp.kind == MoveKind::Skirt));
     }
 
