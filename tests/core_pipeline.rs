@@ -3274,13 +3274,13 @@ fn wipe_wall_extends_skirt_vertically_and_wipes_long_open_air_travels() {
     let layers = Slicer::slice_mesh(&pillars, &settings);
     assert!(layers.len() >= 4);
 
-    // Layer 0 anchors with 4 skirt loops, layer 1 reinforces with 2 loops, and upper layers
-    // extend the innermost loop vertically at the exact same XY.
+    // Layer 0 anchors with 4 skirt loops, layer 1 reinforces with 3 loops, and upper layers
+    // extend the innermost 2 loops vertically as a solid 2-wall structure at the exact same XY.
     assert_eq!(layers[0].skirt.len(), 4);
-    assert_eq!(layers[1].skirt.len(), 2);
+    assert_eq!(layers[1].skirt.len(), 3);
     let wall_ref = layers[0].skirt.last().unwrap();
     for l in &layers[1..] {
-        let expected_loops = if l.index == 1 { 2 } else { 1 };
+        let expected_loops = if l.index == 1 { 3 } else { 2 };
         assert_eq!(
             l.skirt.len(),
             expected_loops,
@@ -3304,6 +3304,98 @@ fn wipe_wall_extends_skirt_vertically_and_wipes_long_open_air_travels() {
     assert!(
         wiped_around_wall,
         "Expected long island-to-island travel to route around the wipe wall"
+    );
+}
+
+#[test]
+fn dual_extruder_wipe_wall_wipes_both_active_and_inactive_tools_with_coasting() {
+    use gslicer::drivers::FlashForge;
+
+    // Tool 0 spans z=0..4mm (layers 0-3); Tool 1 only starts at z=2mm (layers 2-3),
+    // so Tool 1 is inactive on layers 0-1 while still needed later.
+    let mut hull = StlParser::build_unit_cube(8.0);
+    // Flatten hull vertically to 4mm tall (z in 0..4).
+    for tri in &mut hull.triangles {
+        tri.v0.z *= 0.5;
+        tri.v1.z *= 0.5;
+        tri.v2.z *= 0.5;
+    }
+
+    let mut roof = StlParser::build_unit_cube(6.0);
+    for tri in &mut roof.triangles {
+        tri.v0.z = tri.v0.z * (2.0 / 6.0) + 2.0;
+        tri.v1.z = tri.v1.z * (2.0 / 6.0) + 2.0;
+        tri.v2.z = tri.v2.z * (2.0 / 6.0) + 2.0;
+    }
+
+    let mut dual = Mesh::new("dual_wipe_wall");
+    for tri in hull.triangles {
+        dual.add_triangle_with_tool(tri, 0);
+    }
+    for tri in roof.triangles {
+        dual.add_triangle_with_tool(tri, 1);
+    }
+    assert_eq!(dual.distinct_tools(), vec![0, 1]);
+
+    let mut settings = SliceSettings::default();
+    settings.layer_height = 1.0;
+    settings.first_layer_height = 1.0;
+    settings.adhesion_type = AdhesionType::WipeWall;
+    settings.coast_distance = 4.4;
+    settings.purge_line = false;
+    settings.retract_length = 2.0;
+    settings.retract_min_extrusion = 0.0;
+
+    let layers = Slicer::slice_mesh(&dual, &settings);
+    assert_eq!(layers.len(), 4);
+
+    // Layer 1 (Tool 1 inactive, still needed on layers 2-3): 3 loops total (2 for Tool 0, 1 outer for Tool 1).
+    let l1 = &layers[1];
+    assert_eq!(l1.skirt.len(), 3, "Expected 3 wipe-wall loops on layer 1");
+    let l1_skirt_tools: Vec<u8> = l1
+        .toolpaths
+        .iter()
+        .filter(|s| s.kind == MoveKind::Skirt)
+        .map(|s| s.tool)
+        .collect();
+    assert!(l1_skirt_tools.contains(&0), "Tool 0 must print wipe wall on layer 1");
+    assert!(l1_skirt_tools.contains(&1), "Inactive Tool 1 must wipe on outer loop on layer 1");
+
+    // Layer 2 (both Tool 0 and Tool 1 active): 2 solid wipe-wall loops (1 each).
+    let l2 = &layers[2];
+    assert_eq!(l2.skirt.len(), 2, "Expected 2 wipe-wall loops on layer 2");
+    let l2_skirt_tools: Vec<u8> = l2
+        .toolpaths
+        .iter()
+        .filter(|s| s.kind == MoveKind::Skirt)
+        .map(|s| s.tool)
+        .collect();
+    assert!(l2_skirt_tools.contains(&0), "Tool 0 must print wipe wall on layer 2");
+    assert!(l2_skirt_tools.contains(&1), "Tool 1 must print wipe wall on layer 2");
+
+    // Emit FlashForge Dreamer G-code and confirm un-extruded coast moves occur after retract on both tools.
+    let profile = FlashForge::dreamer_profile("dreamer", "Dreamer", "192.168.4.25", 8899);
+    let gcode = GCodeEmitter::emit(&layers, &profile, &settings);
+    let l2_body = gcode
+        .split(";LAYER:2")
+        .nth(1)
+        .unwrap()
+        .split(";LAYER:3")
+        .next()
+        .unwrap();
+    let mut saw_retract_then_unextruded_move = 0usize;
+    let lines: Vec<&str> = l2_body.lines().collect();
+    for w in lines.windows(2) {
+        let is_retract = w[0].starts_with("G1 E0.0000 ") || w[0].starts_with("G1 E");
+        let is_retract_only = is_retract && !w[0].contains('X') && !w[0].contains('Y');
+        let next_is_coast = w[1].starts_with("G1 X") && !w[1].contains(" E");
+        if is_retract_only && next_is_coast {
+            saw_retract_then_unextruded_move += 1;
+        }
+    }
+    assert!(
+        saw_retract_then_unextruded_move >= 2,
+        "Expected post-retract coast-loop moves for both tools on layer 2:\n{l2_body}"
     );
 }
 
