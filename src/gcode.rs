@@ -400,12 +400,16 @@ impl GCodeEmitter {
         let mut initial_tool: Option<u8> = None;
         let mut max_abs_x = 0.0_f64;
         let mut max_abs_y = 0.0_f64;
+        let mut print_min_y = f64::INFINITY;
+        let mut print_max_y = f64::NEG_INFINITY;
         let mut max_z = 0.0_f64;
         for layer in layers {
             max_z = max_z.max(layer.z);
             for s in &layer.toolpaths {
                 max_abs_x = max_abs_x.max(s.start.x.abs()).max(s.end.x.abs());
                 max_abs_y = max_abs_y.max(s.start.y.abs()).max(s.end.y.abs());
+                print_min_y = print_min_y.min(s.start.y).min(s.end.y);
+                print_max_y = print_max_y.max(s.start.y).max(s.end.y);
                 if s.kind != MoveKind::Travel {
                     if initial_tool.is_none() {
                         initial_tool = Some(s.tool.min(7));
@@ -417,6 +421,21 @@ impl GCodeEmitter {
                     }
                 }
             }
+        }
+        let (bed_min_x, bed_max_x, bed_min_y, bed_max_y) = if profile.uses_center_origin() {
+            (
+                -profile.bed_width * 0.5 + 4.0,
+                profile.bed_width * 0.5 - 4.0,
+                -profile.bed_depth * 0.5 + 4.0,
+                profile.bed_depth * 0.5 - 4.0,
+            )
+        } else {
+            (4.0, profile.bed_width - 4.0, 4.0, profile.bed_depth - 4.0)
+        };
+        if used_t0 && used_t1 && print_min_y <= print_max_y {
+            let front_y = (print_min_y - 12.0).max(bed_min_y);
+            let back_y = (print_max_y + 12.0).min(bed_max_y);
+            max_abs_y = max_abs_y.max(front_y.abs()).max(back_y.abs());
         }
         if let Some(pts) = purge_pts {
             for p in pts {
@@ -796,12 +815,31 @@ impl GCodeEmitter {
                         e_residual = 0.0;
                         active_tool = target_tool;
                         retracted = tool_retracted[active_tool as usize];
-                        // Move over the incoming tool's start point (wipe wall) before waiting to reheat
-                        // so any heat-up ooze lands off the model.
-                        if !Vec2::new(cur_x, cur_y).approx_eq(s.start, 1.0e-4) {
-                            emit_travel(&mut out, s.start, layer_travel_f, travel_cmd, is_flashforge, &mut last_f);
-                            cur_x = s.start.x;
-                            cur_y = s.start.y;
+                        // Park beyond the wipe wall in Y before waiting to reheat so neither side-by-side
+                        // nozzle hovers over the model during the switch; any drool wipes across the wall on return.
+                        let park_pt = if print_min_y <= print_max_y {
+                            let front_y = (print_min_y - 12.0).max(bed_min_y);
+                            let back_y = (print_max_y + 12.0).min(bed_max_y);
+                            let front_clear = print_min_y - front_y;
+                            let back_clear = back_y - print_max_y;
+                            let mid_y = 0.5 * (print_min_y + print_max_y);
+                            let park_y = if s.start.y <= mid_y && front_clear >= 4.0 {
+                                front_y
+                            } else if back_clear >= 4.0 {
+                                back_y
+                            } else if front_clear >= back_clear {
+                                front_y
+                            } else {
+                                back_y
+                            };
+                            Vec2::new(s.start.x.clamp(bed_min_x, bed_max_x), park_y)
+                        } else {
+                            s.start
+                        };
+                        if !Vec2::new(cur_x, cur_y).approx_eq(park_pt, 1.0e-4) {
+                            emit_travel(&mut out, park_pt, layer_travel_f, travel_cmd, is_flashforge, &mut last_f);
+                            cur_x = park_pt.x;
+                            cur_y = park_pt.y;
                             prev_extrude_dir = None;
                             prev_extrude_trail.clear();
                         }

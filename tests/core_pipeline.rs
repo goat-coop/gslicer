@@ -3376,8 +3376,8 @@ fn dual_extruder_wipe_wall_wipes_both_active_and_inactive_tools_with_coasting() 
 
     // Emit FlashForge Dreamer G-code at 240C PET-G:
     // - Start G-code heats T0 to 240C (M6 T0) and holds T1 at 200C standby (no M6 T1).
-    // - On layer 2 tool switch, T0 cools to 200C, carriage travels to T1's wipe wall
-    //   BEFORE reheating T1 to 240C (M6 T1), and both tools coast after retract.
+    // - On layer 2 tool switch, T0 cools to 200C, carriage parks beyond the wipe wall in Y
+    //   BEFORE reheating T1 to 240C (M6 T1), then travels onto T1's wipe wall; both tools coast after retract.
     let mut profile = FlashForge::dreamer_profile("dreamer", "Dreamer", "192.168.4.25", 8899);
     profile.hotend_temp = 240;
     profile.second_hotend_temp = 240;
@@ -3399,12 +3399,40 @@ fn dual_extruder_wipe_wall_wipes_both_active_and_inactive_tools_with_coasting() 
     let switch_idx = l2_body.find("M108 T1").expect("Expected tool switch to T1");
     let heat_idx = l2_body.find("M104 S240 T1").expect("Expected T1 reheat to 240C");
     let wait_idx = l2_body.find("M6 T1").expect("Expected M6 T1 wait");
-    let travel_between = &l2_body[switch_idx..heat_idx];
-    assert!(
-        travel_between.lines().any(|l| l.starts_with("G1 X") && l.contains(" Y") && !l.contains(" E")),
-        "Must travel to T1's wipe wall before waiting to reheat:\n{l2_body}"
-    );
     assert!(heat_idx < wait_idx);
+
+    let (wall_min_y, wall_max_y) = l2
+        .skirt
+        .iter()
+        .flat_map(|p| p.points.iter())
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| {
+            (lo.min(p.y), hi.max(p.y))
+        });
+    let parse_y = |line: &str| -> Option<f64> {
+        line.split_whitespace()
+            .find(|t| t.starts_with('Y'))
+            .and_then(|t| t[1..].parse::<f64>().ok())
+    };
+    let travel_between = &l2_body[switch_idx..heat_idx];
+    let parked_outside_wall = travel_between.lines().any(|l| {
+        l.starts_with("G1 X")
+            && !l.contains(" E")
+            && parse_y(l).is_some_and(|y| y < wall_min_y - 4.0 || y > wall_max_y + 4.0)
+    });
+    assert!(
+        parked_outside_wall,
+        "Must park beyond wipe wall Y [{wall_min_y:.2}, {wall_max_y:.2}] before waiting to reheat:\n{l2_body}"
+    );
+    let after_wait = &l2_body[wait_idx..];
+    let returns_to_wall = after_wait.lines().any(|l| {
+        l.starts_with("G1 X")
+            && !l.contains(" E")
+            && parse_y(l).is_some_and(|y| y >= wall_min_y - 0.1 && y <= wall_max_y + 0.1)
+    });
+    assert!(
+        returns_to_wall,
+        "Must travel from park back onto wipe wall after M6 T1:\n{l2_body}"
+    );
 
     let mut saw_retract_then_unextruded_move = 0usize;
     let lines: Vec<&str> = l2_body.lines().collect();
