@@ -331,7 +331,9 @@ impl GCodeEmitter {
     /// ff.dialect = "flashforge-gx".into();
     /// ff.start_gcode = "M118 X{bound_x} Y{bound_y} Z{bound_z} T0\nM104 S{hotend_temp} T0\n".into();
     /// ff.end_gcode = "M104 S0 T0\n".into();
-    /// let ff_gcode = GCodeEmitter::emit(&[layer], &ff, &settings);
+    /// let mut ff_settings = settings.clone();
+    /// ff_settings.z_hop = 0.35;
+    /// let ff_gcode = GCodeEmitter::emit(&[layer], &ff, &ff_settings);
     /// assert!(!ff_gcode.contains("G0 "));
     /// assert!(ff_gcode.contains("G1 Z0.200 F1200"));
     /// assert!(ff_gcode.contains("G1 Z0.550 F1200"));
@@ -728,8 +730,6 @@ impl GCodeEmitter {
                                     &mut last_f,
                                 );
                                 wipe_cur = prev_pt;
-                                cur_x = prev_pt.x;
-                                cur_y = prev_pt.y;
                                 rem_wipe -= seg_len;
                             } else {
                                 let wipe_pt = Vec2::new(
@@ -744,8 +744,6 @@ impl GCodeEmitter {
                                     is_flashforge,
                                     &mut last_f,
                                 );
-                                cur_x = wipe_pt.x;
-                                cur_y = wipe_pt.y;
                                 break;
                             }
                         }

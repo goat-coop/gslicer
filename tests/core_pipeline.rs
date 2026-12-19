@@ -753,6 +753,9 @@ fn bowden_retraction_standalone_zhop_exhaust_and_brim() {
     MaterialPreset::find("petg")
         .unwrap()
         .apply_to(&mut settings, &mut profile);
+    assert_eq!(settings.z_hop, 0.0);
+    // Explicitly opt back into Z-hop to verify standalone Z-lift emission.
+    settings.z_hop = 0.35;
     assert!((settings.retract_length - 2.0).abs() < 1.0e-9);
     assert!((settings.retract_speed - 45.0).abs() < 1.0e-9);
     assert!((settings.flow_multiplier - 1.0).abs() < 1.0e-9);
@@ -1715,6 +1718,7 @@ fn retract_resume_dwell_emits_g4_after_deretract() {
 
     let mut settings = SliceSettings::default();
     settings.purge_line = false;
+    settings.z_hop = 0.35;
     settings.retract_length = 2.0;
     settings.retract_speed = 25.0;
     settings.retract_pause_ms = 0;
@@ -3316,4 +3320,53 @@ fn sharp_infill_reversals_slow_down_feedrate() {
         gcode.contains("F1680") || gcode.contains("F1600") || gcode.contains("F1320") || !gcode.contains("F2400"),
         "Expected corner deceleration below F2400 in:\n{gcode}"
     );
+}
+
+#[test]
+fn high_drool_materials_disable_z_hop_by_default() {
+    use gslicer::ToolpathSegment;
+
+    let petg = MaterialPreset::find("petg").unwrap();
+    let tpu = MaterialPreset::find("tpu").unwrap();
+    let pla = MaterialPreset::find("pla").unwrap();
+    assert!(petg.drool_level >= 0.70);
+    assert!(tpu.drool_level >= 0.70);
+    assert!(pla.drool_level < 0.70);
+
+    let mut profile = PrinterProfile::default();
+    let mut settings = SliceSettings::default();
+    settings.purge_line = false;
+    settings.retract_length = 2.0;
+
+    let mut layer = SliceLayer::new(0, 0.2, 0.2);
+    layer.toolpaths.push(ToolpathSegment::new(
+        Vec2::new(0.0, 0.0),
+        Vec2::new(20.0, 0.0),
+        MoveKind::Perimeter,
+    ));
+    layer.toolpaths.push(ToolpathSegment::new(
+        Vec2::new(20.0, 0.0),
+        Vec2::new(35.0, 0.0),
+        MoveKind::Travel,
+    ));
+    layer.toolpaths.push(ToolpathSegment::new(
+        Vec2::new(35.0, 0.0),
+        Vec2::new(50.0, 0.0),
+        MoveKind::Perimeter,
+    ));
+
+    petg.apply_to(&mut settings, &mut profile);
+    assert_eq!(settings.z_hop, 0.0);
+    let petg_gcode = GCodeEmitter::emit(&[layer.clone()], &profile, &settings);
+    assert!(!petg_gcode.contains("Z0.550"), "PET-G should not emit Z-hop lifts:\n{petg_gcode}");
+
+    tpu.apply_to(&mut settings, &mut profile);
+    assert_eq!(settings.z_hop, 0.0);
+    let tpu_gcode = GCodeEmitter::emit(&[layer.clone()], &profile, &settings);
+    assert!(!tpu_gcode.contains("Z0.400"), "TPU should not emit Z-hop lifts:\n{tpu_gcode}");
+
+    pla.apply_to(&mut settings, &mut profile);
+    assert!((settings.z_hop - 0.2).abs() < 1.0e-9);
+    let pla_gcode = GCodeEmitter::emit(&[layer], &profile, &settings);
+    assert!(pla_gcode.contains("Z0.400"), "PLA should retain Z-hop lift:\n{pla_gcode}");
 }

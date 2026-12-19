@@ -552,7 +552,7 @@ impl PrinterProfile {
 /// assert!((s.retract_min_extrusion - 0.25).abs() < 1.0e-9);
 /// assert!((s.coast_distance - 1.0).abs() < 1.0e-9);
 /// assert!(s.combing);
-/// assert!((s.z_hop - 0.35).abs() < 1.0e-9);
+/// assert_eq!(s.z_hop, 0.0);
 /// assert_eq!(s.exhaust_fan_speed, 0);
 /// assert_eq!(s.fan_speed_percent, 50);
 /// assert_eq!(s.fan_disable_layers, 4);
@@ -712,7 +712,7 @@ impl Default for SliceSettings {
             retract_min_travel: 1.5,
             retract_min_extrusion: 0.25,
             coast_distance: 1.0,
-            z_hop: 0.35,
+            z_hop: 0.0,
             combing: true,
             drool_level: default_drool_level(),
             fuzzy_skin: false,
@@ -1065,7 +1065,7 @@ impl SliceSettings {
 /// assert_eq!(petg.first_layer_speed, 5.0);
 /// assert_eq!(petg.travel_speed, 120.0);
 /// assert!((petg.flow_multiplier - 1.0).abs() < 1.0e-9);
-/// assert!((petg.z_hop - 0.35).abs() < 1.0e-9);
+/// assert_eq!(petg.z_hop, 0.0);
 ///
 /// let mut settings = SliceSettings::default();
 /// let mut profile = PrinterProfile::default();
@@ -1076,6 +1076,7 @@ impl SliceSettings {
 /// assert_eq!(settings.print_speed, 22.0);
 /// assert_eq!(settings.retract_length, 0.4);
 /// assert_eq!(settings.fan_disable_layers, 4);
+/// assert_eq!(settings.z_hop, 0.0);
 /// assert!((settings.flow_multiplier - 1.0).abs() < 1.0e-9);
 ///
 /// // Short Bowden / PTFE-lined profiles (2.0 mm default retract) and binary-fan cooling adapt automatically.
@@ -1122,7 +1123,7 @@ const BUILTIN_MATERIALS: &[MaterialPreset] = &[
         outer_perimeter_speed: 22.0,
         first_layer_speed: 5.0,
         travel_speed: 120.0,
-        z_hop: 0.35,
+        z_hop: 0.0,
         retract_length: 0.8,
         retract_scale: 1.0,
         flow_multiplier: 1.0,
@@ -1156,7 +1157,7 @@ const BUILTIN_MATERIALS: &[MaterialPreset] = &[
         outer_perimeter_speed: 18.0,
         first_layer_speed: 5.0,
         travel_speed: 70.0,
-        z_hop: 0.2,
+        z_hop: 0.0,
         retract_length: 0.4,
         retract_scale: 0.5,
         flow_multiplier: 1.0,
@@ -1250,6 +1251,9 @@ impl MaterialPreset {
     }
 
     /// Applies this preset's temperatures, speeds, Z-hop, retraction, and cooling settings.
+    ///
+    /// High-drool filaments (`drool_level >= 0.70`, such as TPU and PET-G) force `z_hop` to `0.0`
+    /// because vertical lifts pull ooze spikes at perimeter edges.
     pub fn apply_to(&self, settings: &mut SliceSettings, profile: &mut PrinterProfile) {
         profile.hotend_temp = self.hotend_temp.clamp(0, profile.max_hotend_temp.max(0));
         profile.bed_temp = self.bed_temp.clamp(0, profile.max_bed_temp.max(0));
@@ -1260,7 +1264,7 @@ impl MaterialPreset {
         settings.outer_perimeter_speed = self.outer_perimeter_speed;
         settings.first_layer_speed = self.first_layer_speed;
         settings.travel_speed = self.travel_speed;
-        settings.z_hop = self.z_hop;
+        settings.z_hop = if self.drool_level >= 0.70 { 0.0 } else { self.z_hop };
         settings.drool_level = self.drool_level;
         settings.coast_distance = self.recommended_coast_mm();
         settings.retract_length = self.effective_retract_length(profile.default_retract_length);

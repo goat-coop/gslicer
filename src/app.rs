@@ -2442,7 +2442,7 @@ impl FrontendApp {
             as i64)
             .clamp(0, 100) as u32;
         let adhesion_type = AdhesionType::from_str_lossy(&host.dom_get_value("set-adhesion"));
-        let z_hop = parse_f64(&host.dom_get_value("set-z-hop"), 0.35).clamp(0.0, 5.0);
+        let z_hop = parse_f64(&host.dom_get_value("set-z-hop"), 0.0).clamp(0.0, 5.0);
         let support_type = SupportType::from_str_lossy(&host.dom_get_value("set-support-type"));
         let support_placement =
             SupportPlacement::from_str_lossy(&host.dom_get_value("set-support-placement"));
@@ -2736,7 +2736,7 @@ mod tests {
         assert_eq!(host.values.get("set-travel-speed").map(String::as_str), Some("120"));
         assert_eq!(host.values.get("set-fan-speed").map(String::as_str), Some("0"));
         assert_eq!(host.values.get("set-first-layer-speed").map(String::as_str), Some("5"));
-        assert_eq!(host.values.get("set-z-hop").map(String::as_str), Some("0.35"));
+        assert_eq!(host.values.get("set-z-hop").map(String::as_str), Some("0"));
         assert_eq!(host.values.get("set-flow").map(String::as_str), Some("100"));
 
         app.on_click(&mut host, "btn-demo-cube");
@@ -2795,7 +2795,7 @@ mod tests {
         assert!(!gx_text.contains("E-"));
         assert!(body.matches("G92 E0").count() >= 39);
         assert!(body.contains("F900 E"));
-        assert!(gx_text.contains("G1 Z0.850 F1200"));
+        assert!(!gx_text.contains("G1 Z0.850 F1200"));
         for line in gx_text.lines().filter(|l| l.starts_with("G1 ") && l.contains(" Z")) {
             assert!(!line.contains(" X") && !line.contains(" Y"), "Z-hop must stay standalone: {line}");
         }
