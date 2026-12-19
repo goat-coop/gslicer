@@ -1727,16 +1727,20 @@ fn retract_resume_dwell_emits_g4_after_deretract() {
     let no_dwell = GCodeEmitter::emit(&[layer.clone()], &profile, &settings);
     assert!(!no_dwell.contains("G4 "), "Dwells disabled should omit G4");
     assert!(
-        no_dwell.contains("G1 E0.0000 F1500\nG1 X19.000 Y0.000 F300\nG1 Z0.550"),
-        "Expected 1.0 mm coast-loop move before Z-hop for default coast_distance:\n{no_dwell}"
+        no_dwell.contains("G1 E0.0000 F1500\nG1 X19."),
+        "Expected circular edge-wrap move after retract:\n{no_dwell}"
+    );
+    assert!(
+        no_dwell.contains("\nG1 Z0.550"),
+        "Expected Z-hop after edge-wrap:\n{no_dwell}"
     );
 
     settings.retract_pause_ms = 200;
     settings.retract_resume_dwell_ms = 250;
     let with_dwell = GCodeEmitter::emit(&[layer], &profile, &settings);
     assert!(
-        with_dwell.contains("G1 E0.0000 F1500\nG4 P200\nG1 X19.000 Y0.000 F300\nG1 Z0.550"),
-        "Expected G4 P200 right after retract:\n{with_dwell}"
+        with_dwell.contains("G1 E0.0000 F1500\nG4 P200\nG1 X19."),
+        "Expected G4 P200 right after retract before edge-wrap:\n{with_dwell}"
     );
     assert!(
         with_dwell.contains("G1 E2.0000 F1500\nG92 E0\nG4 P250\nG1 X50.000"),
@@ -2776,57 +2780,64 @@ fn coasting_loops_along_current_line_without_withholding_extrusion() {
         gcode.contains("G1 X26.200 Y0.000 E"),
         "Expected full extrusion to X26.200:\n{gcode}"
     );
-    // Long travel with retract emits un-extruded coast-loop travel back along X9.400 -> X9.000.
-    assert!(
-        gcode.contains("G0 X9.400 Y0.000 F300\nG0 X9.000 Y0.000\n"),
-        "Expected coast-loop travel back along X9.400 -> X9.000:\n{gcode}"
-    );
-    // Layer end also emits a 1.0 mm coast-loop move back to X25.200.
-    assert!(
-        gcode.contains("G0 X25.200 Y0.000\n"),
-        "Expected layer-end coast-loop move to X25.200:\n{gcode}"
-    );
+    // Long travel with retract emits tight circular edge-wrap moves staying within <= 1.05 mm
+    // of (10.0, 0.0) and never poking past x = 10.0 into the gap.
+    let parse_xy = |line: &str| -> Option<(f64, f64)> {
+        let x = line.split_whitespace().find(|t| t.starts_with('X'))?[1..].parse::<f64>().ok()?;
+        let y = line.split_whitespace().find(|t| t.starts_with('Y'))?[1..].parse::<f64>().ok()?;
+        Some((x, y))
+    };
+    let collect_wrap = |gc: &str| -> (Vec<(f64, f64)>, f64) {
+        let mut pts = Vec::new();
+        let mut dist = 0.0;
+        let mut in_wrap = false;
+        let mut prev = (10.0_f64, 0.0_f64);
+        for line in gc.lines() {
+            if line.starts_with("G1 E-0.80000") {
+                in_wrap = true;
+                prev = (10.0, 0.0);
+                continue;
+            }
+            if !in_wrap {
+                continue;
+            }
+            if line.starts_with("G0 X20.000 Y0.000") || line.starts_with("G1 E") {
+                break;
+            }
+            if line.starts_with("G0 ") {
+                if let Some(pt) = parse_xy(line) {
+                    dist += (pt.0 - prev.0).hypot(pt.1 - prev.1);
+                    pts.push(pt);
+                    prev = pt;
+                }
+            }
+        }
+        (pts, dist)
+    };
+    let (wrap_pts, wrap_dist) = collect_wrap(&gcode);
+    assert!(wrap_pts.len() >= 2, "Expected circular edge-wrap moves after retract:\n{gcode}");
+    assert!((wrap_dist - 1.0).abs() < 0.02, "Expected ~1.0 mm wrap distance, got {wrap_dist}:\n{gcode}");
+    for &(x, y) in &wrap_pts {
+        assert!(x <= 10.001, "Edge wrap must not poke past X10 into the gap: ({x}, {y})");
+        assert!((x - 10.0).hypot(y) <= 1.05, "Edge wrap must stay within 1.05 mm of edge: ({x}, {y})");
+    }
 
-    // Disabling coast_distance emits no coast-loop moves.
+    // Multi-lap wrap with coast_distance = 10.0 mm stays on the same tight r=0.5 mm orbit.
+    settings.coast_distance = 10.0;
+    let wrap10 = GCodeEmitter::emit(&[layer.clone()], &profile, &settings);
+    let (wrap10_pts, wrap10_dist) = collect_wrap(&wrap10);
+    assert!(wrap10_pts.len() >= 16, "Expected multi-lap octagon wrap for 10 mm:\n{wrap10}");
+    assert!((wrap10_dist - 10.0).abs() < 0.05, "Expected ~10.0 mm wrap distance, got {wrap10_dist}:\n{wrap10}");
+    for &(x, y) in &wrap10_pts {
+        assert!(x <= 10.001, "Multi-lap edge wrap must not poke past X10: ({x}, {y})");
+        assert!((x - 10.0).hypot(y) <= 1.05, "Multi-lap edge wrap must stay within 1.05 mm of edge: ({x}, {y})");
+    }
+
+    // Disabling coast_distance emits no edge-wrap moves.
     settings.coast_distance = 0.0;
     let no_coast = GCodeEmitter::emit(&[layer], &profile, &settings);
-    assert!(!no_coast.contains("G0 X9.400 Y0.000"));
-    assert!(!no_coast.contains("G0 X25.200 Y0.000"));
-
-    // Closed loop shorter than coast_distance: 2x2mm square (8mm perimeter), coast_distance = 12mm (1.5 laps).
-    let mut sq = SliceLayer::new(0, 0.2, 0.2);
-    sq.toolpaths.push(ToolpathSegment::new(Vec2::new(0.0, 0.0), Vec2::new(2.0, 0.0), MoveKind::OuterPerimeter));
-    sq.toolpaths.push(ToolpathSegment::new(Vec2::new(2.0, 0.0), Vec2::new(2.0, 2.0), MoveKind::OuterPerimeter));
-    sq.toolpaths.push(ToolpathSegment::new(Vec2::new(2.0, 2.0), Vec2::new(0.0, 2.0), MoveKind::OuterPerimeter));
-    sq.toolpaths.push(ToolpathSegment::new(Vec2::new(0.0, 2.0), Vec2::new(0.0, 0.0), MoveKind::OuterPerimeter));
-    sq.toolpaths.push(ToolpathSegment::new(Vec2::new(0.0, 0.0), Vec2::new(15.0, 0.0), MoveKind::Travel));
-    sq.toolpaths.push(ToolpathSegment::new(Vec2::new(15.0, 0.0), Vec2::new(17.0, 0.0), MoveKind::Perimeter));
-
-    settings.coast_distance = 12.0;
-    let sq_gcode = GCodeEmitter::emit(&[sq], &profile, &settings);
-    // After retract at (0,0), wrapping backward 12mm = 1 full lap (8mm) + 4mm:
-    // (0,2) -> (2,2) -> (2,0) -> (0,0) -> (0,2) -> (2,2).
-    assert!(
-        sq_gcode.contains(
-            "G0 X0.000 Y2.000 F300\nG0 X2.000 Y2.000\nG0 X2.000 Y0.000\nG0 X0.000 Y0.000\nG0 X0.000 Y2.000\nG0 X2.000 Y2.000\n"
-        ),
-        "Expected 1.5-lap closed-loop coast wrap with zero E:\n{sq_gcode}"
-    );
-
-    // Open run shorter than coast_distance: 2mm segment with coast_distance = 5.0mm ping-pongs along the line.
-    let mut open = SliceLayer::new(0, 0.2, 0.2);
-    open.toolpaths.push(ToolpathSegment::new(Vec2::new(10.0, 0.0), Vec2::new(12.0, 0.0), MoveKind::Perimeter));
-    open.toolpaths.push(ToolpathSegment::new(Vec2::new(12.0, 0.0), Vec2::new(25.0, 0.0), MoveKind::Travel));
-    open.toolpaths.push(ToolpathSegment::new(Vec2::new(25.0, 0.0), Vec2::new(27.0, 0.0), MoveKind::Perimeter));
-
-    settings.coast_distance = 5.0;
-    settings.retract_min_extrusion = 0.0;
-    let open_gcode = GCodeEmitter::emit(&[open], &profile, &settings);
-    // Ping-pong backward from X12 -> X10 (2mm) -> X12 (4mm) -> X11 (5mm).
-    assert!(
-        open_gcode.contains("G0 X10.000 Y0.000 F300\nG0 X12.000 Y0.000\nG0 X11.000 Y0.000\n"),
-        "Expected open-run ping-pong coast moves along X10..X12:\n{open_gcode}"
-    );
+    let (no_wrap_pts, _) = collect_wrap(&no_coast);
+    assert!(no_wrap_pts.is_empty(), "Expected no edge-wrap moves when disabled:\n{no_coast}");
 }
 
 #[test]
@@ -3274,23 +3285,24 @@ fn wipe_wall_extends_skirt_vertically_and_wipes_long_open_air_travels() {
     let layers = Slicer::slice_mesh(&pillars, &settings);
     assert!(layers.len() >= 4);
 
-    // Layer 0 anchors with 4 skirt loops, layer 1 reinforces with 3 loops, and upper layers
-    // extend the innermost 2 loops vertically as a solid 2-wall structure at the exact same XY.
-    assert_eq!(layers[0].skirt.len(), 4);
-    assert_eq!(layers[1].skirt.len(), 3);
-    let wall_ref = layers[0].skirt.last().unwrap();
+    // Layer 0 anchors with 5 contiguous floor rings (5, 4, 3, 2, 1 outermost-first),
+    // and layers 1+ extend spaced rings 5, 3, and 1 vertically for a rigid 3-wall structure.
+    assert_eq!(layers[0].skirt.len(), 5);
+    let r5 = &layers[0].skirt[0];
+    let r3 = &layers[0].skirt[2];
+    let r1 = &layers[0].skirt[4];
     for l in &layers[1..] {
-        let expected_loops = if l.index == 1 { 3 } else { 2 };
         assert_eq!(
             l.skirt.len(),
-            expected_loops,
-            "Expected {expected_loops} wipe wall loop(s) on layer {}",
+            3,
+            "Expected 3 spaced wipe wall loops (1, 3, 5) on layer {}",
             l.index
         );
-        let inner = l.skirt.last().unwrap();
-        assert_eq!(inner.points.len(), wall_ref.points.len());
-        assert!((inner.points[0].x - wall_ref.points[0].x).abs() < 1.0e-6);
-        assert!((inner.points[0].y - wall_ref.points[0].y).abs() < 1.0e-6);
+        for (actual, expected) in [(&l.skirt[0], r5), (&l.skirt[1], r3), (&l.skirt[2], r1)] {
+            assert_eq!(actual.points.len(), expected.points.len());
+            assert!((actual.points[0].x - expected.points[0].x).abs() < 1.0e-6);
+            assert!((actual.points[0].y - expected.points[0].y).abs() < 1.0e-6);
+        }
         assert!(l.toolpaths.iter().any(|tp| tp.kind == MoveKind::Skirt));
     }
 
@@ -3362,9 +3374,9 @@ fn dual_extruder_wipe_wall_wipes_both_active_and_inactive_tools_with_coasting() 
     assert!(l1_skirt_tools.contains(&0), "Tool 0 must print wipe wall on layer 1");
     assert!(!l1_skirt_tools.contains(&1), "Cooled standby Tool 1 must stay asleep on layer 1");
 
-    // Layer 2 (both Tool 0 and Tool 1 active): 2 solid wipe-wall loops (1 each).
+    // Layer 2 (both Tool 0 and Tool 1 active): 3 spaced wipe-wall loops (5, 3, 1).
     let l2 = &layers[2];
-    assert_eq!(l2.skirt.len(), 2, "Expected 2 wipe-wall loops on layer 2");
+    assert_eq!(l2.skirt.len(), 3, "Expected 3 spaced wipe-wall loops on layer 2");
     let l2_skirt_tools: Vec<u8> = l2
         .toolpaths
         .iter()
@@ -3460,6 +3472,35 @@ fn dual_extruder_wipe_wall_wipes_both_active_and_inactive_tools_with_coasting() 
         .collect();
     assert!(hot_l1_tools.contains(&0));
     assert!(hot_l1_tools.contains(&1), "Hot-idle Tool 1 must wipe on outer loop when standby drop is 0");
+}
+
+#[test]
+fn alternating_layer_direction_reverses_perimeter_traversal() {
+    let cube = StlParser::build_unit_cube(10.0);
+    let mut settings = SliceSettings::default();
+    settings.layer_height = 1.0;
+    settings.first_layer_height = 1.0;
+    settings.perimeters = 1;
+    settings.adhesion_type = AdhesionType::None;
+    let layers = Slicer::slice_mesh(&cube, &settings);
+    assert!(layers.len() >= 2);
+
+    let signed_winding = |layer: &SliceLayer| -> f64 {
+        layer
+            .toolpaths
+            .iter()
+            .filter(|s| s.kind == MoveKind::OuterPerimeter)
+            .map(|s| s.start.x * s.end.y - s.end.x * s.start.y)
+            .sum()
+    };
+    let w0 = signed_winding(&layers[0]);
+    let w1 = signed_winding(&layers[1]);
+    assert!(w0.abs() > 1.0, "Expected non-zero outer perimeter winding on layer 0");
+    assert!(w1.abs() > 1.0, "Expected non-zero outer perimeter winding on layer 1");
+    assert!(
+        w0 * w1 < 0.0,
+        "Expected opposite outer perimeter traversal directions between layer 0 ({w0}) and layer 1 ({w1})"
+    );
 }
 
 #[test]

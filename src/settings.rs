@@ -633,7 +633,7 @@ pub struct SliceSettings {
     pub retract_resume_dwell_ms: u32,
     pub retract_min_travel: f64,
     pub retract_min_extrusion: f64,
-    /// Extra un-extruded loop movement (mm) along the current continuous line after retract to deposit residual stringing into the print.
+    /// Edge Wrap distance (mm): tight circular orbits around the hot edge after retract to wind up residual stringing before crossing a gap.
     #[serde(default = "default_coast_distance")]
     pub coast_distance: f64,
     pub z_hop: f64,

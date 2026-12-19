@@ -1724,7 +1724,7 @@ impl Slicer {
                         Self::generate_skirt(
                             &layer.contours,
                             &layer.supports,
-                            settings.skirt_loops.max(4),
+                            settings.skirt_loops.max(5),
                             wall_dist,
                             settings.extrusion_width,
                         )
@@ -1740,18 +1740,17 @@ impl Slicer {
             let wall_dist = settings
                 .skirt_distance
                 .max(6.0 + 2.0 * settings.drool_level.clamp(0.0, 1.0));
-            let want_loops = if model_index == 1 { 3 } else { 2 };
             layer.skirt = if !wipe_wall_loops.is_empty() {
-                let start = wipe_wall_loops.len().saturating_sub(want_loops);
-                wipe_wall_loops[start..].to_vec()
+                select_wipe_wall_rings(wipe_wall_loops, model_index)
             } else {
-                Self::generate_skirt(
+                let all = Self::generate_skirt(
                     &layer.contours,
                     &layer.supports,
-                    want_loops as u32,
+                    settings.skirt_loops.max(5),
                     wall_dist,
                     settings.extrusion_width,
-                )
+                );
+                select_wipe_wall_rings(&all, model_index)
             };
         }
 
@@ -1963,7 +1962,7 @@ impl SliceJob {
                 job.raw_slices[0] = Some(segs0);
             }
             if let Some(hull) = mesh_shadow_hull(mesh, &support_pts) {
-                let loops = settings.skirt_loops.max(4);
+                let loops = settings.skirt_loops.max(5);
                 let wall_dist = settings
                     .skirt_distance
                     .max(6.0 + 2.0 * settings.drool_level.clamp(0.0, 1.0));
@@ -2203,18 +2202,10 @@ impl SliceJob {
 
             let use_split_wipe_wall = self.settings.adhesion_type == AdhesionType::WipeWall
                 && self.wipe_wall_loops.len() >= 2;
-            let layer_wall: &[Polyline2D] = if use_split_wipe_wall {
-                let want_loops = if model_idx == 0 {
-                    self.wipe_wall_loops.len()
-                } else if model_idx == 1 {
-                    3.min(self.wipe_wall_loops.len())
-                } else {
-                    2.min(self.wipe_wall_loops.len())
-                };
-                let start = self.wipe_wall_loops.len().saturating_sub(want_loops);
-                &self.wipe_wall_loops[start..]
+            let layer_wall: Vec<Polyline2D> = if use_split_wipe_wall {
+                select_wipe_wall_rings(&self.wipe_wall_loops, model_idx)
             } else {
-                &[]
+                Vec::new()
             };
             let inactive_wipe_tool: Option<u8> = if use_split_wipe_wall
                 && active_slices.len() == 1
@@ -2284,7 +2275,7 @@ impl SliceJob {
                     } else if inactive_wipe_tool.is_some() {
                         &layer_wall[1..]
                     } else {
-                        layer_wall
+                        &layer_wall[..]
                     }
                 } else {
                     &self.wipe_wall_loops
@@ -3819,11 +3810,26 @@ fn offset_convex_ccw_rounded(hull: &Polyline2D, radius: f64) -> Option<Polyline2
     })
 }
 
+fn select_wipe_wall_rings(loops: &[Polyline2D], model_index: usize) -> Vec<Polyline2D> {
+    if model_index == 0 || loops.len() < 5 {
+        return loops.to_vec();
+    }
+    // `generate_skirt` orders rings outermost-first: [5, 4, 3, 2, 1].
+    // Keep rings 5, 3, and 1 vertically for a wide, spaced 3-wall structure.
+    let base = loops.len() - 5;
+    vec![
+        loops[base].clone(),
+        loops[base + 2].clone(),
+        loops[base + 4].clone(),
+    ]
+}
+
 fn append_polylines_nearest(
     toolpaths: &mut Vec<ToolpathSegment>,
     polys: &[&Polyline2D],
     kind: MoveKind,
     tool: u8,
+    reverse_dir: bool,
     cur_pos: &mut Option<Vec2>,
 ) {
     if polys.is_empty() {
@@ -3853,6 +3859,8 @@ fn append_polylines_nearest(
                 }
             }
             best_i
+        } else if reverse_dir {
+            used.iter().rposition(|&u| !u)
         } else {
             used.iter().position(|&u| !u)
         };
@@ -3860,7 +3868,7 @@ fn append_polylines_nearest(
             break;
         };
         used[idx] = true;
-        append_polyline(toolpaths, polys[idx], kind, tool, cur_pos);
+        append_polyline_dir(toolpaths, polys[idx], kind, tool, reverse_dir, cur_pos);
     }
 }
 
@@ -4074,8 +4082,9 @@ fn append_model_layer_moves(
     fuzzy_skin: Option<(f64, f64)>,
     cur_pos: &mut Option<Vec2>,
 ) {
+    let reverse_dir = layer.index % 2 == 1;
     for poly in &layer.skirt {
-        append_polyline(&mut layer.toolpaths, poly, MoveKind::Skirt, model_tool, cur_pos);
+        append_polyline_dir(&mut layer.toolpaths, poly, MoveKind::Skirt, model_tool, reverse_dir, cur_pos);
     }
     let inner_perims: Vec<&Polyline2D> = layer
         .perimeters
@@ -4108,6 +4117,7 @@ fn append_model_layer_moves(
             &inner_perims,
             MoveKind::Perimeter,
             model_tool,
+            reverse_dir,
             cur_pos,
         );
     } else {
@@ -4171,6 +4181,8 @@ fn append_model_layer_moves(
                     }
                 }
                 best_oi
+            } else if reverse_dir {
+                used.iter().rposition(|&u| !u)
             } else {
                 used.iter().position(|&u| !u)
             };
@@ -4183,13 +4195,15 @@ fn append_model_layer_moves(
                 &island_inners[oi],
                 MoveKind::Perimeter,
                 model_tool,
+                reverse_dir,
                 cur_pos,
             );
-            append_polyline(
+            append_polyline_dir(
                 &mut layer.toolpaths,
                 &outer_perims_owned[oi],
                 MoveKind::OuterPerimeter,
                 model_tool,
+                reverse_dir,
                 cur_pos,
             );
         }
@@ -4629,6 +4643,17 @@ fn append_polyline(
     tool: u8,
     cur_pos: &mut Option<Vec2>,
 ) {
+    append_polyline_dir(toolpaths, poly, kind, tool, false, cur_pos);
+}
+
+fn append_polyline_dir(
+    toolpaths: &mut Vec<ToolpathSegment>,
+    poly: &Polyline2D,
+    kind: MoveKind,
+    tool: u8,
+    reverse_dir: bool,
+    cur_pos: &mut Option<Vec2>,
+) {
     let n = poly.points.len();
     if n < 2 {
         return;
@@ -4652,7 +4677,12 @@ fn append_polyline(
         }
         let mut prev = p0;
         for step in 1..=n {
-            let next = poly.points[(start_idx + step) % n];
+            let next_idx = if reverse_dir {
+                (start_idx + n - (step % n)) % n
+            } else {
+                (start_idx + step) % n
+            };
+            let next = poly.points[next_idx];
             toolpaths.push(ToolpathSegment::new(prev, next, kind).with_tool(tool));
             prev = next;
         }

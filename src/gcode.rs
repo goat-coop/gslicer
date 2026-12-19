@@ -292,7 +292,7 @@ impl GCodeEmitter {
     /// // Verify exact model filament accounting, FlashPrint-style G92 E0 resets, wipe-on-retract, optional G4 pauses, flow scaling, and non-negative M82 E.
     /// settings.purge_line = false;
     /// let coast_gcode = GCodeEmitter::emit(&[layer.clone()], &profile, &settings);
-    /// assert!(coast_gcode.contains("G0 X19.000 Y10.000"));
+    /// assert!(coast_gcode.contains("G1 E0.00000 F2700\nG0 X19."));
     /// settings.coast_distance = 0.0;
     /// let no_purge = GCodeEmitter::emit(&[layer.clone()], &profile, &settings);
     /// assert!(!no_purge.contains(";PURGE_LINE"));
@@ -729,6 +729,7 @@ impl GCodeEmitter {
                             &mut out,
                             &prev_extrude_trail,
                             coast_distance,
+                            layer.index % 2 == 0,
                             layer_travel_f,
                             travel_cmd,
                             is_flashforge,
@@ -780,6 +781,7 @@ impl GCodeEmitter {
                             &mut out,
                             &prev_extrude_trail,
                             coast_distance,
+                            layer.index % 2 == 0,
                             layer_travel_f,
                             travel_cmd,
                             is_flashforge,
@@ -977,6 +979,7 @@ impl GCodeEmitter {
                     &mut out,
                     &prev_extrude_trail,
                     coast_distance,
+                    layer.index % 2 == 0,
                     layer_travel_f,
                     travel_cmd,
                     is_flashforge,
@@ -1379,16 +1382,17 @@ fn emit_cmyk_mix(
     }
 }
 
-/// Emits extra un-extruded movement totaling up to `coast_distance` mm along the current
-/// continuous extruded polyline (`trail`) after retract, so residual ooze deposits onto the
-/// structure instead of stringing across open-air gaps.
+/// Emits tight circular **Edge Wrap** moves totaling `coast_distance` mm around the hot edge
+/// at the end of `trail` after retract, winding residual stringing onto the structure instead of
+/// dragging it across open-air gaps.
 ///
-/// Closed loops wrap backward around the perimeter edges as many times as needed; open paths
-/// ping-pong back and forth along the line without leaving the structure.
+/// The `r = 0.5 mm` 8-sided orbit is centered `0.5 mm` back along the incoming tangent so it passes
+/// directly through the hot edge point without poking out into the gap.
 fn emit_coast_loop(
     out: &mut String,
     trail: &[Vec2],
     coast_distance: f64,
+    ccw: bool,
     travel_f: i32,
     travel_cmd: &str,
     is_flashforge: bool,
@@ -1397,80 +1401,49 @@ fn emit_coast_loop(
     if coast_distance <= 1.0e-6 || trail.len() < 2 {
         return None;
     }
-    let total_len: f64 = trail.windows(2).map(|w| w[0].distance_to(w[1])).sum();
-    if total_len <= 1.0e-4 {
-        return None;
-    }
+    let p = *trail.last().unwrap();
+    let prev = trail
+        .iter()
+        .rev()
+        .skip(1)
+        .copied()
+        .find(|q| p.distance_to(*q) > 1.0e-4)?;
+    let d = p.distance_to(prev);
+    let tx = (p.x - prev.x) / d;
+    let ty = (p.y - prev.y) / d;
 
-    let is_closed = trail.len() >= 3 && trail[0].approx_eq(*trail.last().unwrap(), 1.0e-3);
+    const R: f64 = 0.5;
+    const SIDES: usize = 8;
+    let cx = p.x - tx * R;
+    let cy = p.y - ty * R;
+    let base_angle = ty.atan2(tx);
+    let step_angle = (2.0 * std::f64::consts::PI / SIDES as f64) * if ccw { 1.0 } else { -1.0 };
+
     let mut rem = coast_distance;
-    let mut cur: Vec2;
+    let mut cur = p;
     let mut final_pt: Option<Vec2> = None;
-
-    if is_closed {
-        let m = trail.len() - 1;
-        let mut idx = 0usize;
-        cur = trail[0];
-        for _ in 0..512 {
-            if rem <= 1.0e-4 {
-                break;
-            }
-            let next_idx = (idx + m - 1) % m;
-            let next_pt = trail[next_idx];
-            let seg_len = cur.distance_to(next_pt);
-            if seg_len < 1.0e-4 {
-                idx = next_idx;
-                cur = next_pt;
-                continue;
-            }
-            if seg_len <= rem {
-                emit_travel(out, next_pt, travel_f, travel_cmd, is_flashforge, last_f);
-                cur = next_pt;
-                final_pt = Some(next_pt);
-                idx = next_idx;
-                rem -= seg_len;
-            } else {
-                let t = rem / seg_len;
-                let pt = Vec2::new(cur.x + (next_pt.x - cur.x) * t, cur.y + (next_pt.y - cur.y) * t);
-                emit_travel(out, pt, travel_f, travel_cmd, is_flashforge, last_f);
-                final_pt = Some(pt);
-                break;
-            }
+    for step in 1..=256usize {
+        if rem <= 1.0e-4 {
+            break;
         }
-    } else {
-        let mut idx = trail.len() - 1;
-        let mut dir: isize = -1;
-        cur = trail[idx];
-        for _ in 0..512 {
-            if rem <= 1.0e-4 {
-                break;
-            }
-            if idx == 0 {
-                dir = 1;
-            } else if idx == trail.len() - 1 {
-                dir = -1;
-            }
-            let next_idx = (idx as isize + dir) as usize;
-            let next_pt = trail[next_idx];
-            let seg_len = cur.distance_to(next_pt);
-            if seg_len < 1.0e-4 {
-                idx = next_idx;
-                cur = next_pt;
-                continue;
-            }
-            if seg_len <= rem {
-                emit_travel(out, next_pt, travel_f, travel_cmd, is_flashforge, last_f);
-                cur = next_pt;
-                final_pt = Some(next_pt);
-                idx = next_idx;
-                rem -= seg_len;
-            } else {
-                let t = rem / seg_len;
-                let pt = Vec2::new(cur.x + (next_pt.x - cur.x) * t, cur.y + (next_pt.y - cur.y) * t);
-                emit_travel(out, pt, travel_f, travel_cmd, is_flashforge, last_f);
-                final_pt = Some(pt);
-                break;
-            }
+        let a = base_angle + step_angle * (step as f64);
+        let next_pt = Vec2::new(cx + R * a.cos(), cy + R * a.sin());
+        let seg_len = cur.distance_to(next_pt);
+        if seg_len < 1.0e-4 {
+            cur = next_pt;
+            continue;
+        }
+        if seg_len <= rem {
+            emit_travel(out, next_pt, travel_f, travel_cmd, is_flashforge, last_f);
+            cur = next_pt;
+            final_pt = Some(next_pt);
+            rem -= seg_len;
+        } else {
+            let t = rem / seg_len;
+            let pt = Vec2::new(cur.x + (next_pt.x - cur.x) * t, cur.y + (next_pt.y - cur.y) * t);
+            emit_travel(out, pt, travel_f, travel_cmd, is_flashforge, last_f);
+            final_pt = Some(pt);
+            break;
         }
     }
     final_pt
