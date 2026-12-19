@@ -292,7 +292,7 @@ impl GCodeEmitter {
     /// // Verify exact model filament accounting, FlashPrint-style G92 E0 resets, wipe-on-retract, optional G4 pauses, flow scaling, and non-negative M82 E.
     /// settings.purge_line = false;
     /// let coast_gcode = GCodeEmitter::emit(&[layer.clone()], &profile, &settings);
-    /// assert!(coast_gcode.contains("G1 X20.000 Y10.000\n"));
+    /// assert!(coast_gcode.contains("G0 X19.000 Y10.000"));
     /// settings.coast_distance = 0.0;
     /// let no_purge = GCodeEmitter::emit(&[layer.clone()], &profile, &settings);
     /// assert!(!no_purge.contains(";PURGE_LINE"));
@@ -666,8 +666,6 @@ impl GCodeEmitter {
             prev_extrude_dir = None;
             prev_extrude_trail.clear();
             let e_per_mm = settings.extrusion_per_mm(layer.height, profile.filament_diameter) * flow;
-            let extrude_dist =
-                plan_layer_coasting(&layer.toolpaths, coast_distance, min_retract_travel);
 
             for (tp_idx, s) in layer.toolpaths.iter().enumerate() {
                 if s.kind == MoveKind::Travel {
@@ -708,45 +706,15 @@ impl GCodeEmitter {
                         if settings.retract_pause_ms > 0 {
                             let _ = writeln!(out, "G4 P{}", settings.retract_pause_ms);
                         }
-                        let mut rem_wipe = 2.0 + 3.0 * settings.drool_level.clamp(0.0, 1.0);
-                        let mut wipe_cur = Vec2::new(cur_x, cur_y);
-                        while rem_wipe > 1.0e-4 {
-                            let Some(prev_pt) = prev_extrude_trail.pop() else {
-                                break;
-                            };
-                            let dx = prev_pt.x - wipe_cur.x;
-                            let dy = prev_pt.y - wipe_cur.y;
-                            let seg_len = (dx * dx + dy * dy).sqrt();
-                            if seg_len < 1.0e-4 {
-                                continue;
-                            }
-                            if seg_len <= rem_wipe {
-                                emit_travel(
-                                    &mut out,
-                                    prev_pt,
-                                    layer_travel_f,
-                                    travel_cmd,
-                                    is_flashforge,
-                                    &mut last_f,
-                                );
-                                wipe_cur = prev_pt;
-                                rem_wipe -= seg_len;
-                            } else {
-                                let wipe_pt = Vec2::new(
-                                    wipe_cur.x + dx * (rem_wipe / seg_len),
-                                    wipe_cur.y + dy * (rem_wipe / seg_len),
-                                );
-                                emit_travel(
-                                    &mut out,
-                                    wipe_pt,
-                                    layer_travel_f,
-                                    travel_cmd,
-                                    is_flashforge,
-                                    &mut last_f,
-                                );
-                                break;
-                            }
-                        }
+                        emit_coast_loop(
+                            &mut out,
+                            &prev_extrude_trail,
+                            coast_distance,
+                            layer_travel_f,
+                            travel_cmd,
+                            is_flashforge,
+                            &mut last_f,
+                        );
                         prev_extrude_trail.clear();
                         if z_hop > 0.0 && !z_hopped {
                             let _ = writeln!(out, "{travel_cmd} Z{:.3} F1200", layer.z + z_hop);
@@ -789,6 +757,18 @@ impl GCodeEmitter {
                             tool_retract_amt[out_idx] = park_retract;
                         }
                         e_since_retract = 0.0;
+                        if let Some(pt) = emit_coast_loop(
+                            &mut out,
+                            &prev_extrude_trail,
+                            coast_distance,
+                            layer_travel_f,
+                            travel_cmd,
+                            is_flashforge,
+                            &mut last_f,
+                        ) {
+                            cur_x = pt.x;
+                            cur_y = pt.y;
+                        }
                         prev_extrude_trail.clear();
                         prev_extrude_dir = None;
 
@@ -918,59 +898,47 @@ impl GCodeEmitter {
                                 .round()
                                 .max((min_cool_v * 60.0).round()) as i32
                         };
-                        let ext_d = extrude_dist[tp_idx];
-                        if ext_d >= seg_len - 1.0e-6 {
-                            emit_extrude_move(
-                                &mut out,
-                                s.start,
-                                s.end,
-                                e_per_mm,
-                                seg_f,
-                                profile.relative_extrusion,
-                                is_flashforge,
-                                min_e_step,
-                                &mut e_pos,
-                                &mut e_residual,
-                                &mut e_since_retract,
-                                &mut last_f,
-                            );
-                        } else if ext_d <= 1.0e-6 {
-                            emit_travel(&mut out, s.end, seg_f, "G1", is_flashforge, &mut last_f);
-                        } else {
-                            let t = ext_d / seg_len;
-                            let split_pt = Vec2::new(
-                                s.start.x + (s.end.x - s.start.x) * t,
-                                s.start.y + (s.end.y - s.start.y) * t,
-                            );
-                            emit_extrude_move(
-                                &mut out,
-                                s.start,
-                                split_pt,
-                                e_per_mm,
-                                seg_f,
-                                profile.relative_extrusion,
-                                is_flashforge,
-                                min_e_step,
-                                &mut e_pos,
-                                &mut e_residual,
-                                &mut e_since_retract,
-                                &mut last_f,
-                            );
-                            emit_travel(&mut out, s.end, seg_f, "G1", is_flashforge, &mut last_f);
-                        }
+                        emit_extrude_move(
+                            &mut out,
+                            s.start,
+                            s.end,
+                            e_per_mm,
+                            seg_f,
+                            profile.relative_extrusion,
+                            is_flashforge,
+                            min_e_step,
+                            &mut e_pos,
+                            &mut e_residual,
+                            &mut e_since_retract,
+                            &mut last_f,
+                        );
                         cur_x = s.end.x;
                         cur_y = s.end.y;
                         if prev_extrude_trail.is_empty()
                             || !prev_extrude_trail.last().is_some_and(|p| p.approx_eq(s.start, 1.0e-4))
                         {
+                            prev_extrude_trail.clear();
                             prev_extrude_trail.push(s.start);
                         }
-                        if prev_extrude_trail.len() > 16 {
-                            prev_extrude_trail.remove(0);
-                        }
+                        prev_extrude_trail.push(s.end);
                         prev_extrude_dir = Some(cur_dir);
                     }
                 }
+            }
+            if !prev_extrude_trail.is_empty() && coast_distance > 0.0 {
+                if let Some(pt) = emit_coast_loop(
+                    &mut out,
+                    &prev_extrude_trail,
+                    coast_distance,
+                    layer_travel_f,
+                    travel_cmd,
+                    is_flashforge,
+                    &mut last_f,
+                ) {
+                    cur_x = pt.x;
+                    cur_y = pt.y;
+                }
+                prev_extrude_trail.clear();
             }
         }
 
@@ -1364,81 +1332,101 @@ fn emit_cmyk_mix(
     }
 }
 
-/// Computes the extruded length for each toolpath segment in a layer, trimming `coast_distance`
-/// off the end of contiguous extrusion runs that precede a travel (`>= min_retract_travel`),
-/// tool change, or layer boundary.
-fn plan_layer_coasting(
-    toolpaths: &[crate::ToolpathSegment],
+/// Emits extra un-extruded movement totaling up to `coast_distance` mm along the current
+/// continuous extruded polyline (`trail`) after retract, so residual ooze deposits onto the
+/// structure instead of stringing across open-air gaps.
+///
+/// Closed loops wrap backward around the perimeter edges as many times as needed; open paths
+/// ping-pong back and forth along the line without leaving the structure.
+fn emit_coast_loop(
+    out: &mut String,
+    trail: &[Vec2],
     coast_distance: f64,
-    min_retract_travel: f64,
-) -> Vec<f64> {
-    let mut extrude_dist: Vec<f64> = toolpaths
-        .iter()
-        .map(|s| s.start.distance_to(s.end))
-        .collect();
-    if coast_distance <= 1.0e-6 || toolpaths.is_empty() {
-        return extrude_dist;
+    travel_f: i32,
+    travel_cmd: &str,
+    is_flashforge: bool,
+    last_f: &mut Option<i32>,
+) -> Option<Vec2> {
+    if coast_distance <= 1.0e-6 || trail.len() < 2 {
+        return None;
+    }
+    let total_len: f64 = trail.windows(2).map(|w| w[0].distance_to(w[1])).sum();
+    if total_len <= 1.0e-4 {
+        return None;
     }
 
-    let mut i = 0;
-    while i < toolpaths.len() {
-        if toolpaths[i].kind == MoveKind::Travel {
-            i += 1;
-            continue;
-        }
-        let run_start = i;
-        let run_tool = toolpaths[i].tool.min(7);
-        let mut run_len = extrude_dist[i];
-        let mut end_pt = toolpaths[i].end;
-        let mut j = i + 1;
-        while j < toolpaths.len() {
-            let next = &toolpaths[j];
-            if next.kind == MoveKind::Travel
-                || next.tool.min(7) != run_tool
-                || !end_pt.approx_eq(next.start, 1.0e-4)
-            {
+    let is_closed = trail.len() >= 3 && trail[0].approx_eq(*trail.last().unwrap(), 1.0e-3);
+    let mut rem = coast_distance;
+    let mut cur: Vec2;
+    let mut final_pt: Option<Vec2> = None;
+
+    if is_closed {
+        let m = trail.len() - 1;
+        let mut idx = 0usize;
+        cur = trail[0];
+        for _ in 0..512 {
+            if rem <= 1.0e-4 {
                 break;
             }
-            run_len += extrude_dist[j];
-            end_pt = next.end;
-            j += 1;
-        }
-
-        let should_coast = if j == toolpaths.len() {
-            true
-        } else if toolpaths[j].kind == MoveKind::Travel {
-            let mut d = 0.0;
-            let mut k = j;
-            while k < toolpaths.len() && toolpaths[k].kind == MoveKind::Travel {
-                d += extrude_dist[k];
-                k += 1;
+            let next_idx = (idx + m - 1) % m;
+            let next_pt = trail[next_idx];
+            let seg_len = cur.distance_to(next_pt);
+            if seg_len < 1.0e-4 {
+                idx = next_idx;
+                cur = next_pt;
+                continue;
             }
-            k == toolpaths.len() || d >= min_retract_travel
-        } else if toolpaths[j].tool.min(7) != run_tool {
-            true
-        } else {
-            end_pt.distance_to(toolpaths[j].start) >= min_retract_travel
-        };
-
-        if should_coast && run_len > coast_distance {
-            let mut rem = coast_distance;
-            for idx in (run_start..j).rev() {
-                let seg_len = extrude_dist[idx];
-                if seg_len <= rem {
-                    extrude_dist[idx] = 0.0;
-                    rem -= seg_len;
-                    if rem <= 1.0e-6 {
-                        break;
-                    }
-                } else {
-                    extrude_dist[idx] = seg_len - rem;
-                    break;
-                }
+            if seg_len <= rem {
+                emit_travel(out, next_pt, travel_f, travel_cmd, is_flashforge, last_f);
+                cur = next_pt;
+                final_pt = Some(next_pt);
+                idx = next_idx;
+                rem -= seg_len;
+            } else {
+                let t = rem / seg_len;
+                let pt = Vec2::new(cur.x + (next_pt.x - cur.x) * t, cur.y + (next_pt.y - cur.y) * t);
+                emit_travel(out, pt, travel_f, travel_cmd, is_flashforge, last_f);
+                final_pt = Some(pt);
+                break;
             }
         }
-        i = j;
+    } else {
+        let mut idx = trail.len() - 1;
+        let mut dir: isize = -1;
+        cur = trail[idx];
+        for _ in 0..512 {
+            if rem <= 1.0e-4 {
+                break;
+            }
+            if idx == 0 {
+                dir = 1;
+            } else if idx == trail.len() - 1 {
+                dir = -1;
+            }
+            let next_idx = (idx as isize + dir) as usize;
+            let next_pt = trail[next_idx];
+            let seg_len = cur.distance_to(next_pt);
+            if seg_len < 1.0e-4 {
+                idx = next_idx;
+                cur = next_pt;
+                continue;
+            }
+            if seg_len <= rem {
+                emit_travel(out, next_pt, travel_f, travel_cmd, is_flashforge, last_f);
+                cur = next_pt;
+                final_pt = Some(next_pt);
+                idx = next_idx;
+                rem -= seg_len;
+            } else {
+                let t = rem / seg_len;
+                let pt = Vec2::new(cur.x + (next_pt.x - cur.x) * t, cur.y + (next_pt.y - cur.y) * t);
+                emit_travel(out, pt, travel_f, travel_cmd, is_flashforge, last_f);
+                final_pt = Some(pt);
+                break;
+            }
+        }
     }
-    extrude_dist
+    final_pt
 }
 
 fn corner_speed_scale(prev_dir: Option<Vec2>, cur_dir: Vec2, next_dir: Option<Vec2>) -> f64 {

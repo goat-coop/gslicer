@@ -633,7 +633,7 @@ pub struct SliceSettings {
     pub retract_resume_dwell_ms: u32,
     pub retract_min_travel: f64,
     pub retract_min_extrusion: f64,
-    /// Distance (mm) before a travel or layer-end boundary where extrusion stops so residual nozzle pressure finishes the line.
+    /// Extra un-extruded loop movement (mm) along the current continuous line after retract to deposit residual stringing into the print.
     #[serde(default = "default_coast_distance")]
     pub coast_distance: f64,
     pub z_hop: f64,
@@ -879,7 +879,7 @@ impl SliceSettings {
             || !self.retract_min_travel.is_finite()
             || !self.coast_distance.is_finite()
             || self.coast_distance < 0.0
-            || self.coast_distance > 10.0
+            || self.coast_distance > 25.0
             || self.retract_min_travel < 0.0
             || !self.retract_min_extrusion.is_finite()
             || self.retract_min_extrusion < 0.0
@@ -1247,7 +1247,7 @@ impl MaterialPreset {
     /// assert!(petg.recommended_coast_mm() > pla.recommended_coast_mm());
     /// ```
     pub fn recommended_coast_mm(&self) -> f64 {
-        ((0.4 + 1.4 * self.drool_level.clamp(0.0, 1.0)) * 10.0).round() / 10.0
+        ((1.0 + 4.0 * self.drool_level.clamp(0.0, 1.0)) * 10.0).round() / 10.0
     }
 
     /// Applies this preset's temperatures, speeds, Z-hop, retraction, and cooling settings.

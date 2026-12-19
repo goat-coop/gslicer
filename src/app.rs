@@ -2516,7 +2516,7 @@ impl FrontendApp {
             retract_resume_dwell_ms: 0,
             retract_min_travel: 1.5,
             retract_min_extrusion: 0.25,
-            coast_distance: parse_f64(&host.dom_get_value("set-coast-distance"), 1.0).clamp(0.0, 5.0),
+            coast_distance: parse_f64(&host.dom_get_value("set-coast-distance"), 1.0).clamp(0.0, 25.0),
             z_hop,
             combing: self.combing_pref,
             drool_level: self.selected_drool_level,
@@ -3194,7 +3194,7 @@ mod tests {
         let mix = settings.cmyk_mix.expect("CMYK mix should be populated");
         assert!((mix[0] - 1.0).abs() < 1.0e-6);
         assert!(settings.combing);
-        assert!((settings.coast_distance - 1.6).abs() < 1.0e-6);
+        assert!((settings.coast_distance - 4.4).abs() < 1.0e-6);
         assert!(!settings.fuzzy_skin);
         assert!((settings.fuzzy_skin_thickness - 0.3).abs() < 1.0e-6);
         assert!((settings.fuzzy_skin_point_dist - 0.8).abs() < 1.0e-6);
