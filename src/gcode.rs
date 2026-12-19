@@ -794,6 +794,17 @@ impl GCodeEmitter {
                             let _ = writeln!(out, "G92 E0");
                         }
                         e_residual = 0.0;
+                        active_tool = target_tool;
+                        retracted = tool_retracted[active_tool as usize];
+                        // Move over the incoming tool's start point (wipe wall) before waiting to reheat
+                        // so any heat-up ooze lands off the model.
+                        if !Vec2::new(cur_x, cur_y).approx_eq(s.start, 1.0e-4) {
+                            emit_travel(&mut out, s.start, layer_travel_f, travel_cmd, is_flashforge, &mut last_f);
+                            cur_x = s.start.x;
+                            cur_y = s.start.y;
+                            prev_extrude_dir = None;
+                            prev_extrude_trail.clear();
+                        }
                         if settings.tool_standby_temp_drop > 0 {
                             let new_tgt = profile.effective_tool_temp(target_tool);
                             let _ = writeln!(out, "M104 S{new_tgt} T{target_tool}");
@@ -803,8 +814,6 @@ impl GCodeEmitter {
                                 let _ = writeln!(out, "M109 S{new_tgt} T{target_tool}");
                             }
                         }
-                        active_tool = target_tool;
-                        retracted = tool_retracted[active_tool as usize];
                     }
 
                     if !Vec2::new(cur_x, cur_y).approx_eq(s.start, 1.0e-4) {

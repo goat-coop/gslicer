@@ -2176,21 +2176,30 @@ impl SliceJob {
             let layer_h = self.layer_heights[model_idx];
             let slice_z = self.slice_zs[model_idx];
             let mut combined = SliceLayer::new(output_idx, print_z, layer_h);
-            let mut active: Vec<usize> = self
+            let mut active_slices: Vec<(usize, Vec<Segment2D>)> = self
                 .tool_bins
                 .iter()
                 .enumerate()
-                .filter_map(|(i, (_, tb))| (!tb[model_idx].is_empty()).then_some(i))
+                .filter_map(|(i, (_, tb))| {
+                    if tb[model_idx].is_empty() {
+                        return None;
+                    }
+                    let segs = slice_bin_segments(&tb[model_idx], slice_z);
+                    (!segs.is_empty()).then_some((i, segs))
+                })
                 .collect();
-            if let Some(pos) = active.iter().position(|&i| self.tool_bins[i].0 == self.prev_tool) {
+            if let Some(pos) = active_slices
+                .iter()
+                .position(|(i, _)| self.tool_bins[*i].0 == self.prev_tool)
+            {
                 if pos != 0 {
-                    active.swap(0, pos);
+                    active_slices.swap(0, pos);
                 }
             }
-            let will_switch = active.len() > 1
-                || active
+            let will_switch = active_slices.len() > 1
+                || active_slices
                     .first()
-                    .is_some_and(|&i| self.tool_bins[i].0 != self.prev_tool);
+                    .is_some_and(|(i, _)| self.tool_bins[*i].0 != self.prev_tool);
 
             let use_split_wipe_wall = self.settings.adhesion_type == AdhesionType::WipeWall
                 && self.wipe_wall_loops.len() >= 2;
@@ -2207,13 +2216,16 @@ impl SliceJob {
             } else {
                 &[]
             };
-            let inactive_wipe_tool: Option<u8> = if use_split_wipe_wall && active.len() == 1 {
+            let inactive_wipe_tool: Option<u8> = if use_split_wipe_wall
+                && active_slices.len() == 1
+                && self.settings.tool_standby_temp_drop == 0
+            {
                 let inactive_needed: Vec<u8> = self
                     .tool_bins
                     .iter()
                     .enumerate()
                     .filter(|(i, (_, tb))| {
-                        !active.contains(i)
+                        !active_slices.iter().any(|(ai, _)| ai == i)
                             && tb[model_idx + 1..].iter().any(|b| !b.is_empty())
                     })
                     .map(|(_, (t, _))| *t)
@@ -2244,8 +2256,8 @@ impl SliceJob {
                 }
             }
 
-            for (ord_idx, &tb_idx) in active.iter().enumerate() {
-                let (part_tool, ref tb) = self.tool_bins[tb_idx];
+            for (ord_idx, (tb_idx, segs)) in active_slices.iter().enumerate() {
+                let (part_tool, ref tb) = self.tool_bins[*tb_idx];
                 let mut part_neighbors: Vec<Vec<Segment2D>> = Vec::new();
                 for &k in &neighbor_indices {
                     part_neighbors.push(slice_bin_segments(&tb[k], self.slice_zs[k]));
@@ -2261,7 +2273,7 @@ impl SliceJob {
                     None
                 };
                 let part_wall: &[Polyline2D] = if use_split_wipe_wall {
-                    if active.len() >= 2 {
+                    if active_slices.len() >= 2 {
                         if ord_idx == 0 {
                             &layer_wall[1..]
                         } else if ord_idx == 1 {
@@ -2279,7 +2291,7 @@ impl SliceJob {
                 };
                 let mut part_layer = Slicer::slice_layer_with_supports(
                     &tb[model_idx],
-                    None,
+                    Some(segs.as_slice()),
                     &part_neighbor_refs,
                     model_idx,
                     output_idx,

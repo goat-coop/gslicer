@@ -741,7 +741,7 @@ impl Default for SliceSettings {
             prime_and_wipe: false,
             prime_tower_size: 15.0,
             tool_change_retract: 6.0,
-            tool_standby_temp_drop: 0,
+            tool_standby_temp_drop: 40,
         }
     }
 }

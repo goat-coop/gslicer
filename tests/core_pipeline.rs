@@ -3314,7 +3314,6 @@ fn dual_extruder_wipe_wall_wipes_both_active_and_inactive_tools_with_coasting() 
     // Tool 0 spans z=0..4mm (layers 0-3); Tool 1 only starts at z=2mm (layers 2-3),
     // so Tool 1 is inactive on layers 0-1 while still needed later.
     let mut hull = StlParser::build_unit_cube(8.0);
-    // Flatten hull vertically to 4mm tall (z in 0..4).
     for tri in &mut hull.triangles {
         tri.v0.z *= 0.5;
         tri.v1.z *= 0.5;
@@ -3338,6 +3337,7 @@ fn dual_extruder_wipe_wall_wipes_both_active_and_inactive_tools_with_coasting() 
     assert_eq!(dual.distinct_tools(), vec![0, 1]);
 
     let mut settings = SliceSettings::default();
+    assert_eq!(settings.tool_standby_temp_drop, 40);
     settings.layer_height = 1.0;
     settings.first_layer_height = 1.0;
     settings.adhesion_type = AdhesionType::WipeWall;
@@ -3346,10 +3346,11 @@ fn dual_extruder_wipe_wall_wipes_both_active_and_inactive_tools_with_coasting() 
     settings.retract_length = 2.0;
     settings.retract_min_extrusion = 0.0;
 
+    // With default standby cooling (40C drop), inactive Tool 1 stays asleep on layer 1
+    // instead of heating up just to wipe, and Tool 0 prints all 3 wipe-wall loops.
     let layers = Slicer::slice_mesh(&dual, &settings);
     assert_eq!(layers.len(), 4);
 
-    // Layer 1 (Tool 1 inactive, still needed on layers 2-3): 3 loops total (2 for Tool 0, 1 outer for Tool 1).
     let l1 = &layers[1];
     assert_eq!(l1.skirt.len(), 3, "Expected 3 wipe-wall loops on layer 1");
     let l1_skirt_tools: Vec<u8> = l1
@@ -3359,7 +3360,7 @@ fn dual_extruder_wipe_wall_wipes_both_active_and_inactive_tools_with_coasting() 
         .map(|s| s.tool)
         .collect();
     assert!(l1_skirt_tools.contains(&0), "Tool 0 must print wipe wall on layer 1");
-    assert!(l1_skirt_tools.contains(&1), "Inactive Tool 1 must wipe on outer loop on layer 1");
+    assert!(!l1_skirt_tools.contains(&1), "Cooled standby Tool 1 must stay asleep on layer 1");
 
     // Layer 2 (both Tool 0 and Tool 1 active): 2 solid wipe-wall loops (1 each).
     let l2 = &layers[2];
@@ -3373,9 +3374,20 @@ fn dual_extruder_wipe_wall_wipes_both_active_and_inactive_tools_with_coasting() 
     assert!(l2_skirt_tools.contains(&0), "Tool 0 must print wipe wall on layer 2");
     assert!(l2_skirt_tools.contains(&1), "Tool 1 must print wipe wall on layer 2");
 
-    // Emit FlashForge Dreamer G-code and confirm un-extruded coast moves occur after retract on both tools.
-    let profile = FlashForge::dreamer_profile("dreamer", "Dreamer", "192.168.4.25", 8899);
+    // Emit FlashForge Dreamer G-code at 240C PET-G:
+    // - Start G-code heats T0 to 240C (M6 T0) and holds T1 at 200C standby (no M6 T1).
+    // - On layer 2 tool switch, T0 cools to 200C, carriage travels to T1's wipe wall
+    //   BEFORE reheating T1 to 240C (M6 T1), and both tools coast after retract.
+    let mut profile = FlashForge::dreamer_profile("dreamer", "Dreamer", "192.168.4.25", 8899);
+    profile.hotend_temp = 240;
+    profile.second_hotend_temp = 240;
     let gcode = GCodeEmitter::emit(&layers, &profile, &settings);
+    let start_body = gcode.split(";LAYER:0").next().unwrap();
+    assert!(start_body.contains("M104 S240 T0"), "Start must heat T0 to 240C:\n{start_body}");
+    assert!(start_body.contains("M104 S200 T1"), "Start must hold T1 at 200C standby:\n{start_body}");
+    assert!(start_body.contains("M6 T0"), "Start must wait on active T0:\n{start_body}");
+    assert!(!start_body.contains("M6 T1"), "Start must not wait on standby T1:\n{start_body}");
+
     let l2_body = gcode
         .split(";LAYER:2")
         .nth(1)
@@ -3383,6 +3395,17 @@ fn dual_extruder_wipe_wall_wipes_both_active_and_inactive_tools_with_coasting() 
         .split(";LAYER:3")
         .next()
         .unwrap();
+    assert!(l2_body.contains("M104 S200 T0"), "T0 must drop to 200C standby:\n{l2_body}");
+    let switch_idx = l2_body.find("M108 T1").expect("Expected tool switch to T1");
+    let heat_idx = l2_body.find("M104 S240 T1").expect("Expected T1 reheat to 240C");
+    let wait_idx = l2_body.find("M6 T1").expect("Expected M6 T1 wait");
+    let travel_between = &l2_body[switch_idx..heat_idx];
+    assert!(
+        travel_between.lines().any(|l| l.starts_with("G1 X") && l.contains(" Y") && !l.contains(" E")),
+        "Must travel to T1's wipe wall before waiting to reheat:\n{l2_body}"
+    );
+    assert!(heat_idx < wait_idx);
+
     let mut saw_retract_then_unextruded_move = 0usize;
     let lines: Vec<&str> = l2_body.lines().collect();
     for w in lines.windows(2) {
@@ -3397,6 +3420,18 @@ fn dual_extruder_wipe_wall_wipes_both_active_and_inactive_tools_with_coasting() 
         saw_retract_then_unextruded_move >= 2,
         "Expected post-retract coast-loop moves for both tools on layer 2:\n{l2_body}"
     );
+
+    // When standby cooling is disabled (0C drop), hot-idle Tool 1 still wipes on the outer loop on layer 1.
+    settings.tool_standby_temp_drop = 0;
+    let hot_layers = Slicer::slice_mesh(&dual, &settings);
+    let hot_l1_tools: Vec<u8> = hot_layers[1]
+        .toolpaths
+        .iter()
+        .filter(|s| s.kind == MoveKind::Skirt)
+        .map(|s| s.tool)
+        .collect();
+    assert!(hot_l1_tools.contains(&0));
+    assert!(hot_l1_tools.contains(&1), "Hot-idle Tool 1 must wipe on outer loop when standby drop is 0");
 }
 
 #[test]
