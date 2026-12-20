@@ -728,6 +728,7 @@ impl GCodeEmitter {
                         emit_coast_loop(
                             &mut out,
                             &prev_extrude_trail,
+                            &layer.contours,
                             coast_distance,
                             layer.index % 2 == 0,
                             layer_travel_f,
@@ -780,6 +781,7 @@ impl GCodeEmitter {
                         if let Some(pt) = emit_coast_loop(
                             &mut out,
                             &prev_extrude_trail,
+                            &layer.contours,
                             coast_distance,
                             layer.index % 2 == 0,
                             layer_travel_f,
@@ -978,6 +980,7 @@ impl GCodeEmitter {
                 if let Some(pt) = emit_coast_loop(
                     &mut out,
                     &prev_extrude_trail,
+                    &layer.contours,
                     coast_distance,
                     layer.index % 2 == 0,
                     layer_travel_f,
@@ -1382,15 +1385,113 @@ fn emit_cmyk_mix(
     }
 }
 
-/// Emits tight circular **Edge Wrap** moves totaling `coast_distance` mm around the hot edge
-/// at the end of `trail` after retract, winding residual stringing onto the structure instead of
-/// dragging it across open-air gaps.
+fn point_in_solid(pt: Vec2, contours: &[crate::Polyline2D]) -> bool {
+    let mut inside = false;
+    for c in contours {
+        if c.closed && c.points.len() >= 3 && crate::support::point_in_contour(pt, c) {
+            inside = !inside;
+        }
+    }
+    inside
+}
+
+fn emit_trail_retrace(
+    out: &mut String,
+    trail: &[Vec2],
+    coast_distance: f64,
+    travel_f: i32,
+    travel_cmd: &str,
+    is_flashforge: bool,
+    last_f: &mut Option<i32>,
+) -> Option<Vec2> {
+    let total_len: f64 = trail.windows(2).map(|w| w[0].distance_to(w[1])).sum();
+    if total_len <= 1.0e-4 {
+        return None;
+    }
+    let is_closed = trail.len() >= 3 && trail[0].approx_eq(*trail.last().unwrap(), 1.0e-3);
+    let mut rem = coast_distance;
+    let mut cur: Vec2;
+    let mut final_pt: Option<Vec2> = None;
+
+    if is_closed {
+        let m = trail.len() - 1;
+        let mut idx = 0usize;
+        cur = trail[0];
+        for _ in 0..512 {
+            if rem <= 1.0e-4 {
+                break;
+            }
+            let next_idx = (idx + m - 1) % m;
+            let next_pt = trail[next_idx];
+            let seg_len = cur.distance_to(next_pt);
+            if seg_len < 1.0e-4 {
+                idx = next_idx;
+                cur = next_pt;
+                continue;
+            }
+            if seg_len <= rem {
+                emit_travel(out, next_pt, travel_f, travel_cmd, is_flashforge, last_f);
+                cur = next_pt;
+                final_pt = Some(next_pt);
+                idx = next_idx;
+                rem -= seg_len;
+            } else {
+                let t = rem / seg_len;
+                let pt = Vec2::new(cur.x + (next_pt.x - cur.x) * t, cur.y + (next_pt.y - cur.y) * t);
+                emit_travel(out, pt, travel_f, travel_cmd, is_flashforge, last_f);
+                final_pt = Some(pt);
+                break;
+            }
+        }
+    } else {
+        let mut idx = trail.len() - 1;
+        let mut dir: isize = -1;
+        cur = trail[idx];
+        for _ in 0..512 {
+            if rem <= 1.0e-4 {
+                break;
+            }
+            if idx == 0 {
+                dir = 1;
+            } else if idx == trail.len() - 1 {
+                dir = -1;
+            }
+            let next_idx = (idx as isize + dir) as usize;
+            let next_pt = trail[next_idx];
+            let seg_len = cur.distance_to(next_pt);
+            if seg_len < 1.0e-4 {
+                idx = next_idx;
+                cur = next_pt;
+                continue;
+            }
+            if seg_len <= rem {
+                emit_travel(out, next_pt, travel_f, travel_cmd, is_flashforge, last_f);
+                cur = next_pt;
+                final_pt = Some(next_pt);
+                idx = next_idx;
+                rem -= seg_len;
+            } else {
+                let t = rem / seg_len;
+                let pt = Vec2::new(cur.x + (next_pt.x - cur.x) * t, cur.y + (next_pt.y - cur.y) * t);
+                emit_travel(out, pt, travel_f, travel_cmd, is_flashforge, last_f);
+                final_pt = Some(pt);
+                break;
+            }
+        }
+    }
+    final_pt
+}
+
+/// Emits tight circular **Edge Wrap** moves totaling `coast_distance` mm strictly inside the
+/// solid contour at the end of `trail` after retract, winding residual stringing onto the
+/// printed structure without poking into doorway or window airspace.
 ///
-/// The `r = 0.5 mm` 8-sided orbit is centered `0.5 mm` back along the incoming tangent so it passes
-/// directly through the hot edge point without poking out into the gap.
+/// When no circle fits inside `contours` (such as a single-wall wipe-wall ring), falls back to
+/// retracing backward along `trail` so the nozzle stays on the extruded bead.
 fn emit_coast_loop(
     out: &mut String,
     trail: &[Vec2],
+    contours: &[crate::Polyline2D],
     coast_distance: f64,
     ccw: bool,
     travel_f: i32,
@@ -1411,14 +1512,56 @@ fn emit_coast_loop(
     let d = p.distance_to(prev);
     let tx = (p.x - prev.x) / d;
     let ty = (p.y - prev.y) / d;
+    let nlx = -ty;
+    let nly = tx;
+    let nrx = ty;
+    let nry = -tx;
 
-    const R: f64 = 0.5;
     const SIDES: usize = 8;
-    let cx = p.x - tx * R;
-    let cy = p.y - ty * R;
-    let base_angle = ty.atan2(tx);
     let step_angle = (2.0 * std::f64::consts::PI / SIDES as f64) * if ccw { 1.0 } else { -1.0 };
 
+    let chosen = if contours.is_empty() {
+        let r = 0.5_f64;
+        Some((p.x - tx * r, p.y - ty * r, r))
+    } else {
+        let s = std::f64::consts::FRAC_1_SQRT_2;
+        let mut found = None;
+        'outer: for r in [0.45_f64, 0.30, 0.20] {
+            let candidates = [
+                (p.x + nlx * r, p.y + nly * r),
+                (p.x + nrx * r, p.y + nry * r),
+                (p.x + (nlx - tx) * (r * s), p.y + (nly - ty) * (r * s)),
+                (p.x + (nrx - tx) * (r * s), p.y + (nry - ty) * (r * s)),
+                (p.x - tx * r, p.y - ty * r),
+            ];
+            for (cx, cy) in candidates {
+                let base_angle = (p.y - cy).atan2(p.x - cx);
+                let fits = (1..SIDES).all(|step| {
+                    let a = base_angle + step_angle * (step as f64);
+                    point_in_solid(Vec2::new(cx + r * a.cos(), cy + r * a.sin()), contours)
+                });
+                if fits {
+                    found = Some((cx, cy, r));
+                    break 'outer;
+                }
+            }
+        }
+        found
+    };
+
+    let Some((cx, cy, r)) = chosen else {
+        return emit_trail_retrace(
+            out,
+            trail,
+            coast_distance,
+            travel_f,
+            travel_cmd,
+            is_flashforge,
+            last_f,
+        );
+    };
+
+    let base_angle = (p.y - cy).atan2(p.x - cx);
     let mut rem = coast_distance;
     let mut cur = p;
     let mut final_pt: Option<Vec2> = None;
@@ -1427,7 +1570,7 @@ fn emit_coast_loop(
             break;
         }
         let a = base_angle + step_angle * (step as f64);
-        let next_pt = Vec2::new(cx + R * a.cos(), cy + R * a.sin());
+        let next_pt = Vec2::new(cx + r * a.cos(), cy + r * a.sin());
         let seg_len = cur.distance_to(next_pt);
         if seg_len < 1.0e-4 {
             cur = next_pt;

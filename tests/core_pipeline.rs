@@ -3601,3 +3601,89 @@ fn high_drool_materials_disable_z_hop_by_default() {
     let pla_gcode = GCodeEmitter::emit(&[layer], &profile, &settings);
     assert!(pla_gcode.contains("Z0.400"), "PLA should retain Z-hop lift:\n{pla_gcode}");
 }
+
+#[test]
+fn edge_wrap_stays_inside_solid_contours_and_never_pokes_into_doorway() {
+    // Two 6mm-wide pillars separated by a 6mm doorway gap: left x in [-9, -3], right x in [3, 9].
+    let mut left = StlParser::build_unit_cube(6.0);
+    for tri in &mut left.triangles {
+        tri.v0 = Vec3::new(tri.v0.x - 9.0, tri.v0.y - 3.0, tri.v0.z * (4.0 / 6.0));
+        tri.v1 = Vec3::new(tri.v1.x - 9.0, tri.v1.y - 3.0, tri.v1.z * (4.0 / 6.0));
+        tri.v2 = Vec3::new(tri.v2.x - 9.0, tri.v2.y - 3.0, tri.v2.z * (4.0 / 6.0));
+    }
+    let mut right = StlParser::build_unit_cube(6.0);
+    for tri in &mut right.triangles {
+        tri.v0 = Vec3::new(tri.v0.x + 3.0, tri.v0.y - 3.0, tri.v0.z * (4.0 / 6.0));
+        tri.v1 = Vec3::new(tri.v1.x + 3.0, tri.v1.y - 3.0, tri.v1.z * (4.0 / 6.0));
+        tri.v2 = Vec3::new(tri.v2.x + 3.0, tri.v2.y - 3.0, tri.v2.z * (4.0 / 6.0));
+    }
+    let mut doorway = Mesh::new("doorway_pillars");
+    for tri in left.triangles.into_iter().chain(right.triangles) {
+        doorway.add_triangle(tri);
+    }
+
+    let mut settings = SliceSettings::default();
+    settings.layer_height = 1.0;
+    settings.first_layer_height = 1.0;
+    settings.perimeters = 2;
+    settings.adhesion_type = AdhesionType::None;
+    settings.coast_distance = 4.4;
+    settings.retract_length = 2.0;
+    settings.purge_line = false;
+
+    let mut profile = PrinterProfile::default();
+    profile.relative_extrusion = true;
+
+    let layers = Slicer::slice_mesh(&doorway, &settings);
+    let gcode = GCodeEmitter::emit(&layers, &profile, &settings);
+
+    let parse_x = |line: &str| -> Option<f64> {
+        line.split_whitespace()
+            .find(|t| t.starts_with('X'))
+            .and_then(|t| t[1..].parse::<f64>().ok())
+    };
+
+    for idx in [1, 2] {
+        let marker = format!(";LAYER:{idx}");
+        let next_marker = format!(";LAYER:{}", idx + 1);
+        let body = gcode
+            .split(&marker)
+            .nth(1)
+            .unwrap()
+            .split(&next_marker)
+            .next()
+            .unwrap();
+        let mut lines = body.lines().peekable();
+        let mut saw_wraps = 0usize;
+        while let Some(line) = lines.next() {
+            if !line.starts_with("G1 E-2.00000") {
+                continue;
+            }
+            let mut travels = Vec::new();
+            while let Some(next_line) = lines.peek().copied() {
+                if next_line.starts_with("G1 E2.00000") || next_line.starts_with("G1 Z") {
+                    break;
+                }
+                if next_line.starts_with("G0 ") {
+                    if let Some(x) = parse_x(next_line) {
+                        travels.push((next_line, x));
+                    }
+                }
+                lines.next();
+            }
+            // Last travel move jumps across the doorway to the opposite pillar; everything before it is Edge Wrap.
+            if travels.len() >= 2 {
+                let wraps = &travels[..travels.len() - 1];
+                assert!(wraps.len() >= 4, "Expected circular Edge Wrap moves on layer {idx}:\n{body}");
+                for (raw, x) in wraps {
+                    assert!(
+                        !(*x > -2.95 && *x < 2.95),
+                        "Edge Wrap poked into doorway airspace on layer {idx}: {raw}"
+                    );
+                }
+                saw_wraps += 1;
+            }
+        }
+        assert!(saw_wraps >= 1, "Expected at least one retract+wrap sequence on layer {idx}:\n{body}");
+    }
+}
