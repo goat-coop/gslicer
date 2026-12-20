@@ -34,12 +34,15 @@ impl GCodeEmitter {
     /// s.travel_speed = 120.0;
     /// assert_eq!(GCodeEmitter::layer_speeds(0, &s), (5.0, 5.0));
     /// let (p1, t1) = GCodeEmitter::layer_speeds(1, &s);
-    /// assert!((p1 * 60.0 - 1100.0).abs() < 1.0e-6);
+    /// assert!((p1 - 15.0).abs() < 1.0e-6);
     /// assert!((t1 * 60.0 - 2600.0).abs() < 1.0e-6);
     /// let (p2, t2) = GCodeEmitter::layer_speeds(2, &s);
-    /// assert!((p2 * 60.0 - 1900.0).abs() < 1.0e-6);
+    /// assert!((p2 - 25.0).abs() < 1.0e-6);
     /// assert!((t2 * 60.0 - 4900.0).abs() < 1.0e-6);
-    /// assert_eq!(GCodeEmitter::layer_speeds(3, &s), (45.0, 120.0));
+    /// let (p3, t3) = GCodeEmitter::layer_speeds(3, &s);
+    /// assert!((p3 - 35.0).abs() < 1.0e-6);
+    /// assert_eq!(t3, 120.0);
+    /// assert_eq!(GCodeEmitter::layer_speeds(4, &s), (45.0, 120.0));
     /// ```
     pub fn layer_speeds(layer_index: usize, settings: &SliceSettings) -> (f64, f64) {
         let print_v = if settings.print_speed > 0.0 {
@@ -58,7 +61,7 @@ impl GCodeEmitter {
             120.0
         };
         (
-            ramp_speed(layer_index, first_v, print_v),
+            ramp_print_speed(layer_index, first_v, print_v),
             ramp_speed(layer_index, first_v, travel_v),
         )
     }
@@ -87,7 +90,7 @@ impl GCodeEmitter {
         } else {
             print_v
         };
-        ramp_speed(layer_index, first_v, outer_v)
+        ramp_print_speed(layer_index, first_v, outer_v)
     }
 
     /// Computes a cooling speed scale factor in `(0.1..=1.0]` when a layer's nominal extrusion
@@ -859,6 +862,55 @@ impl GCodeEmitter {
                     }
 
                     if !Vec2::new(cur_x, cur_y).approx_eq(s.start, 1.0e-4) {
+                        let jump_d = Vec2::new(cur_x, cur_y).distance_to(s.start);
+                        if !retracted
+                            && settings.retract_length > 0.0
+                            && jump_d >= min_retract_travel
+                            && e_since_retract >= min_retract_extrusion
+                        {
+                            if profile.relative_extrusion {
+                                emit_retract(
+                                    &mut out,
+                                    -settings.retract_length,
+                                    retract_f,
+                                    is_flashforge,
+                                    &mut last_f,
+                                );
+                            } else {
+                                emit_m82_retract(
+                                    &mut out,
+                                    &mut e_pos,
+                                    settings.retract_length,
+                                    retract_f,
+                                    is_flashforge,
+                                    &mut last_f,
+                                );
+                            }
+                            retracted = true;
+                            tool_retracted[active_tool as usize] = true;
+                            tool_retract_amt[active_tool as usize] = settings.retract_length;
+                            e_since_retract = 0.0;
+                            if settings.retract_pause_ms > 0 {
+                                let _ = writeln!(out, "G4 P{}", settings.retract_pause_ms);
+                            }
+                            emit_coast_loop(
+                                &mut out,
+                                &prev_extrude_trail,
+                                &layer.contours,
+                                coast_distance,
+                                layer.index % 2 == 0,
+                                layer_travel_f,
+                                travel_cmd,
+                                is_flashforge,
+                                &mut last_f,
+                            );
+                            prev_extrude_trail.clear();
+                            if z_hop > 0.0 && !z_hopped {
+                                let _ = writeln!(out, "{travel_cmd} Z{:.3} F1200", layer.z + z_hop);
+                                last_f = Some(1200);
+                                z_hopped = true;
+                            }
+                        }
                         emit_travel(&mut out, s.start, layer_travel_f, travel_cmd, is_flashforge, &mut last_f);
                         cur_x = s.start.x;
                         cur_y = s.start.y;
@@ -1217,6 +1269,14 @@ impl GCodeEmitter {
             }
         }
         totals
+    }
+}
+
+fn ramp_print_speed(layer_index: usize, first_v: f64, target_v: f64) -> f64 {
+    if target_v <= first_v {
+        target_v
+    } else {
+        (first_v + 10.0 * (layer_index as f64)).min(target_v)
     }
 }
 

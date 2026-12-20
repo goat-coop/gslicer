@@ -1401,6 +1401,7 @@ impl Slicer {
             None,
             false,
             &[],
+            None,
         )
     }
 
@@ -1424,6 +1425,7 @@ impl Slicer {
         prime_tower_rect: Option<(f64, f64, f64, f64)>,
         emit_tower_shell: bool,
         wipe_wall_loops: &[Polyline2D],
+        prev_end_pos: Option<Vec2>,
     ) -> SliceLayer {
         let mut layer = SliceLayer::new(output_index, print_z, layer_h);
         let owned_segs;
@@ -1785,6 +1787,7 @@ impl Slicer {
                 .then_some((settings.fuzzy_skin_thickness, settings.fuzzy_skin_point_dist)),
             &perim_k0,
             &inner_comb_loops,
+            prev_end_pos,
         );
         layer
     }
@@ -2145,7 +2148,14 @@ impl SliceJob {
         let plan = (self.settings.support_type != SupportType::None).then_some(&self.support_plan);
         let emit_tower_shell =
             self.prime_tower_rect.is_some() && output_idx <= self.prime_tower_max_output_layer;
-        let layer = if self.tool_bins.is_empty() {
+        let prev_end_pos = self.layers.last().and_then(|l| {
+            l.toolpaths
+                .iter()
+                .rev()
+                .find(|s| s.kind != MoveKind::Travel)
+                .map(|s| s.end)
+        });
+        let mut layer = if self.tool_bins.is_empty() {
             let model_tool = model_tool_for(model_idx, &self.settings);
             let support_tool = self.settings.support_tool.unwrap_or(model_tool);
             let l = Slicer::slice_layer_with_supports(
@@ -2167,6 +2177,7 @@ impl SliceJob {
                 self.prime_tower_rect,
                 emit_tower_shell,
                 &self.wipe_wall_loops,
+                prev_end_pos,
             );
             self.prev_tool = last_extrude_tool(&l, self.prev_tool);
             l
@@ -2299,6 +2310,7 @@ impl SliceJob {
                     part_prime_rect,
                     part_emit_shell,
                     part_wall,
+                    if ord_idx == 0 { prev_end_pos } else { None },
                 );
                 if (use_split_wipe_wall && ord_idx >= 2)
                     || (!use_split_wipe_wall && ord_idx > 0)
@@ -2324,6 +2336,16 @@ impl SliceJob {
             }
             combined
         };
+        if model_idx > 0 {
+            if let Some(prev_layer) = self.layers.last() {
+                apply_bridge_speed(
+                    &mut layer,
+                    &prev_layer.contours,
+                    self.settings.first_layer_speed,
+                    self.settings.extrusion_width,
+                );
+            }
+        }
         self.layers.push(layer);
         if model_idx >= self.settings.bottom_solid_layers {
             self.raw_slices[model_idx - self.settings.bottom_solid_layers] = None;
@@ -3810,6 +3832,62 @@ fn offset_convex_ccw_rounded(hull: &Polyline2D, radius: f64) -> Option<Polyline2
     })
 }
 
+fn dist_to_segment(pt: Vec2, a: Vec2, b: Vec2) -> f64 {
+    let abx = b.x - a.x;
+    let aby = b.y - a.y;
+    let len_sq = abx * abx + aby * aby;
+    if len_sq <= 1.0e-12 {
+        return pt.distance_to(a);
+    }
+    let t = (((pt.x - a.x) * abx + (pt.y - a.y) * aby) / len_sq).clamp(0.0, 1.0);
+    let proj = Vec2::new(a.x + abx * t, a.y + aby * t);
+    pt.distance_to(proj)
+}
+
+fn point_supported_by_contours(pt: Vec2, contours: &[Polyline2D], tol: f64) -> bool {
+    let mut inside = false;
+    for c in contours {
+        if !c.closed || c.points.len() < 3 {
+            continue;
+        }
+        if point_in_contour(pt, c) {
+            inside = !inside;
+        }
+        let n = c.points.len();
+        for i in 0..n {
+            if dist_to_segment(pt, c.points[i], c.points[(i + 1) % n]) <= tol {
+                return true;
+            }
+        }
+    }
+    inside
+}
+
+fn apply_bridge_speed(
+    layer: &mut SliceLayer,
+    prev_contours: &[Polyline2D],
+    bridge_speed: f64,
+    ew: f64,
+) {
+    if prev_contours.is_empty() || bridge_speed <= 0.0 {
+        return;
+    }
+    let tol = ew * 0.65;
+    for s in &mut layer.toolpaths {
+        if matches!(
+            s.kind,
+            MoveKind::Perimeter | MoveKind::OuterPerimeter | MoveKind::SolidInfill | MoveKind::Infill
+        ) && s.speed_override.is_none()
+            && s.start.distance_to(s.end) >= 0.4
+        {
+            let mid = Vec2::new(0.5 * (s.start.x + s.end.x), 0.5 * (s.start.y + s.end.y));
+            if !point_supported_by_contours(mid, prev_contours, tol) {
+                s.speed_override = Some(bridge_speed);
+            }
+        }
+    }
+}
+
 fn select_wipe_wall_rings(loops: &[Polyline2D], model_index: usize) -> Vec<Polyline2D> {
     if model_index == 0 || loops.len() < 5 {
         return loops.to_vec();
@@ -4254,8 +4332,9 @@ fn build_layer_toolpaths(
     fuzzy_skin: Option<(f64, f64)>,
     perim_k0: &[Vec<Polyline2D>],
     inner_comb_loops: &[Polyline2D],
+    prev_end_pos: Option<Vec2>,
 ) {
-    let mut cur_pos: Option<Vec2> = None;
+    let mut cur_pos: Option<Vec2> = prev_end_pos;
     let dual_in_layer = !layer.supports.is_empty() && support_tool != model_tool;
 
     if dual_in_layer {

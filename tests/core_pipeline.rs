@@ -2885,7 +2885,15 @@ fn fuzzy_skin_subdivides_and_perturbs_outer_perimeter_only() {
         .iter()
         .filter(|s| s.kind == MoveKind::Perimeter)
         .collect();
-    assert_eq!(base_inner, fuzzy_inner);
+    // Inner perimeters must remain identical (allowing a rotated start vertex from prev_end_pos).
+    assert_eq!(base_inner.len(), fuzzy_inner.len());
+    let rotated_match = (0..base_inner.len()).any(|shift| {
+        base_inner
+            .iter()
+            .enumerate()
+            .all(|(i, seg)| *seg == fuzzy_inner[(i + shift) % fuzzy_inner.len()])
+    });
+    assert!(rotated_match, "Expected identical inner perimeter loop:\nbase={base_inner:?}\nfuzzy={fuzzy_inner:?}");
 
     // Outer perimeter points should stay within fuzzy_skin_thickness of the original box walls.
     let any_displaced = fuzzy_outer.iter().any(|seg| {
@@ -3686,4 +3694,138 @@ fn edge_wrap_stays_inside_solid_contours_and_never_pokes_into_doorway() {
         }
         assert!(saw_wraps >= 1, "Expected at least one retract+wrap sequence on layer {idx}:\n{body}");
     }
+}
+
+#[test]
+fn layer_change_stays_on_same_pillar_without_crossing_doorway() {
+    let mut left = StlParser::build_unit_cube(6.0);
+    for tri in &mut left.triangles {
+        tri.v0 = Vec3::new(tri.v0.x - 9.0, tri.v0.y - 3.0, tri.v0.z * (4.0 / 6.0));
+        tri.v1 = Vec3::new(tri.v1.x - 9.0, tri.v1.y - 3.0, tri.v1.z * (4.0 / 6.0));
+        tri.v2 = Vec3::new(tri.v2.x - 9.0, tri.v2.y - 3.0, tri.v2.z * (4.0 / 6.0));
+    }
+    let mut right = StlParser::build_unit_cube(6.0);
+    for tri in &mut right.triangles {
+        tri.v0 = Vec3::new(tri.v0.x + 3.0, tri.v0.y - 3.0, tri.v0.z * (4.0 / 6.0));
+        tri.v1 = Vec3::new(tri.v1.x + 3.0, tri.v1.y - 3.0, tri.v1.z * (4.0 / 6.0));
+        tri.v2 = Vec3::new(tri.v2.x + 3.0, tri.v2.y - 3.0, tri.v2.z * (4.0 / 6.0));
+    }
+    let mut doorway = Mesh::new("doorway_layer_change");
+    for tri in left.triangles.into_iter().chain(right.triangles) {
+        doorway.add_triangle(tri);
+    }
+
+    let mut settings = SliceSettings::default();
+    settings.layer_height = 1.0;
+    settings.first_layer_height = 1.0;
+    settings.adhesion_type = AdhesionType::None;
+    let layers = Slicer::slice_mesh(&doorway, &settings);
+    assert!(layers.len() >= 3);
+
+    for i in 0..2 {
+        let prev_end = layers[i]
+            .toolpaths
+            .iter()
+            .rev()
+            .find(|s| s.kind != MoveKind::Travel)
+            .unwrap()
+            .end;
+        let next_start = layers[i + 1]
+            .toolpaths
+            .iter()
+            .find(|s| s.kind != MoveKind::Travel)
+            .unwrap()
+            .start;
+        assert!(
+            prev_end.x * next_start.x > 0.0,
+            "Layer {} ended at x={:.2} and layer {} started at x={:.2} (crossed doorway!)",
+            i,
+            prev_end.x,
+            i + 1,
+            next_start.x
+        );
+    }
+}
+
+#[test]
+fn unsupported_bridge_uses_bridge_speed_and_layers_ramp_by_10_mms() {
+    let mut left = StlParser::build_unit_cube(6.0);
+    for tri in &mut left.triangles {
+        tri.v0 = Vec3::new(tri.v0.x - 10.0, tri.v0.y - 3.0, tri.v0.z * (2.0 / 6.0));
+        tri.v1 = Vec3::new(tri.v1.x - 10.0, tri.v1.y - 3.0, tri.v1.z * (2.0 / 6.0));
+        tri.v2 = Vec3::new(tri.v2.x - 10.0, tri.v2.y - 3.0, tri.v2.z * (2.0 / 6.0));
+    }
+    let mut right = StlParser::build_unit_cube(6.0);
+    for tri in &mut right.triangles {
+        tri.v0 = Vec3::new(tri.v0.x + 4.0, tri.v0.y - 3.0, tri.v0.z * (2.0 / 6.0));
+        tri.v1 = Vec3::new(tri.v1.x + 4.0, tri.v1.y - 3.0, tri.v1.z * (2.0 / 6.0));
+        tri.v2 = Vec3::new(tri.v2.x + 4.0, tri.v2.y - 3.0, tri.v2.z * (2.0 / 6.0));
+    }
+    let mut beam = StlParser::build_unit_cube(6.0);
+    for tri in &mut beam.triangles {
+        tri.v0 = Vec3::new(tri.v0.x * (20.0 / 6.0) - 10.0, tri.v0.y - 3.0, tri.v0.z * (1.0 / 6.0) + 2.0);
+        tri.v1 = Vec3::new(tri.v1.x * (20.0 / 6.0) - 10.0, tri.v1.y - 3.0, tri.v1.z * (1.0 / 6.0) + 2.0);
+        tri.v2 = Vec3::new(tri.v2.x * (20.0 / 6.0) - 10.0, tri.v2.y - 3.0, tri.v2.z * (1.0 / 6.0) + 2.0);
+    }
+    let mut bridge = Mesh::new("u_bridge");
+    for tri in left
+        .triangles
+        .into_iter()
+        .chain(right.triangles)
+        .chain(beam.triangles)
+    {
+        bridge.add_triangle(tri);
+    }
+
+    let mut settings = SliceSettings::default();
+    settings.layer_height = 1.0;
+    settings.first_layer_height = 1.0;
+    settings.first_layer_speed = 5.0;
+    settings.print_speed = 35.0;
+    settings.adhesion_type = AdhesionType::None;
+    settings.purge_line = false;
+
+    assert!((GCodeEmitter::layer_speeds(0, &settings).0 - 5.0).abs() < 1.0e-6);
+    assert!((GCodeEmitter::layer_speeds(1, &settings).0 - 15.0).abs() < 1.0e-6);
+    assert!((GCodeEmitter::layer_speeds(2, &settings).0 - 25.0).abs() < 1.0e-6);
+    assert!((GCodeEmitter::layer_speeds(3, &settings).0 - 35.0).abs() < 1.0e-6);
+
+    let layers = Slicer::slice_mesh(&bridge, &settings);
+    assert_eq!(layers.len(), 3);
+    let bridge_segs: Vec<_> = layers[2]
+        .toolpaths
+        .iter()
+        .filter(|s| {
+            s.kind != MoveKind::Travel
+                && {
+                    let mid_x = 0.5 * (s.start.x + s.end.x);
+                    mid_x > -3.0 && mid_x < 3.0
+                }
+        })
+        .collect();
+    assert!(!bridge_segs.is_empty(), "Expected unsupported bridge segments across x in (-3, 3)");
+    assert!(
+        bridge_segs.iter().all(|s| s.speed_override == Some(5.0)),
+        "Expected all unsupported bridge segments to use bridge speed (5.0 mm/s)"
+    );
+    let supported_segs: Vec<_> = layers[2]
+        .toolpaths
+        .iter()
+        .filter(|s| {
+            s.kind != MoveKind::Travel
+                && {
+                    let mid_x = 0.5 * (s.start.x + s.end.x);
+                    mid_x < -5.0 || mid_x > 5.0
+                }
+        })
+        .collect();
+    assert!(!supported_segs.is_empty());
+    assert!(
+        supported_segs.iter().any(|s| s.speed_override.is_none()),
+        "Expected supported segments over pillars to keep normal layer speed"
+    );
+
+    let gcode = GCodeEmitter::emit(&layers, &PrinterProfile::default(), &settings);
+    let l2 = gcode.split(";LAYER:2").nth(1).unwrap();
+    assert!(l2.contains("F300"), "Expected F300 (5 mm/s) on bridge layer:\n{l2}");
 }
