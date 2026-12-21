@@ -52,6 +52,7 @@ const watchedTools = new Map();
 
 const DC_TAG_JSON = 0x01;
 const DC_TAG_BINARY = 0x02;
+const DC_TAG_LZ4 = 0x03;
 const printerUnit = new Map();
 const webrtcPeers = new Map();
 const channelRoute = new Map();
@@ -72,7 +73,16 @@ function sendDcJson(dc, txt) {
     dc.send(out.buffer);
 }
 
-function sendDcBinary(dc, bytes) {
+function sendDcBinary(peer, bytes, blockPtr, blockLen) {
+    const dc = peer.dc;
+    if (peer.lz4 && bytes.length === 8194 && blockLen > 0 && blockLen < 8192) {
+        const out = new Uint8Array(3 + blockLen);
+        out[0] = DC_TAG_LZ4;
+        out.set(bytes.subarray(0, 2), 1);
+        out.set(new Uint8Array(exp.memory.buffer, blockPtr, blockLen), 3);
+        dc.send(out.buffer);
+        return;
+    }
     const out = new Uint8Array(1 + bytes.byteLength);
     out[0] = DC_TAG_BINARY;
     out.set(bytes, 1);
@@ -162,7 +172,9 @@ async function ensureWebrtcPeer(unitCode) {
         if (!(ev.data instanceof ArrayBuffer)) return;
         const u8 = new Uint8Array(ev.data);
         if (u8.byteLength < 1) return;
-        if (u8[0] === DC_TAG_JSON) {
+        if (u8[0] === DC_TAG_LZ4 && u8.length === 1) {
+            peer.lz4 = true;
+        } else if (u8[0] === DC_TAG_JSON) {
             const text = dec.decode(u8.subarray(1));
             try {
                 const msg = JSON.parse(text);
@@ -781,7 +793,7 @@ const env = {
         }
         return 1;
     },
-    host_ws_send_binary: (p, n) => {
+    host_ws_send_binary: (p, n, blockPtr, blockLen) => {
         const bytes = new Uint8Array(exp.memory.buffer, p, n);
         logFfFrame("tx", bytes);
         if (bytes.byteLength >= 2) {
@@ -790,7 +802,7 @@ const env = {
             if (peer) {
                 if (peer.dc?.readyState === "open") {
                     try {
-                        sendDcBinary(peer.dc, bytes);
+                        sendDcBinary(peer, bytes, blockPtr, blockLen);
                         return 1;
                     } catch (_) {}
                 }

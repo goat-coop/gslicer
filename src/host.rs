@@ -134,7 +134,9 @@ mod ffi {
         pub fn host_has_proxy() -> i32;
         pub fn host_goat_notify_sliced(layer_count: usize);
         pub fn host_ws_send_text(ptr: *const u8, len: usize) -> i32;
-        pub fn host_ws_send_binary(ptr: *const u8, len: usize) -> i32;
+        pub fn host_ws_send_binary(
+            ptr: *const u8, len: usize, compressed: *const u8, compressed_len: usize,
+        ) -> i32;
         pub fn host_ws_buffered_amount() -> u32;
         pub fn host_gl_upload_buffer(
             slot: i32,
@@ -293,7 +295,16 @@ impl FrontendHost for WasmHost {
     }
 
     fn ws_send_binary(&mut self, bytes: &[u8]) -> bool {
-        unsafe { ffi::host_ws_send_binary(bytes.as_ptr(), bytes.len()) != 0 }
+        // Keep the original frame for WebSocket routes and older JS hosts.
+        // Tag 3 uses independent LZ4 blocks with exactly 8192 decoded bytes.
+        let block = if bytes.len() == 2 + 8192 {
+            lz4_flex::block::compress(&bytes[2..])
+        } else {
+            Vec::new()
+        };
+        unsafe {
+            ffi::host_ws_send_binary(bytes.as_ptr(), bytes.len(), block.as_ptr(), block.len()) != 0
+        }
     }
 
     fn ws_buffered_amount(&mut self) -> u32 {
