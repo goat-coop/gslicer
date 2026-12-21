@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::host::{
     FrontendHost, TAG_BG_POLL, TAG_POST_UPLOAD_POLL, TAG_PUMP_UPLOAD, TAG_TOAST_HIDE,
-    TAG_WS_RECONNECT,
+    TAG_UPLOAD_WINDOW_RETRY, TAG_WS_RECONNECT,
 };
 use crate::viewport::ViewportState;
 use crate::{MeshLoadOpts, PackageJobRequest, WasmRuntime};
@@ -226,6 +226,7 @@ pub struct FrontendApp {
     standalone_model_id: String,
     ws_connected: bool,
     next_channel_id: u16,
+    upload_retry_pending: bool,
     channels: BTreeMap<u16, ActiveChannel>,
     busy_printers: BTreeSet<String>,
     toast_deadline_ms: f64,
@@ -272,6 +273,7 @@ impl FrontendApp {
             standalone_model_id: "flashforge-adventurer-3-lite".into(),
             ws_connected: false,
             next_channel_id: 1,
+            upload_retry_pending: false,
             channels: BTreeMap::new(),
             busy_printers: BTreeSet::new(),
             toast_deadline_ms: 0.0,
@@ -993,7 +995,10 @@ impl FrontendApp {
                 }
                 host.set_timeout(TAG_BG_POLL, BG_POLL_INTERVAL_MS);
             }
-            TAG_PUMP_UPLOAD => {
+            TAG_PUMP_UPLOAD | TAG_UPLOAD_WINDOW_RETRY => {
+                if tag == TAG_UPLOAD_WINDOW_RETRY {
+                    self.upload_retry_pending = false;
+                }
                 let cids: Vec<u16> = self.channels.keys().copied().collect();
                 for cid in cids {
                     if self.channels.contains_key(&cid) {
@@ -1721,7 +1726,14 @@ impl FrontendApp {
                     let fallback_elapsed = !ch.saw_proxy_progress
                         && now - ch.last_ws_send_ms >= UPLOAD_PROXY_PROGRESS_FALLBACK_MS;
                     if inflight >= window && !fallback_elapsed {
-                        PumpOutcome::DeferMs(250)
+                        // Progress ACKs resume the pump immediately. Keep one
+                        // fallback across all channels so each ACK cannot start
+                        // another repeating timer while the window is full.
+                        if !self.upload_retry_pending {
+                            self.upload_retry_pending = true;
+                            host.set_timeout(TAG_UPLOAD_WINDOW_RETRY, 250);
+                        }
+                        return;
                     } else {
                         PumpOutcome::Proceed(session.poll())
                     }
@@ -3335,7 +3347,14 @@ mod tests {
         let sent_before_progress = app.channels.get(&1).unwrap().ws_bytes_sent;
         assert!(sent_before_progress >= UPLOAD_INFLIGHT_MIN_BYTES);
         assert!(sent_before_progress < total_len);
-        assert_eq!(host.timeouts.last().copied(), Some((TAG_PUMP_UPLOAD, 250)));
+        let retries = |host: &MockHost| {
+            host.timeouts.iter().filter(|&&(tag, _)| tag == TAG_UPLOAD_WINDOW_RETRY).count()
+        };
+        assert_eq!(retries(&host), 1);
+        assert_eq!(host.timeouts.last().copied(), Some((TAG_UPLOAD_WINDOW_RETRY, 250)));
+        app.on_timeout(&mut host, TAG_UPLOAD_WINDOW_RETRY);
+        assert_eq!(retries(&host), 2);
+        assert_eq!(app.channels[&1].ws_bytes_sent, sent_before_progress);
 
         // Feeding PrinterStatus Uploading progress must immediately resume sending chunks.
         let status_mid = format!(

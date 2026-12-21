@@ -10,6 +10,7 @@ pub const TAG_WS_RECONNECT: i32 = 2;
 pub const TAG_POST_UPLOAD_POLL: i32 = 3;
 pub const TAG_BG_POLL: i32 = 4;
 pub const TAG_PUMP_UPLOAD: i32 = 5;
+pub(crate) const TAG_UPLOAD_WINDOW_RETRY: i32 = 6;
 
 /// Browser platform syscall boundary implemented by `WasmHost` in WASM and `MockHost` in tests.
 pub trait FrontendHost {
