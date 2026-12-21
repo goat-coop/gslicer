@@ -609,11 +609,11 @@ fn default_bridge_flow_lead_in() -> f64 {
 }
 
 fn default_fuzzy_skin_thickness() -> f64 {
-    0.3
+    0.2
 }
 
 fn default_fuzzy_skin_point_dist() -> f64 {
-    0.8
+    0.2
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -667,8 +667,12 @@ pub struct SliceSettings {
     #[serde(default = "default_fuzzy_skin_thickness")]
     pub fuzzy_skin_thickness: f64,
     /// Target spacing (mm) between perturbed sample points along fuzzy skin outer perimeters.
+    /// The slicer never places them closer than 3/4 of `extrusion_width`.
     #[serde(default = "default_fuzzy_skin_point_dist")]
     pub fuzzy_skin_point_dist: f64,
+    /// Also texture the walls of holes and cavities, which are otherwise left smooth.
+    #[serde(default)]
+    pub fuzzy_skin_inside: bool,
     #[serde(default)]
     pub cmyk_mix: Option<[f64; 4]>,
     pub purge_line: bool,
@@ -736,8 +740,9 @@ impl Default for SliceSettings {
             combing: true,
             drool_level: default_drool_level(),
             fuzzy_skin: false,
-            fuzzy_skin_thickness: 0.3,
-            fuzzy_skin_point_dist: 0.8,
+            fuzzy_skin_thickness: default_fuzzy_skin_thickness(),
+            fuzzy_skin_point_dist: default_fuzzy_skin_point_dist(),
+            fuzzy_skin_inside: false,
             cmyk_mix: None,
             purge_line: true,
             adhesion_type: AdhesionType::Skirt,
@@ -808,10 +813,10 @@ impl SliceSettings {
     /// s.coast_distance = 1.0;
     /// s.fuzzy_skin_thickness = -0.1;
     /// assert!(!s.validate());
-    /// s.fuzzy_skin_thickness = 0.3;
+    /// s.fuzzy_skin_thickness = 0.2;
     /// s.fuzzy_skin_point_dist = 0.05;
     /// assert!(!s.validate());
-    /// s.fuzzy_skin_point_dist = 0.8;
+    /// s.fuzzy_skin_point_dist = 0.2;
     /// s.min_bed_contact_area = -1.0;
     /// assert!(!s.validate());
     /// s.min_bed_contact_area = 64.0;

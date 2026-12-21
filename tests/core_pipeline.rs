@@ -2909,6 +2909,59 @@ fn fuzzy_skin_subdivides_and_perturbs_outer_perimeter_only() {
 }
 
 #[test]
+fn dense_fuzzy_skin_stays_printable_and_leaves_cavities_smooth() {
+    // An open-topped box: 30 mm outside with a 24 mm cavity above a 1 mm floor.
+    let layer_with = |edit: &dyn Fn(&mut SliceSettings)| {
+        let mut mesh = Mesh::new("fuzzy_tray");
+        add_box(&mut mesh, Vec3::new(0.0, 0.0, 0.0), Vec3::new(30.0, 30.0, 4.0));
+        let outside = mesh.triangles.len();
+        add_box(&mut mesh, Vec3::new(3.0, 3.0, 1.0), Vec3::new(27.0, 27.0, 5.0));
+        for tri in &mut mesh.triangles[outside..] {
+            std::mem::swap(&mut tri.v1, &mut tri.v2);
+        }
+        let mut settings = SliceSettings::default();
+        settings.adhesion_type = AdhesionType::None;
+        edit(&mut settings);
+        Slicer::slice_mesh(&mesh, &settings).swap_remove(10)
+    };
+    // Outer wall segments of the outside and of the cavity.
+    let walls = |layer: &SliceLayer| {
+        let (cavity, outside): (Vec<_>, Vec<_>) = layer
+            .toolpaths
+            .iter()
+            .filter(|s| s.kind == MoveKind::OuterPerimeter)
+            .cloned()
+            .partition(|s| [s.start, s.end].iter().all(|p| (p.x - 15.0).abs().max((p.y - 15.0).abs()) < 13.5));
+        (outside, cavity)
+    };
+
+    let (plain_outside, plain_cavity) = walls(&layer_with(&|_| {}));
+    let (outside, cavity) = walls(&layer_with(&|s| {
+        s.fuzzy_skin = true;
+        s.fuzzy_skin_thickness = 0.1;
+        s.fuzzy_skin_point_dist = 0.1;
+    }));
+    assert!(outside.len() > plain_outside.len() * 10, "outside must be textured");
+    assert_eq!(cavity.len(), plain_cavity.len(), "cavity must stay smooth");
+
+    // 118 mm of wall at 0.1 mm would be over 1100 moves; the bead can only show about 375.
+    assert!(outside.len() < 380, "got {} moves", outside.len());
+    // Every move but the short ends at the seam extrudes at least one 0.01 mm step.
+    let e_per_mm = SliceSettings::default().extrusion_per_mm(0.2, 1.75);
+    let short = outside.iter().filter(|s| s.start.distance_to(s.end) * e_per_mm < 0.01).count();
+    assert!(short <= 4, "{short} moves are below the extrusion step");
+    // Dropping points must keep the depth of the texture.
+    let deepest = outside.iter().map(|s| s.start.x).fold(f64::INFINITY, f64::min);
+    assert!(deepest < 0.21 - 0.08, "texture flattened to {deepest}");
+
+    let (_, cavity) = walls(&layer_with(&|s| {
+        s.fuzzy_skin = true;
+        s.fuzzy_skin_inside = true;
+    }));
+    assert!(cavity.len() > plain_cavity.len() * 10, "fuzzy_skin_inside must texture the cavity");
+}
+
+#[test]
 fn per_segment_cmyk_mix_emits_changes_and_colors_viewport() {
     let mut layer = SliceLayer::new(0, 0.2, 0.2);
     // Pure cyan mix, repeated on second segment (should emit once), then magenta on third.
