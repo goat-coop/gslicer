@@ -3365,6 +3365,7 @@ fn dual_extruder_wipe_wall_wipes_both_active_and_inactive_tools_with_coasting() 
     settings.purge_line = false;
     settings.retract_length = 2.0;
     settings.retract_min_extrusion = 0.0;
+    settings.coast_distance = 2.0;
 
     // With default standby cooling (40C drop), inactive Tool 1 stays asleep on layer 1
     // instead of heating up just to wipe, and Tool 0 prints all 3 wipe-wall loops.
@@ -3825,7 +3826,196 @@ fn unsupported_bridge_uses_bridge_speed_and_layers_ramp_by_10_mms() {
         "Expected supported segments over pillars to keep normal layer speed"
     );
 
+    // Bridges run at bridge flow, and so does the lead-in of connected extrusion before each one.
+    assert!(bridge_segs.iter().all(|s| s.flow_override == Some(settings.bridge_flow)));
+    let tps = &layers[2].toolpaths;
+    let mut lead_ins = 0;
+    for i in 1..tps.len() {
+        let (prev, cur) = (&tps[i - 1], &tps[i]);
+        let starts_bridge = cur.speed_override == Some(5.0) && prev.speed_override.is_none();
+        if !starts_bridge || prev.kind == MoveKind::Travel || !prev.end.approx_eq(cur.start, 1.0e-4) {
+            continue;
+        }
+        let mut lead = 0.0;
+        for s in tps[..i].iter().rev() {
+            if s.kind == MoveKind::Travel || s.flow_override.is_none() || s.speed_override.is_some() {
+                break;
+            }
+            lead += s.start.distance_to(s.end);
+        }
+        assert!(lead > 1.0e-3, "Expected bridge flow to begin before the bridge at {:?}", cur.start);
+        assert!(lead <= settings.bridge_flow_lead_in + 1.0e-6, "Lead-in {lead} mm is too long");
+        lead_ins += 1;
+    }
+    assert!(lead_ins >= 1, "Expected at least one bridge entered from supported extrusion");
+    assert!(
+        supported_segs.iter().any(|s| s.flow_override.is_none()),
+        "Expected supported extrusion away from bridges to keep normal flow"
+    );
+
     let gcode = GCodeEmitter::emit(&layers, &PrinterProfile::default(), &settings);
     let l2 = gcode.split(";LAYER:2").nth(1).unwrap();
     assert!(l2.contains("F300"), "Expected F300 (5 mm/s) on bridge layer:\n{l2}");
+}
+
+fn ring(cx: f64, cy: f64, r: f64, n: usize) -> Polyline2D {
+    let mut p = Polyline2D::new();
+    p.closed = true;
+    for i in 0..n {
+        let a = 2.0 * std::f64::consts::PI * (i as f64) / (n as f64);
+        p.points.push(Vec2::new(cx + r * a.cos(), cy + r * a.sin()));
+    }
+    p
+}
+
+fn square(half: f64) -> Polyline2D {
+    let mut p = Polyline2D::new();
+    p.closed = true;
+    p.points = vec![
+        Vec2::new(-half, -half),
+        Vec2::new(half, -half),
+        Vec2::new(half, half),
+        Vec2::new(-half, half),
+    ];
+    p
+}
+
+fn gcode_xy(line: &str) -> Option<(f64, f64)> {
+    let x = line.split_whitespace().find(|t| t.starts_with('X'))?[1..].parse::<f64>().ok()?;
+    let y = line.split_whitespace().find(|t| t.starts_with('Y'))?[1..].parse::<f64>().ok()?;
+    Some((x, y))
+}
+
+fn dist_to_ring(p: (f64, f64), ring: &Polyline2D) -> f64 {
+    let n = ring.points.len();
+    (0..n)
+        .map(|i| {
+            let a = ring.points[i];
+            let b = ring.points[(i + 1) % n];
+            let (dx, dy) = (b.x - a.x, b.y - a.y);
+            let t = (((p.0 - a.x) * dx + (p.1 - a.y) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
+            (p.0 - (a.x + dx * t)).hypot(p.1 - (a.y + dy * t))
+        })
+        .fold(f64::INFINITY, f64::min)
+}
+
+/// Layer 1 with a 10 mm model square, a 20 mm wipe-wall ring, and the given toolpaths.
+fn wipe_wall_layer(toolpaths: Vec<ToolpathSegment>) -> (SliceLayer, Polyline2D) {
+    let wall = ring(0.0, 0.0, 20.0, 128);
+    let mut layer = SliceLayer::new(1, 0.4, 0.2);
+    layer.contours.push(square(5.0));
+    layer.skirt.push(wall.clone());
+    layer.toolpaths = toolpaths;
+    (layer, wall)
+}
+
+fn wall_toolpaths(wall: &Polyline2D) -> Vec<ToolpathSegment> {
+    let n = wall.points.len();
+    (0..n)
+        .map(|i| ToolpathSegment::new(wall.points[i], wall.points[(i + 1) % n], MoveKind::Skirt))
+        .collect()
+}
+
+#[test]
+fn edge_wrap_orbits_on_the_wipe_wall_bead() {
+    let wall = ring(0.0, 0.0, 20.0, 128);
+    let mut tps = wall_toolpaths(&wall);
+    tps.push(ToolpathSegment::new(Vec2::new(20.0, 0.0), Vec2::new(0.0, 0.0), MoveKind::Travel));
+    tps.push(ToolpathSegment::new(Vec2::new(0.0, 0.0), Vec2::new(-3.0, 0.0), MoveKind::Infill));
+    let (layer, wall) = wipe_wall_layer(tps);
+
+    let mut profile = PrinterProfile::default();
+    profile.relative_extrusion = true;
+    let mut settings = SliceSettings::default();
+    settings.purge_line = false;
+    settings.adhesion_type = AdhesionType::WipeWall;
+    settings.coast_distance = 4.4;
+    let gcode = GCodeEmitter::emit(&[layer], &profile, &settings);
+
+    let after = gcode.split("G1 E-0.80000").nth(1).expect("retract after the wall");
+    let mut wraps: Vec<(f64, f64)> = after
+        .lines()
+        .skip(1)
+        .take_while(|l| l.starts_with("G0 "))
+        .filter_map(gcode_xy)
+        .collect();
+    wraps.pop(); // the travel to the model
+    assert!(wraps.len() >= 8, "Expected an octagon orbit on the wall:\n{after}");
+    let half = 0.5 * settings.extrusion_width;
+    for &p in &wraps {
+        assert!(dist_to_ring(p, &wall) <= half + 1.0e-3, "Wrap left the wall bead at {p:?}");
+        // A retrace would run 4.4 mm along the ring; an orbit stays at its end.
+        assert!((p.0 - 20.0).hypot(p.1) <= 0.45, "Wrap strayed from the ring end at {p:?}");
+    }
+}
+
+#[test]
+fn travel_from_model_to_wipe_wall_wraps_again_at_the_model_edge() {
+    let wall = ring(0.0, 0.0, 20.0, 128);
+    let mut tps = vec![
+        ToolpathSegment::new(Vec2::new(-3.0, 0.0), Vec2::new(0.0, 0.0), MoveKind::Infill),
+        ToolpathSegment::new(Vec2::new(0.0, 0.0), Vec2::new(20.0, 0.0), MoveKind::Travel),
+    ];
+    tps.extend(wall_toolpaths(&wall));
+    let (layer, _) = wipe_wall_layer(tps);
+
+    let mut profile = PrinterProfile::default();
+    profile.relative_extrusion = true;
+    let mut settings = SliceSettings::default();
+    settings.purge_line = false;
+    settings.adhesion_type = AdhesionType::WipeWall;
+    settings.retract_min_extrusion = 0.0;
+    settings.coast_distance = 2.0;
+    let gcode = GCodeEmitter::emit(&[layer.clone()], &profile, &settings);
+
+    let body = gcode.split("G1 E-0.80000").nth(1).expect("retract after the infill");
+    let moves: Vec<(f64, f64)> = body
+        .lines()
+        .skip(1)
+        .take_while(|l| l.starts_with("G0 "))
+        .filter_map(gcode_xy)
+        .collect();
+    // The first wrap stays near (0, 0); then the nozzle moves to the edge at x = 5 and wraps again.
+    let edge = moves
+        .iter()
+        .position(|p| p.0 > 4.4 && p.0 < 5.0)
+        .unwrap_or_else(|| panic!("Expected a move to the model edge:\n{gcode}"));
+    assert!(moves[..edge].iter().all(|p| p.0.hypot(p.1) <= 1.0), "First wrap must stay at (0, 0)");
+    let edge_wrap = &moves[edge + 1..moves.len() - 1];
+    assert!(edge_wrap.len() >= 4, "Expected Edge Wrap at the model edge:\n{body}");
+    for p in edge_wrap {
+        assert!(p.0 < 5.0 && p.1.abs() < 5.0, "Edge wrap left the model at {p:?}");
+        let (ax, ay) = moves[edge];
+        assert!((p.0 - ax).hypot(p.1 - ay) <= 1.0, "Edge wrap strayed from the edge at {p:?}");
+    }
+    assert_eq!(*moves.last().unwrap(), (20.0, 0.0));
+
+    // Without a wipe wall the travel leaves the model with no second wrap.
+    settings.adhesion_type = AdhesionType::Skirt;
+    let plain = GCodeEmitter::emit(&[layer], &profile, &settings);
+    assert!(
+        !plain.lines().filter_map(gcode_xy).any(|p| p.0 > 4.0 && p.0 < 5.0 && p.1.abs() < 5.0),
+        "Expected no edge wrap without a wipe wall:\n{plain}"
+    );
+}
+
+#[test]
+fn bridge_flow_scales_extrusion_per_segment() {
+    let mut layer = SliceLayer::new(1, 0.4, 0.2);
+    layer.toolpaths.push(ToolpathSegment::new(Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0), MoveKind::Perimeter));
+    layer.toolpaths.push(
+        ToolpathSegment::new(Vec2::new(10.0, 0.0), Vec2::new(20.0, 0.0), MoveKind::Perimeter).with_flow(0.5),
+    );
+    let mut profile = PrinterProfile::default();
+    profile.relative_extrusion = true;
+    let mut settings = SliceSettings::default();
+    settings.purge_line = false;
+    let gcode = GCodeEmitter::emit(&[layer], &profile, &settings);
+    let e_of = |x: &str| -> f64 {
+        let line = gcode.lines().find(|l| l.starts_with(&format!("G1 X{x} "))).unwrap();
+        line.split_whitespace().find(|t| t.starts_with('E')).unwrap()[1..].parse().unwrap()
+    };
+    let normal = e_of("10.000");
+    let bridged = e_of("20.000");
+    assert!((bridged - 0.5 * normal).abs() < 1.0e-4, "normal {normal}, bridged {bridged}");
 }

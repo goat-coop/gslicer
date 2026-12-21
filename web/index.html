@@ -236,6 +236,14 @@
                             <span>Edge Wrap (mm)</span>
                             <input id="set-coast-distance" type="number" step="0.5" min="0" max="25" value="4.4" title="Tight circular wrap movement (mm) around the hot edge after retract to wind up stringing before crossing a gap">
                         </label>
+                        <label class="setting-field">
+                            <span>Bridge Flow (%)</span>
+                            <input id="set-bridge-flow" type="number" step="5" min="50" max="120" value="85" title="Extrusion over bridges on layer 1 and up; below 100% pulls the bead taut so it sags less">
+                        </label>
+                        <label class="setting-field">
+                            <span>Bridge Lead-in (mm)</span>
+                            <input id="set-bridge-lead-in" type="number" step="0.5" min="0" max="20" value="2.0" title="Extrusion before each bridge that already runs at bridge flow, so pressure has dropped when the nozzle leaves support">
+                        </label>
                         <label class="setting-field setting-check">
                             <span>Combing</span>
                             <input id="set-combing" type="checkbox" checked title="Route travel moves inside printed walls instead of crossing open air">

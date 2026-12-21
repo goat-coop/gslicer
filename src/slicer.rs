@@ -143,6 +143,8 @@ pub enum MoveKind {
 /// assert_eq!(fast.speed_override, Some(35.0));
 /// assert_eq!(fast.tool, 1);
 /// assert_eq!(fast.cmyk_mix, Some([0.5, 0.25, 0.25, 0.0]));
+/// assert_eq!(fast.flow_override, None);
+/// assert_eq!(fast.with_flow(0.85).flow_override, Some(0.85));
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct ToolpathSegment {
@@ -150,6 +152,8 @@ pub struct ToolpathSegment {
     pub end: Vec2,
     pub kind: MoveKind,
     pub speed_override: Option<f64>,
+    /// Extrusion multiplier for this segment on top of the layer flow, such as bridge flow.
+    pub flow_override: Option<f64>,
     pub tool: u8,
     pub cmyk_mix: Option<[f64; 4]>,
 }
@@ -162,6 +166,7 @@ impl ToolpathSegment {
             end,
             kind,
             speed_override: None,
+            flow_override: None,
             tool: 0,
             cmyk_mix: None,
         }
@@ -174,6 +179,7 @@ impl ToolpathSegment {
             end,
             kind,
             speed_override: Some(speed_mm_s),
+            flow_override: None,
             tool: 0,
             cmyk_mix: None,
         }
@@ -182,6 +188,12 @@ impl ToolpathSegment {
     /// Assigns an extruder tool index (`0` = primary/right, `1` = secondary/left).
     pub fn with_tool(mut self, tool: u8) -> Self {
         self.tool = tool;
+        self
+    }
+
+    /// Scales this segment's extrusion by `flow` on top of the layer flow.
+    pub fn with_flow(mut self, flow: f64) -> Self {
+        self.flow_override = Some(flow);
         self
     }
 
@@ -2343,6 +2355,8 @@ impl SliceJob {
                     &prev_layer.contours,
                     self.settings.first_layer_speed,
                     self.settings.extrusion_width,
+                    self.settings.bridge_flow,
+                    self.settings.bridge_flow_lead_in,
                 );
             }
         }
@@ -3863,29 +3877,153 @@ fn point_supported_by_contours(pt: Vec2, contours: &[Polyline2D], tol: f64) -> b
     inside
 }
 
+/// Splits extrusion segment `s` where it leaves or regains support from `prev_contours`, and
+/// says which pieces are bridges.
+///
+/// The ends and midpoint are tested first. Only when they disagree is the segment sampled every
+/// 0.25 mm, which keeps the cost low on layers that are all supported or all bridged. Unsupported
+/// stretches shorter than 0.4 mm are treated as supported, like a bridge segment shorter than that.
+fn split_at_support(s: &ToolpathSegment, prev_contours: &[Polyline2D], tol: f64) -> Vec<(ToolpathSegment, bool)> {
+    const MIN_BRIDGE: f64 = 0.4;
+    const STEP: f64 = 0.25;
+    let len = s.start.distance_to(s.end);
+    let at = |t: f64| Vec2::new(s.start.x + (s.end.x - s.start.x) * t, s.start.y + (s.end.y - s.start.y) * t);
+    let air = |t: f64| !point_supported_by_contours(at(t), prev_contours, tol);
+    let mid_air = air(0.5);
+    if len < MIN_BRIDGE {
+        return vec![(*s, false)];
+    }
+    if air(0.0) == mid_air && air(1.0) == mid_air {
+        return vec![(*s, mid_air)];
+    }
+    let n = ((len / STEP).ceil() as usize).clamp(2, 400);
+    let flags: Vec<bool> = (0..n).map(|k| air((k as f64 + 0.5) / n as f64)).collect();
+    // Runs of equal flags as (first sample, end sample, over air).
+    let mut runs: Vec<(usize, usize, bool)> = Vec::new();
+    for (k, &f) in flags.iter().enumerate() {
+        match runs.last_mut() {
+            Some(r) if r.2 == f => r.1 = k + 1,
+            _ => runs.push((k, k + 1, f)),
+        }
+    }
+    let piece = len / n as f64;
+    for r in &mut runs {
+        if r.2 && ((r.1 - r.0) as f64) * piece < MIN_BRIDGE {
+            r.2 = false;
+        }
+    }
+    let mut merged: Vec<(usize, usize, bool)> = Vec::new();
+    for r in runs {
+        match merged.last_mut() {
+            Some(m) if m.2 == r.2 => m.1 = r.1,
+            _ => merged.push(r),
+        }
+    }
+    merged
+        .into_iter()
+        .map(|(a, b, bridge)| {
+            let mut p = *s;
+            p.start = if a == 0 { s.start } else { at(a as f64 / n as f64) };
+            p.end = if b == n { s.end } else { at(b as f64 / n as f64) };
+            (p, bridge)
+        })
+        .collect()
+}
+
+/// Slows extrusions over air to `bridge_speed` and thins them to `bridge_flow`.
+///
+/// A bridge is extrusion that is not over the previous layer's `prev_contours`; segments are split
+/// where they leave support (`split_at_support`). Bridge flow below 1.0 stretches the bead between
+/// its anchors, and the tension keeps it from sagging. The hot end answers a flow change late, so
+/// flow drops `lead_in` mm before each bridge along the extrusion that leads into it, splitting the
+/// segment where the lead-in begins. That way the pressure has fallen by the time the nozzle leaves
+/// the support. After the bridge, flow returns to normal at once, and normal extrusion is expected
+/// to restore the pressure.
 fn apply_bridge_speed(
     layer: &mut SliceLayer,
     prev_contours: &[Polyline2D],
     bridge_speed: f64,
     ew: f64,
+    bridge_flow: f64,
+    lead_in: f64,
 ) {
     if prev_contours.is_empty() || bridge_speed <= 0.0 {
         return;
     }
     let tol = ew * 0.65;
-    for s in &mut layer.toolpaths {
-        if matches!(
+    let mut tps: Vec<ToolpathSegment> = Vec::with_capacity(layer.toolpaths.len());
+    let mut bridge: Vec<bool> = Vec::with_capacity(layer.toolpaths.len());
+    for s in &layer.toolpaths {
+        let candidate = matches!(
             s.kind,
             MoveKind::Perimeter | MoveKind::OuterPerimeter | MoveKind::SolidInfill | MoveKind::Infill
-        ) && s.speed_override.is_none()
-            && s.start.distance_to(s.end) >= 0.4
-        {
-            let mid = Vec2::new(0.5 * (s.start.x + s.end.x), 0.5 * (s.start.y + s.end.y));
-            if !point_supported_by_contours(mid, prev_contours, tol) {
-                s.speed_override = Some(bridge_speed);
+        ) && s.speed_override.is_none();
+        if !candidate {
+            tps.push(*s);
+            bridge.push(false);
+            continue;
+        }
+        for (mut p, is_bridge) in split_at_support(s, prev_contours, tol) {
+            if is_bridge {
+                p.speed_override = Some(bridge_speed);
             }
+            tps.push(p);
+            bridge.push(is_bridge);
         }
     }
+    let flow_active = bridge_flow.is_finite() && bridge_flow > 0.0 && (bridge_flow - 1.0).abs() > 1.0e-6;
+    if !flow_active || !bridge.contains(&true) {
+        layer.toolpaths = tps;
+        return;
+    }
+
+    // Walk backward from each bridge along connected extrusion to find the lead-in: for each
+    // segment, how many mm at its end run at bridge flow.
+    let lead_in = if lead_in.is_finite() { lead_in.max(0.0) } else { 0.0 };
+    let mut lead = vec![0.0_f64; tps.len()];
+    let mut rem = 0.0_f64;
+    for i in (0..tps.len()).rev() {
+        let s = &tps[i];
+        if bridge[i] {
+            rem = lead_in;
+            continue;
+        }
+        let joined = tps.get(i + 1).is_some_and(|n| {
+            n.kind != MoveKind::Travel && n.tool == s.tool && s.end.approx_eq(n.start, 1.0e-4)
+        });
+        if s.kind == MoveKind::Travel || !joined || rem <= 1.0e-6 {
+            rem = 0.0;
+            continue;
+        }
+        let len = s.start.distance_to(s.end);
+        lead[i] = rem.min(len);
+        rem -= lead[i];
+    }
+
+    let mut out = Vec::with_capacity(tps.len() + 8);
+    for (i, s) in tps.iter().enumerate() {
+        if bridge[i] {
+            out.push(s.with_flow(bridge_flow));
+            continue;
+        }
+        let len = s.start.distance_to(s.end);
+        let d = lead[i];
+        if d <= 1.0e-6 {
+            out.push(*s);
+        } else if d >= len - 1.0e-6 {
+            out.push(s.with_flow(bridge_flow));
+        } else {
+            let t = (len - d) / len;
+            let split = Vec2::new(s.start.x + (s.end.x - s.start.x) * t, s.start.y + (s.end.y - s.start.y) * t);
+            let mut head = *s;
+            head.end = split;
+            let mut tail = *s;
+            tail.start = split;
+            out.push(head);
+            out.push(tail.with_flow(bridge_flow));
+        }
+    }
+    layer.toolpaths = out;
 }
 
 fn select_wipe_wall_rings(loops: &[Polyline2D], model_index: usize) -> Vec<Polyline2D> {

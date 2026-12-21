@@ -561,6 +561,7 @@ impl GCodeEmitter {
             0.0
         };
         let min_e_step = profile.min_extrusion_step.max(0.0);
+        let half_width = 0.5 * settings.extrusion_width.max(0.2);
         let raft_offset = if settings.adhesion_type == AdhesionType::Raft {
             settings.raft_layers
         } else {
@@ -688,6 +689,13 @@ impl GCodeEmitter {
             prev_extrude_dir = None;
             prev_extrude_trail.clear();
             let e_per_mm = settings.extrusion_per_mm(layer.height, profile.filament_diameter) * flow;
+            // Layers 1+ carry only the wipe wall in `skirt`; on layer 0 it is the wall's floor.
+            let wall_rings: &[crate::Polyline2D] = if settings.adhesion_type == AdhesionType::WipeWall {
+                &layer.skirt
+            } else {
+                &[]
+            };
+            let mut exit_wrap_pending = false;
 
             for (tp_idx, s) in layer.toolpaths.iter().enumerate() {
                 if s.kind == MoveKind::Travel {
@@ -697,6 +705,17 @@ impl GCodeEmitter {
                             break;
                         }
                         d += next_tp.start.distance_to(next_tp.end);
+                    }
+                    let run_start = tp_idx == 0 || layer.toolpaths[tp_idx - 1].kind != MoveKind::Travel;
+                    if run_start {
+                        // A run is wall-bound when it touches the wipe wall: it goes there to print
+                        // the wall or wipes along it on the way to another island.
+                        exit_wrap_pending = coast_distance > 0.0
+                            && !wall_rings.is_empty()
+                            && layer.toolpaths[tp_idx..]
+                                .iter()
+                                .take_while(|t| t.kind == MoveKind::Travel)
+                                .any(|t| on_rings(t.end, wall_rings, 2.0 * half_width));
                     }
                     if !retracted
                         && settings.retract_length > 0.0
@@ -728,22 +747,52 @@ impl GCodeEmitter {
                         if settings.retract_pause_ms > 0 {
                             let _ = writeln!(out, "G4 P{}", settings.retract_pause_ms);
                         }
-                        emit_coast_loop(
+                        if let Some(pt) = emit_trail_edge_wrap(
                             &mut out,
                             &prev_extrude_trail,
                             &layer.contours,
+                            half_width,
                             coast_distance,
                             layer.index % 2 == 0,
                             layer_travel_f,
                             travel_cmd,
                             is_flashforge,
                             &mut last_f,
-                        );
+                        ) {
+                            cur_x = pt.x;
+                            cur_y = pt.y;
+                        }
                         prev_extrude_trail.clear();
                         if z_hop > 0.0 && !z_hopped {
                             let _ = writeln!(out, "{travel_cmd} Z{:.3} F1200", layer.z + z_hop);
                             last_f = Some(1200);
                             z_hopped = true;
+                        }
+                    }
+                    if exit_wrap_pending {
+                        let from = if cur_x.is_finite() && cur_y.is_finite() {
+                            Vec2::new(cur_x, cur_y)
+                        } else {
+                            s.start
+                        };
+                        // Once the nozzle is outside the model there is no edge left to wrap at.
+                        if !point_in_solid(from, &layer.contours)
+                            || emit_model_exit_wrap(
+                                &mut out,
+                                from,
+                                s.end,
+                                &layer.contours,
+                                half_width,
+                                coast_distance,
+                                layer.index % 2 == 0,
+                                layer_travel_f,
+                                travel_cmd,
+                                is_flashforge,
+                                &mut last_f,
+                            )
+                            .is_some()
+                        {
+                            exit_wrap_pending = false;
                         }
                     }
                     emit_travel(&mut out, s.end, layer_travel_f, travel_cmd, is_flashforge, &mut last_f);
@@ -781,10 +830,11 @@ impl GCodeEmitter {
                             tool_retract_amt[out_idx] = park_retract;
                         }
                         e_since_retract = 0.0;
-                        if let Some(pt) = emit_coast_loop(
+                        if let Some(pt) = emit_trail_edge_wrap(
                             &mut out,
                             &prev_extrude_trail,
                             &layer.contours,
+                            half_width,
                             coast_distance,
                             layer.index % 2 == 0,
                             layer_travel_f,
@@ -893,10 +943,11 @@ impl GCodeEmitter {
                             if settings.retract_pause_ms > 0 {
                                 let _ = writeln!(out, "G4 P{}", settings.retract_pause_ms);
                             }
-                            emit_coast_loop(
+                            emit_trail_edge_wrap(
                                 &mut out,
                                 &prev_extrude_trail,
                                 &layer.contours,
+                                half_width,
                                 coast_distance,
                                 layer.index % 2 == 0,
                                 layer_travel_f,
@@ -1001,11 +1052,12 @@ impl GCodeEmitter {
                                 .round()
                                 .max((min_cool_v * 60.0).round()) as i32
                         };
+                        let seg_flow = s.flow_override.filter(|f| f.is_finite() && *f > 0.0).unwrap_or(1.0);
                         emit_extrude_move(
                             &mut out,
                             s.start,
                             s.end,
-                            e_per_mm,
+                            e_per_mm * seg_flow,
                             seg_f,
                             profile.relative_extrusion,
                             is_flashforge,
@@ -1029,10 +1081,11 @@ impl GCodeEmitter {
                 }
             }
             if !prev_extrude_trail.is_empty() && coast_distance > 0.0 {
-                if let Some(pt) = emit_coast_loop(
+                if let Some(pt) = emit_trail_edge_wrap(
                     &mut out,
                     &prev_extrude_trail,
                     &layer.contours,
+                    half_width,
                     coast_distance,
                     layer.index % 2 == 0,
                     layer_travel_f,
@@ -1542,90 +1595,100 @@ fn emit_trail_retrace(
     final_pt
 }
 
-/// Emits tight circular **Edge Wrap** moves totaling `coast_distance` mm strictly inside the
-/// solid contour at the end of `trail` after retract, winding residual stringing onto the
-/// printed structure without poking into doorway or window airspace.
+/// Printed area an **Edge Wrap** orbit must stay on.
 ///
-/// When no circle fits inside `contours` (such as a single-wall wipe-wall ring), falls back to
-/// retracing backward along `trail` so the nozzle stays on the extruded bead.
-fn emit_coast_loop(
+/// A point is on the surface when it lies inside the layer's closed solid `contours`, or within
+/// `half_width` of the `bead` centerline just extruded. The bead is what lets a wrap orbit on a
+/// structure one bead wide, such as a wipe-wall ring or a thin wall, where no circle fits inside
+/// the model contours. An outer perimeter's bead lies inside its contour, so adding the bead never
+/// lets a wrap leave the model.
+struct WrapSurface<'a> {
+    contours: &'a [crate::Polyline2D],
+    bead: &'a [Vec2],
+    half_width: f64,
+}
+
+impl WrapSurface<'_> {
+    fn contains(&self, pt: Vec2) -> bool {
+        point_in_solid(pt, self.contours)
+            || self
+                .bead
+                .windows(2)
+                .any(|w| dist_to_segment(pt, w[0], w[1]) <= self.half_width)
+    }
+}
+
+fn dist_to_segment(pt: Vec2, a: Vec2, b: Vec2) -> f64 {
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    let len_sq = dx * dx + dy * dy;
+    if len_sq <= 1.0e-18 {
+        return pt.distance_to(a);
+    }
+    let t = (((pt.x - a.x) * dx + (pt.y - a.y) * dy) / len_sq).clamp(0.0, 1.0);
+    pt.distance_to(Vec2::new(a.x + dx * t, a.y + dy * t))
+}
+
+/// Emits **Edge Wrap**: tight octagonal orbits totaling `distance` mm that start and pass through
+/// `at`, winding the residual string onto printed plastic before the nozzle crosses a gap.
+///
+/// The octagon is the largest of a few radii (0.45 down to 0.10 mm) whose vertices all lie on
+/// `surface`. Circles to the left, right and behind `heading` are tried, so an orbit never pokes
+/// ahead into the gap the nozzle is about to cross. Returns the last point, or `None` when no
+/// octagon fits.
+#[allow(clippy::too_many_arguments)]
+fn emit_edge_wrap(
     out: &mut String,
-    trail: &[Vec2],
-    contours: &[crate::Polyline2D],
-    coast_distance: f64,
+    at: Vec2,
+    heading: Vec2,
+    surface: &WrapSurface,
+    distance: f64,
     ccw: bool,
     travel_f: i32,
     travel_cmd: &str,
     is_flashforge: bool,
     last_f: &mut Option<i32>,
 ) -> Option<Vec2> {
-    if coast_distance <= 1.0e-6 || trail.len() < 2 {
+    if distance <= 1.0e-6 {
         return None;
     }
-    let p = *trail.last().unwrap();
-    let prev = trail
-        .iter()
-        .rev()
-        .skip(1)
-        .copied()
-        .find(|q| p.distance_to(*q) > 1.0e-4)?;
-    let d = p.distance_to(prev);
-    let tx = (p.x - prev.x) / d;
-    let ty = (p.y - prev.y) / d;
-    let nlx = -ty;
-    let nly = tx;
-    let nrx = ty;
-    let nry = -tx;
+    let p = at;
+    let (tx, ty) = (heading.x, heading.y);
+    let (nlx, nly) = (-ty, tx);
+    let (nrx, nry) = (ty, -tx);
 
     const SIDES: usize = 8;
     let step_angle = (2.0 * std::f64::consts::PI / SIDES as f64) * if ccw { 1.0 } else { -1.0 };
 
-    let chosen = if contours.is_empty() {
-        let r = 0.5_f64;
-        Some((p.x - tx * r, p.y - ty * r, r))
-    } else {
-        let s = std::f64::consts::FRAC_1_SQRT_2;
-        let mut found = None;
-        'outer: for r in [0.45_f64, 0.30, 0.20] {
-            let candidates = [
-                (p.x + nlx * r, p.y + nly * r),
-                (p.x + nrx * r, p.y + nry * r),
-                (p.x + (nlx - tx) * (r * s), p.y + (nly - ty) * (r * s)),
-                (p.x + (nrx - tx) * (r * s), p.y + (nry - ty) * (r * s)),
-                (p.x - tx * r, p.y - ty * r),
-            ];
-            for (cx, cy) in candidates {
-                let base_angle = (p.y - cy).atan2(p.x - cx);
-                let fits = (1..SIDES).all(|step| {
-                    let a = base_angle + step_angle * (step as f64);
-                    point_in_solid(Vec2::new(cx + r * a.cos(), cy + r * a.sin()), contours)
-                });
-                if fits {
-                    found = Some((cx, cy, r));
-                    break 'outer;
-                }
+    let s = std::f64::consts::FRAC_1_SQRT_2;
+    let mut chosen = None;
+    'outer: for r in [0.45_f64, 0.30, 0.20, 0.15, 0.10] {
+        let candidates = [
+            (p.x + nlx * r, p.y + nly * r),
+            (p.x + nrx * r, p.y + nry * r),
+            (p.x + (nlx - tx) * (r * s), p.y + (nly - ty) * (r * s)),
+            (p.x + (nrx - tx) * (r * s), p.y + (nry - ty) * (r * s)),
+            (p.x - tx * r, p.y - ty * r),
+        ];
+        for (cx, cy) in candidates {
+            let base_angle = (p.y - cy).atan2(p.x - cx);
+            let fits = (1..SIDES).all(|step| {
+                let a = base_angle + step_angle * (step as f64);
+                surface.contains(Vec2::new(cx + r * a.cos(), cy + r * a.sin()))
+            });
+            if fits {
+                chosen = Some((cx, cy, r));
+                break 'outer;
             }
         }
-        found
-    };
-
-    let Some((cx, cy, r)) = chosen else {
-        return emit_trail_retrace(
-            out,
-            trail,
-            coast_distance,
-            travel_f,
-            travel_cmd,
-            is_flashforge,
-            last_f,
-        );
-    };
+    }
+    let (cx, cy, r) = chosen?;
 
     let base_angle = (p.y - cy).atan2(p.x - cx);
-    let mut rem = coast_distance;
+    let mut rem = distance;
     let mut cur = p;
     let mut final_pt: Option<Vec2> = None;
-    for step in 1..=256usize {
+    for step in 1..=4096usize {
         if rem <= 1.0e-4 {
             break;
         }
@@ -1650,6 +1713,164 @@ fn emit_coast_loop(
         }
     }
     final_pt
+}
+
+/// Emits **Edge Wrap** at the end of `trail`, the extrusion just finished, after retract.
+///
+/// The orbit may use the model `contours` and the `trail` bead itself, so it works the same on the
+/// model, on the wipe wall and on the prime tower. When no octagon fits, such as on a trail too
+/// short to hold one, the nozzle retraces backward along `trail` so it stays on the extruded bead.
+#[allow(clippy::too_many_arguments)]
+fn emit_trail_edge_wrap(
+    out: &mut String,
+    trail: &[Vec2],
+    contours: &[crate::Polyline2D],
+    half_width: f64,
+    coast_distance: f64,
+    ccw: bool,
+    travel_f: i32,
+    travel_cmd: &str,
+    is_flashforge: bool,
+    last_f: &mut Option<i32>,
+) -> Option<Vec2> {
+    if coast_distance <= 1.0e-6 || trail.len() < 2 {
+        return None;
+    }
+    let p = *trail.last().unwrap();
+    let prev = trail
+        .iter()
+        .rev()
+        .skip(1)
+        .copied()
+        .find(|q| p.distance_to(*q) > 1.0e-4)?;
+    let d = p.distance_to(prev);
+    let heading = Vec2::new((p.x - prev.x) / d, (p.y - prev.y) / d);
+    let surface = WrapSurface {
+        contours,
+        bead: trail,
+        half_width,
+    };
+    emit_edge_wrap(
+        out,
+        p,
+        heading,
+        &surface,
+        coast_distance,
+        ccw,
+        travel_f,
+        travel_cmd,
+        is_flashforge,
+        last_f,
+    )
+    .or_else(|| {
+        emit_trail_retrace(
+            out,
+            trail,
+            coast_distance,
+            travel_f,
+            travel_cmd,
+            is_flashforge,
+            last_f,
+        )
+    })
+}
+
+/// Returns the point just inside the model where the straight move `from -> to` leaves the solid
+/// `contours`, or `None` when the move does not start inside the model and end outside it.
+///
+/// The point sits `inset` mm back from the crossing, on the outer perimeter's bead, so an Edge
+/// Wrap there anchors the string to the edge it is about to leave.
+fn model_exit_point(from: Vec2, to: Vec2, contours: &[crate::Polyline2D], inset: f64) -> Option<Vec2> {
+    if !point_in_solid(from, contours) || point_in_solid(to, contours) {
+        return None;
+    }
+    let lerp = |t: f64| Vec2::new(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t);
+    // The first crossing matters, so scan forward before bisecting.
+    const STEPS: usize = 64;
+    let mut lo = 0.0_f64;
+    let mut hi = 1.0_f64;
+    for i in 1..=STEPS {
+        let t = i as f64 / STEPS as f64;
+        if !point_in_solid(lerp(t), contours) {
+            hi = t;
+            break;
+        }
+        lo = t;
+    }
+    for _ in 0..24 {
+        let mid = 0.5 * (lo + hi);
+        if point_in_solid(lerp(mid), contours) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let len = from.distance_to(to);
+    if len <= 1.0e-9 {
+        return None;
+    }
+    let t = (lo - inset / len).max(0.0);
+    Some(lerp(t))
+}
+
+/// Repeats **Edge Wrap** where a travel toward the wipe wall leaves the model.
+///
+/// The wrap after retract winds the string at the end of the extrusion, but a travel that combs
+/// inside the model can drag a fresh string out of the edge where it finally leaves. Moving to that
+/// edge and wrapping again anchors the string to the model instead of pulling it across to the
+/// wall. Returns the nozzle position when the move leaves the model, else `None` and emits nothing.
+#[allow(clippy::too_many_arguments)]
+fn emit_model_exit_wrap(
+    out: &mut String,
+    from: Vec2,
+    to: Vec2,
+    contours: &[crate::Polyline2D],
+    half_width: f64,
+    distance: f64,
+    ccw: bool,
+    travel_f: i32,
+    travel_cmd: &str,
+    is_flashforge: bool,
+    last_f: &mut Option<i32>,
+) -> Option<Vec2> {
+    let anchor = model_exit_point(from, to, contours, 1.5 * half_width)?;
+    if from.distance_to(anchor) > 1.0e-4 {
+        emit_travel(out, anchor, travel_f, travel_cmd, is_flashforge, last_f);
+    }
+    let len = anchor.distance_to(to);
+    if len <= 1.0e-9 {
+        return Some(anchor);
+    }
+    let heading = Vec2::new((to.x - anchor.x) / len, (to.y - anchor.y) / len);
+    let surface = WrapSurface {
+        contours,
+        bead: &[],
+        half_width,
+    };
+    Some(
+        emit_edge_wrap(
+            out,
+            anchor,
+            heading,
+            &surface,
+            distance,
+            ccw,
+            travel_f,
+            travel_cmd,
+            is_flashforge,
+            last_f,
+        )
+        .unwrap_or(anchor),
+    )
+}
+
+/// Returns true when `pt` lies within `tol` of one of the wipe-wall `rings`.
+fn on_rings(pt: Vec2, rings: &[crate::Polyline2D], tol: f64) -> bool {
+    rings.iter().any(|ring| {
+        let n = ring.points.len();
+        let edges = if ring.closed { n } else { n.saturating_sub(1) };
+        (0..edges).any(|i| dist_to_segment(pt, ring.points[i], ring.points[(i + 1) % n]) <= tol)
+    })
 }
 
 fn corner_speed_scale(prev_dir: Option<Vec2>, cur_dir: Vec2, next_dir: Option<Vec2>) -> f64 {

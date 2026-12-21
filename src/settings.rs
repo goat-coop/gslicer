@@ -551,6 +551,8 @@ impl PrinterProfile {
 /// assert!((s.retract_min_travel - 1.5).abs() < 1.0e-9);
 /// assert!((s.retract_min_extrusion - 0.25).abs() < 1.0e-9);
 /// assert!((s.coast_distance - 1.0).abs() < 1.0e-9);
+/// assert!((s.bridge_flow - 0.85).abs() < 1.0e-9);
+/// assert!((s.bridge_flow_lead_in - 2.0).abs() < 1.0e-9);
 /// assert!(s.combing);
 /// assert_eq!(s.z_hop, 0.0);
 /// assert_eq!(s.exhaust_fan_speed, 0);
@@ -598,6 +600,14 @@ fn default_coast_distance() -> f64 {
     1.0
 }
 
+fn default_bridge_flow() -> f64 {
+    0.85
+}
+
+fn default_bridge_flow_lead_in() -> f64 {
+    2.0
+}
+
 fn default_fuzzy_skin_thickness() -> f64 {
     0.3
 }
@@ -636,6 +646,14 @@ pub struct SliceSettings {
     /// Edge Wrap distance (mm): tight circular orbits around the hot edge after retract to wind up residual stringing before crossing a gap.
     #[serde(default = "default_coast_distance")]
     pub coast_distance: f64,
+    /// Extrusion multiplier over bridges on layer 1 and up. Below 1.0 the thinner bead is pulled
+    /// taut between its anchors, which reduces sag.
+    #[serde(default = "default_bridge_flow")]
+    pub bridge_flow: f64,
+    /// Distance (mm) of extrusion before each bridge that already runs at `bridge_flow`, so the
+    /// hot end's pressure has dropped by the time the nozzle leaves the support.
+    #[serde(default = "default_bridge_flow_lead_in")]
+    pub bridge_flow_lead_in: f64,
     pub z_hop: f64,
     #[serde(default)]
     pub combing: bool,
@@ -712,6 +730,8 @@ impl Default for SliceSettings {
             retract_min_travel: 1.5,
             retract_min_extrusion: 0.25,
             coast_distance: 1.0,
+            bridge_flow: default_bridge_flow(),
+            bridge_flow_lead_in: default_bridge_flow_lead_in(),
             z_hop: 0.0,
             combing: true,
             drool_level: default_drool_level(),
@@ -780,6 +800,9 @@ impl SliceSettings {
     /// s.retract_min_extrusion = -0.1;
     /// assert!(!s.validate());
     /// s.retract_min_extrusion = 0.25;
+    /// s.bridge_flow = 0.3;
+    /// assert!(!s.validate());
+    /// s.bridge_flow = 0.85;
     /// s.coast_distance = -0.1;
     /// assert!(!s.validate());
     /// s.coast_distance = 1.0;
@@ -880,6 +903,12 @@ impl SliceSettings {
             || !self.coast_distance.is_finite()
             || self.coast_distance < 0.0
             || self.coast_distance > 25.0
+            || !self.bridge_flow.is_finite()
+            || self.bridge_flow < 0.5
+            || self.bridge_flow > 1.2
+            || !self.bridge_flow_lead_in.is_finite()
+            || self.bridge_flow_lead_in < 0.0
+            || self.bridge_flow_lead_in > 20.0
             || self.retract_min_travel < 0.0
             || !self.retract_min_extrusion.is_finite()
             || self.retract_min_extrusion < 0.0

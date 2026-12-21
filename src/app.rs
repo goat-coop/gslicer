@@ -2529,6 +2529,8 @@ impl FrontendApp {
             retract_min_travel: 1.5,
             retract_min_extrusion: 0.25,
             coast_distance: parse_f64(&host.dom_get_value("set-coast-distance"), 1.0).clamp(0.0, 25.0),
+            bridge_flow: parse_f64(&host.dom_get_value("set-bridge-flow"), 85.0).clamp(50.0, 120.0) / 100.0,
+            bridge_flow_lead_in: parse_f64(&host.dom_get_value("set-bridge-lead-in"), 2.0).clamp(0.0, 20.0),
             z_hop,
             combing: self.combing_pref,
             drool_level: self.selected_drool_level,
@@ -3207,6 +3209,8 @@ mod tests {
         assert!((mix[0] - 1.0).abs() < 1.0e-6);
         assert!(settings.combing);
         assert!((settings.coast_distance - 4.4).abs() < 1.0e-6);
+        assert!((settings.bridge_flow - 0.85).abs() < 1.0e-6);
+        assert!((settings.bridge_flow_lead_in - 2.0).abs() < 1.0e-6);
         assert!(!settings.fuzzy_skin);
         assert!((settings.fuzzy_skin_thickness - 0.3).abs() < 1.0e-6);
         assert!((settings.fuzzy_skin_point_dist - 0.8).abs() < 1.0e-6);
