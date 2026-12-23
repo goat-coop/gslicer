@@ -1738,7 +1738,7 @@ impl Slicer {
                         Self::generate_skirt(
                             &layer.contours,
                             &layer.supports,
-                            settings.skirt_loops.max(5),
+                            settings.skirt_loops.max(7),
                             wall_dist,
                             settings.extrusion_width,
                         )
@@ -1760,7 +1760,7 @@ impl Slicer {
                 let all = Self::generate_skirt(
                     &layer.contours,
                     &layer.supports,
-                    settings.skirt_loops.max(5),
+                    settings.skirt_loops.max(7),
                     wall_dist,
                     settings.extrusion_width,
                 );
@@ -1977,7 +1977,7 @@ impl SliceJob {
                 job.raw_slices[0] = Some(segs0);
             }
             if let Some(hull) = mesh_shadow_hull(mesh, &support_pts) {
-                let loops = settings.skirt_loops.max(5);
+                let loops = settings.skirt_loops.max(7);
                 let wall_dist = settings
                     .skirt_distance
                     .max(6.0 + 2.0 * settings.drool_level.clamp(0.0, 1.0));
@@ -4027,16 +4027,16 @@ fn apply_bridge_speed(
 }
 
 fn select_wipe_wall_rings(loops: &[Polyline2D], model_index: usize) -> Vec<Polyline2D> {
-    if model_index == 0 || loops.len() < 5 {
+    if model_index == 0 || loops.len() < 7 {
         return loops.to_vec();
     }
-    // `generate_skirt` orders rings outermost-first: [5, 4, 3, 2, 1].
-    // Keep rings 5, 3, and 1 vertically for a wide, spaced 3-wall structure.
-    let base = loops.len() - 5;
+    // `generate_skirt` orders rings outermost-first: [7, 6, 5, 4, 3, 2, 1].
+    // Keep rings 6, 4, and 2 vertically (skipping 1, 3, 5, 7) for a wider anchored base.
+    let base = loops.len() - 7;
     vec![
-        loops[base].clone(),
-        loops[base + 2].clone(),
-        loops[base + 4].clone(),
+        loops[base + 1].clone(),
+        loops[base + 3].clone(),
+        loops[base + 5].clone(),
     ]
 }
 

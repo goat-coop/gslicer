@@ -2498,7 +2498,7 @@ impl FrontendApp {
                     .clamp(0, 5000) as usize;
                 let swap = (swap_n > 0).then_some(swap_n);
                 let tr = parse_f64(&host.dom_get_value("set-tool-retract"), 6.0).clamp(0.0, 20.0);
-                let drop = (parse_f64(&host.dom_get_value("set-standby-drop"), 40.0).round() as i64)
+                let drop = (parse_f64(&host.dom_get_value("set-standby-drop"), 50.0).round() as i64)
                     .clamp(0, 100) as i32;
                 (mt, st, swap, tr, drop)
             } else {

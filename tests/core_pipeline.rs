@@ -3293,20 +3293,20 @@ fn wipe_wall_extends_skirt_vertically_and_wipes_long_open_air_travels() {
     let layers = Slicer::slice_mesh(&pillars, &settings);
     assert!(layers.len() >= 4);
 
-    // Layer 0 anchors with 5 contiguous floor rings (5, 4, 3, 2, 1 outermost-first),
-    // and layers 1+ extend spaced rings 5, 3, and 1 vertically for a rigid 3-wall structure.
-    assert_eq!(layers[0].skirt.len(), 5);
-    let r5 = &layers[0].skirt[0];
-    let r3 = &layers[0].skirt[2];
-    let r1 = &layers[0].skirt[4];
+    // Layer 0 anchors with 7 contiguous floor rings (7, 6, 5, 4, 3, 2, 1 outermost-first),
+    // and layers 1+ extend spaced rings 6, 4, and 2 vertically (skipping 1, 3, 5, 7).
+    assert_eq!(layers[0].skirt.len(), 7);
+    let r6 = &layers[0].skirt[1];
+    let r4 = &layers[0].skirt[3];
+    let r2 = &layers[0].skirt[5];
     for l in &layers[1..] {
         assert_eq!(
             l.skirt.len(),
             3,
-            "Expected 3 spaced wipe wall loops (1, 3, 5) on layer {}",
+            "Expected 3 spaced wipe wall loops (2, 4, 6) on layer {}",
             l.index
         );
-        for (actual, expected) in [(&l.skirt[0], r5), (&l.skirt[1], r3), (&l.skirt[2], r1)] {
+        for (actual, expected) in [(&l.skirt[0], r6), (&l.skirt[1], r4), (&l.skirt[2], r2)] {
             assert_eq!(actual.points.len(), expected.points.len());
             assert!((actual.points[0].x - expected.points[0].x).abs() < 1.0e-6);
             assert!((actual.points[0].y - expected.points[0].y).abs() < 1.0e-6);
@@ -3357,7 +3357,7 @@ fn dual_extruder_wipe_wall_wipes_both_active_and_inactive_tools_with_coasting() 
     assert_eq!(dual.distinct_tools(), vec![0, 1]);
 
     let mut settings = SliceSettings::default();
-    assert_eq!(settings.tool_standby_temp_drop, 40);
+    assert_eq!(settings.tool_standby_temp_drop, 50);
     settings.layer_height = 1.0;
     settings.first_layer_height = 1.0;
     settings.adhesion_type = AdhesionType::WipeWall;
@@ -3396,8 +3396,8 @@ fn dual_extruder_wipe_wall_wipes_both_active_and_inactive_tools_with_coasting() 
     assert!(l2_skirt_tools.contains(&1), "Tool 1 must print wipe wall on layer 2");
 
     // Emit FlashForge Dreamer G-code at 240C PET-G:
-    // - Start G-code heats T0 to 240C (M6 T0) and holds T1 at 200C standby (no M6 T1).
-    // - On layer 2 tool switch, T0 cools to 200C, carriage parks beyond the wipe wall in Y
+    // - Start G-code heats T0 to 240C (M6 T0) and holds T1 at 190C standby (no M6 T1).
+    // - On layer 2 tool switch, T0 cools to 190C, carriage parks beyond the wipe wall in Y
     //   BEFORE reheating T1 to 240C (M6 T1), then travels onto T1's wipe wall; both tools coast after retract.
     let mut profile = FlashForge::dreamer_profile("dreamer", "Dreamer", "192.168.4.25", 8899);
     profile.hotend_temp = 240;
@@ -3405,7 +3405,7 @@ fn dual_extruder_wipe_wall_wipes_both_active_and_inactive_tools_with_coasting() 
     let gcode = GCodeEmitter::emit(&layers, &profile, &settings);
     let start_body = gcode.split(";LAYER:0").next().unwrap();
     assert!(start_body.contains("M104 S240 T0"), "Start must heat T0 to 240C:\n{start_body}");
-    assert!(start_body.contains("M104 S200 T1"), "Start must hold T1 at 200C standby:\n{start_body}");
+    assert!(start_body.contains("M104 S190 T1"), "Start must hold T1 at 190C standby:\n{start_body}");
     assert!(start_body.contains("M6 T0"), "Start must wait on active T0:\n{start_body}");
     assert!(!start_body.contains("M6 T1"), "Start must not wait on standby T1:\n{start_body}");
 
@@ -3416,7 +3416,7 @@ fn dual_extruder_wipe_wall_wipes_both_active_and_inactive_tools_with_coasting() 
         .split(";LAYER:3")
         .next()
         .unwrap();
-    assert!(l2_body.contains("M104 S200 T0"), "T0 must drop to 200C standby:\n{l2_body}");
+    assert!(l2_body.contains("M104 S190 T0"), "T0 must drop to 190C standby:\n{l2_body}");
     let switch_idx = l2_body.find("M108 T1").expect("Expected tool switch to T1");
     let heat_idx = l2_body.find("M104 S240 T1").expect("Expected T1 reheat to 240C");
     let wait_idx = l2_body.find("M6 T1").expect("Expected M6 T1 wait");
