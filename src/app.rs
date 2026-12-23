@@ -229,6 +229,7 @@ pub struct FrontendApp {
     upload_retry_pending: bool,
     channels: BTreeMap<u16, ActiveChannel>,
     busy_printers: BTreeSet<String>,
+    pending_upload: Option<PendingUpload>,
     toast_deadline_ms: f64,
     add_form_open: bool,
     show_mesh_pref: bool,
@@ -240,6 +241,12 @@ pub struct FrontendApp {
     selected_outer_perimeter_speed: f64,
     selected_exhaust_fan_speed: u8,
     selected_drool_level: f64,
+}
+
+#[derive(Debug, Clone)]
+struct PendingUpload {
+    printer_id: String,
+    start_after: bool,
 }
 
 impl Default for FrontendApp {
@@ -276,6 +283,7 @@ impl FrontendApp {
             upload_retry_pending: false,
             channels: BTreeMap::new(),
             busy_printers: BTreeSet::new(),
+            pending_upload: None,
             toast_deadline_ms: 0.0,
             add_form_open: false,
             show_mesh_pref: true,
@@ -1057,6 +1065,7 @@ impl FrontendApp {
                 self.sync_active_profile_from_printer(host, selected.as_ref());
                 self.render_printers(host);
                 self.sync_controls(host);
+                self.maybe_start_pending_upload(host);
             }
             WsServerMsg::PrinterStatus { printer: Some(p) } => {
                 let mut resume_cids = Vec::new();
@@ -1089,6 +1098,7 @@ impl FrontendApp {
                         self.pump_channel(host, cid);
                     }
                 }
+                self.maybe_start_pending_upload(host);
             }
             WsServerMsg::PrinterStatus { printer: None } => {}
             WsServerMsg::ChannelOpened { channel_id } => {
@@ -1253,6 +1263,7 @@ impl FrontendApp {
         };
 
         self.slicing = true;
+        self.pending_upload = None;
         self.sliced_layers = 0;
         self.sliced_settings = None;
         self.packaged_key.clear();
@@ -1553,6 +1564,25 @@ impl FrontendApp {
             self.show_toast(host, &format!("Upload failed: {err}"), true, 3500);
             return;
         }
+        if matches!(
+            printer.phase,
+            PrinterPhaseView::Printing { .. }
+                | PrinterPhaseView::Uploading { .. }
+                | PrinterPhaseView::DoneNeedsClear { .. }
+        ) {
+            self.pending_upload = Some(PendingUpload {
+                printer_id: printer.id.clone(),
+                start_after,
+            });
+            self.show_toast(
+                host,
+                &format!("Printer '{}' is busy — waiting to print once ready", printer.name),
+                false,
+                4000,
+            );
+            self.sync_controls(host);
+            return;
+        }
         let Some((filename, data)) = self.runtime.last_package.clone() else {
             self.show_toast(host, "No packaged job available", true, 3500);
             return;
@@ -1574,6 +1604,24 @@ impl FrontendApp {
                 start_after,
             },
         );
+    }
+
+    fn maybe_start_pending_upload(&mut self, host: &mut impl FrontendHost) {
+        let Some(pending) = self.pending_upload.clone() else {
+            return;
+        };
+        if !self.ws_connected || self.busy_printers.contains(&pending.printer_id) {
+            return;
+        }
+        let is_ready = self
+            .printers
+            .iter()
+            .any(|p| p.id == pending.printer_id && matches!(p.phase, PrinterPhaseView::Ready));
+        if is_ready {
+            self.pending_upload = None;
+            self.selected_printer_id = Some(pending.printer_id);
+            self.start_upload(host, pending.start_after);
+        }
     }
 
     fn start_control_op(
@@ -3515,5 +3563,68 @@ mod tests {
         assert!(!app.channels.contains_key(&2));
         let last_toast = host.texts.get("toast-bar").map(String::as_str).unwrap_or("");
         assert!(last_toast.contains("Timed out waiting for bridge"), "unexpected toast: {last_toast}");
+    }
+
+    #[test]
+    fn upload_waits_while_printer_is_printing_and_starts_when_ready() {
+        let mut host = MockHost::default();
+        let mut app = FrontendApp::new();
+        app.init(&mut host);
+        app.on_ws_open(&mut host);
+        let printing_snap = r#"{
+            "type": "printers_snapshot",
+            "printers": [{
+                "id": "adv3",
+                "name": "Adventure 3",
+                "model": "flashforge-adventurer-3-lite",
+                "driver_id": "flashforge",
+                "host": "192.168.4.18",
+                "port": 8899,
+                "phase": {
+                    "state": "printing",
+                    "percent": 40,
+                    "progress_bytes": 400,
+                    "total_bytes": 1000,
+                    "filename": "other.gx"
+                }
+            }]
+        }"#;
+        app.on_ws_text(&mut host, printing_snap);
+
+        app.load_demo_cube(&mut host);
+        app.on_click(&mut host, "btn-slice");
+        while app.slicing {
+            host.now += 20.0;
+            app.on_frame(&mut host);
+        }
+
+        host.ws_sent_text.clear();
+        app.on_click(&mut host, "btn-upload-print");
+        assert!(app.pending_upload.is_some(), "Expected upload to wait while printer is printing");
+        assert!(
+            !host.ws_sent_text.iter().any(|m| m.contains("open_channel")),
+            "Must not open an upload channel while printer is printing: {:?}",
+            host.ws_sent_text
+        );
+
+        let ready_status = r#"{
+            "type": "printer_status",
+            "printer": {
+                "id": "adv3",
+                "name": "Adventure 3",
+                "model": "flashforge-adventurer-3-lite",
+                "driver_id": "flashforge",
+                "host": "192.168.4.18",
+                "port": 8899,
+                "phase": { "state": "ready" }
+            }
+        }"#;
+        app.on_ws_text(&mut host, ready_status);
+        assert!(app.pending_upload.is_none(), "Pending upload should clear once started");
+        assert!(
+            host.ws_sent_text.iter().any(|m| m.contains("open_channel") && m.contains("upload")),
+            "Expected pending upload to start automatically when printer becomes ready: {:?}",
+            host.ws_sent_text
+        );
     }
 }
