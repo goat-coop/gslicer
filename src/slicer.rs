@@ -1484,6 +1484,7 @@ impl Slicer {
         }
 
         let mut is_outer_perim = Vec::new();
+        let mut fuzzy_walls = Vec::new();
         let mut perim_levels: Vec<Vec<(Polyline2D, usize)>> = Vec::with_capacity(
             (settings.perimeters as usize).max(1),
         );
@@ -1510,10 +1511,11 @@ impl Slicer {
         }
         let mut outer_alive = vec![true; layer.contours.len()];
         if settings.perimeters > 0 {
-            for loops in &perim_k0 {
+            for (loops, hole) in perim_k0.iter().zip(&is_hole) {
                 for lp in loops {
                     layer.perimeters.push(lp.clone());
                     is_outer_perim.push(true);
+                    fuzzy_walls.push(settings.fuzzy_skin_inside || !hole);
                 }
             }
         }
@@ -1776,6 +1778,13 @@ impl Slicer {
             .map(|(lp, _)| lp.clone())
             .collect();
 
+        let fuzzy_skin = settings.fuzzy_skin.then(|| FuzzySkin {
+            thickness: settings.fuzzy_skin_thickness,
+            point_dist: settings
+                .fuzzy_skin_point_dist
+                .max(settings.extrusion_width * FUZZY_MIN_SPACING),
+            walls: &fuzzy_walls,
+        });
         build_layer_toolpaths(
             &mut layer,
             &is_outer_perim,
@@ -1794,9 +1803,7 @@ impl Slicer {
             settings.drool_level,
             settings.max_unwiped_travel_mm(),
             settings.adhesion_type == AdhesionType::WipeWall,
-            settings
-                .fuzzy_skin
-                .then_some((settings.fuzzy_skin_thickness, settings.fuzzy_skin_point_dist)),
+            fuzzy_skin.as_ref(),
             &perim_k0,
             &inner_comb_loops,
             prev_end_pos,
@@ -4237,7 +4244,26 @@ fn fuzzy_unit_noise(seed: u64, edge_idx: usize, step_idx: usize) -> f64 {
     unit * 2.0 - 1.0
 }
 
-/// Subdivides an outer perimeter edge-by-edge and offsets intermediate samples along the edge normal.
+/// Closest fuzzy skin points, as a fraction of the extrusion width.
+///
+/// A bead smears out detail narrower than itself, so closer points add G-code and slow the
+/// printer at every corner without adding texture. They also extrude less than one
+/// `min_extrusion_step` each, which leaves moves without an `E` word.
+const FUZZY_MIN_SPACING: f64 = 0.75;
+
+/// Fuzzy skin points closer to a straight line than this fraction of the thickness are dropped.
+const FUZZY_SIMPLIFY: f64 = 0.25;
+
+/// Fuzzy skin for one layer.
+struct FuzzySkin<'a> {
+    thickness: f64,
+    point_dist: f64,
+    /// Which entries of `SliceLayer::perimeters` get the texture.
+    walls: &'a [bool],
+}
+
+/// Subdivides an outer perimeter edge-by-edge and offsets intermediate samples along the edge normal,
+/// then drops the points that barely change the path.
 fn fuzz_outer_polyline(
     poly: &Polyline2D,
     thickness: f64,
@@ -4280,10 +4306,11 @@ fn fuzz_outer_polyline(
             points.push(last);
         }
     }
-    Polyline2D {
+    let fuzzed = Polyline2D {
         points,
         closed: poly.closed,
-    }
+    };
+    Slicer::simplify_contour(&fuzzed, thickness * FUZZY_SIMPLIFY)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4295,7 +4322,7 @@ fn append_model_layer_moves(
     solid_connect_max: f64,
     depths: &[usize],
     model_tool: u8,
-    fuzzy_skin: Option<(f64, f64)>,
+    fuzzy_skin: Option<&FuzzySkin>,
     cur_pos: &mut Option<Vec2>,
 ) {
     let reverse_dir = layer.index % 2 == 1;
@@ -4318,11 +4345,11 @@ fn append_model_layer_moves(
                 return None;
             }
             Some(match fuzzy_skin {
-                Some((thickness, point_dist)) => {
+                Some(fuzzy) if fuzzy.walls.get(idx).copied().unwrap_or(false) => {
                     let seed = ((layer.index as u64) << 32) ^ (idx as u64).wrapping_add(1);
-                    fuzz_outer_polyline(poly, thickness, point_dist, seed)
+                    fuzz_outer_polyline(poly, fuzzy.thickness, fuzzy.point_dist, seed)
                 }
-                None => poly.clone(),
+                _ => poly.clone(),
             })
         })
         .collect();
@@ -4467,7 +4494,7 @@ fn build_layer_toolpaths(
     drool_level: f64,
     max_unwiped_travel: f64,
     use_wipe_wall: bool,
-    fuzzy_skin: Option<(f64, f64)>,
+    fuzzy_skin: Option<&FuzzySkin>,
     perim_k0: &[Vec<Polyline2D>],
     inner_comb_loops: &[Polyline2D],
     prev_end_pos: Option<Vec2>,

@@ -236,6 +236,7 @@ pub struct FrontendApp {
     show_travel_pref: bool,
     combing_pref: bool,
     fuzzy_skin_pref: bool,
+    fuzzy_skin_inside_pref: bool,
     settings_overrides: Option<serde_json::Map<String, serde_json::Value>>,
     selected_retract_length: f64,
     selected_outer_perimeter_speed: f64,
@@ -290,6 +291,7 @@ impl FrontendApp {
             show_travel_pref: false,
             combing_pref: true,
             fuzzy_skin_pref: false,
+            fuzzy_skin_inside_pref: false,
             settings_overrides: None,
             selected_retract_length: 0.8,
             selected_outer_perimeter_speed: 22.0,
@@ -471,6 +473,9 @@ impl FrontendApp {
             }
             "set-fuzzy-skin" => {
                 self.fuzzy_skin_pref = host.dom_get_checked("set-fuzzy-skin");
+            }
+            "set-fuzzy-inside" => {
+                self.fuzzy_skin_inside_pref = host.dom_get_checked("set-fuzzy-inside");
             }
             "set-cmyk-color" => {
                 let hex = host.dom_get_value("set-cmyk-color");
@@ -2583,10 +2588,11 @@ impl FrontendApp {
             combing: self.combing_pref,
             drool_level: self.selected_drool_level,
             fuzzy_skin: self.fuzzy_skin_pref,
-            fuzzy_skin_thickness: parse_f64(&host.dom_get_value("set-fuzzy-thickness"), 0.3)
+            fuzzy_skin_thickness: parse_f64(&host.dom_get_value("set-fuzzy-thickness"), 0.2)
                 .clamp(0.0, 2.0),
-            fuzzy_skin_point_dist: parse_f64(&host.dom_get_value("set-fuzzy-point-dist"), 0.8)
+            fuzzy_skin_point_dist: parse_f64(&host.dom_get_value("set-fuzzy-point-dist"), 0.2)
                 .clamp(0.1, 10.0),
+            fuzzy_skin_inside: self.fuzzy_skin_inside_pref,
             cmyk_mix,
             purge_line: true,
             adhesion_type,
@@ -3260,8 +3266,12 @@ mod tests {
         assert!((settings.bridge_flow - 0.85).abs() < 1.0e-6);
         assert!((settings.bridge_flow_lead_in - 2.0).abs() < 1.0e-6);
         assert!(!settings.fuzzy_skin);
-        assert!((settings.fuzzy_skin_thickness - 0.3).abs() < 1.0e-6);
-        assert!((settings.fuzzy_skin_point_dist - 0.8).abs() < 1.0e-6);
+        assert!((settings.fuzzy_skin_thickness - 0.2).abs() < 1.0e-6);
+        assert!((settings.fuzzy_skin_point_dist - 0.2).abs() < 1.0e-6);
+        assert!(!settings.fuzzy_skin_inside);
+        host.checked.insert("set-fuzzy-inside".into(), true);
+        app.on_input(&mut host, "set-fuzzy-inside");
+        assert!(app.read_slice_settings(&mut host).fuzzy_skin_inside);
 
         assert_eq!(app.apply_settings_overrides(r#"{"fuzzy_skin": true, "fuzzy_skin_thickness": 0.45}"#), 0);
         let overridden = app.read_slice_settings(&mut host);

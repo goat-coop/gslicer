@@ -258,11 +258,15 @@
                         </label>
                         <label class="setting-field">
                             <span>Fuzzy Thickness (mm)</span>
-                            <input id="set-fuzzy-thickness" type="number" step="0.05" min="0" max="2" value="0.3" title="Maximum lateral displacement in mm for fuzzy skin">
+                            <input id="set-fuzzy-thickness" type="number" step="0.05" min="0" max="2" value="0.2" title="Maximum lateral displacement in mm for fuzzy skin">
                         </label>
                         <label class="setting-field">
                             <span>Fuzzy Point Dist (mm)</span>
-                            <input id="set-fuzzy-point-dist" type="number" step="0.1" min="0.1" max="10" value="0.8" title="Spacing between fuzzy skin sample points along outer perimeters">
+                            <input id="set-fuzzy-point-dist" type="number" step="0.05" min="0.1" max="10" value="0.2" title="Spacing between fuzzy skin sample points along outer perimeters, limited to 3/4 of the line width because closer points only slow the print">
+                        </label>
+                        <label class="setting-field setting-check">
+                            <span>Fuzzy Inside</span>
+                            <input id="set-fuzzy-inside" type="checkbox" title="Also texture the walls of holes and cavities, which makes larger files and slower prints">
                         </label>
                     </div>
                 </div>
