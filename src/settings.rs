@@ -673,6 +673,10 @@ pub struct SliceSettings {
     /// Also texture the walls of holes and cavities, which are otherwise left smooth.
     #[serde(default)]
     pub fuzzy_skin_inside: bool,
+    /// 1-based layer numbers (matching the Layer Preview slider) where the print parks off the
+    /// model and emits `M25` before starting that layer so the user can change filament.
+    #[serde(default)]
+    pub pause_layers: Vec<usize>,
     #[serde(default)]
     pub cmyk_mix: Option<[f64; 4]>,
     pub purge_line: bool,
@@ -743,6 +747,7 @@ impl Default for SliceSettings {
             fuzzy_skin_thickness: default_fuzzy_skin_thickness(),
             fuzzy_skin_point_dist: default_fuzzy_skin_point_dist(),
             fuzzy_skin_inside: false,
+            pause_layers: Vec::new(),
             cmyk_mix: None,
             purge_line: true,
             adhesion_type: AdhesionType::Skirt,
@@ -962,7 +967,30 @@ impl SliceSettings {
         if !self.support_z_gap.is_finite() || self.support_z_gap < 0.0 {
             return false;
         }
+        if self.pause_layers.iter().any(|&l| l == 0 || l > 100_000) {
+            return false;
+        }
         true
+    }
+
+    /// Parses comma- or whitespace-separated 1-based layer numbers for filament-change pauses.
+    ///
+    /// Invalid or zero tokens are ignored, and the result is sorted and deduplicated.
+    ///
+    /// ```
+    /// use gslicer::SliceSettings;
+    /// assert_eq!(SliceSettings::parse_pause_layers("12, 6, 18, 12, 0, abc"), vec![6, 12, 18]);
+    /// assert!(SliceSettings::parse_pause_layers("").is_empty());
+    /// ```
+    pub fn parse_pause_layers(raw: &str) -> Vec<usize> {
+        let mut layers: Vec<usize> = raw
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter_map(|tok| tok.trim().parse::<usize>().ok())
+            .filter(|&n| n >= 1 && n <= 100_000)
+            .collect();
+        layers.sort_unstable();
+        layers.dedup();
+        layers
     }
 
     /// Converts a `#RRGGBB` hex color string into normalized `[C, M, Y, K]` weights summing to `1.0`.

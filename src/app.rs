@@ -2593,6 +2593,7 @@ impl FrontendApp {
             fuzzy_skin_point_dist: parse_f64(&host.dom_get_value("set-fuzzy-point-dist"), 0.2)
                 .clamp(0.1, 10.0),
             fuzzy_skin_inside: self.fuzzy_skin_inside_pref,
+            pause_layers: SliceSettings::parse_pause_layers(&host.dom_get_value("set-pause-layers")),
             cmyk_mix,
             purge_line: true,
             adhesion_type,
@@ -3255,8 +3256,10 @@ mod tests {
         host.checked.insert("set-cmyk-enable".into(), true);
         host.values.insert("set-cmyk-color".into(), "#00ffff".into());
         app.on_input(&mut host, "set-cmyk-color");
+        host.values.insert("set-pause-layers".into(), "6, 12, 18, 24".into());
 
         let settings = app.read_slice_settings(&mut host);
+        assert_eq!(settings.pause_layers, vec![6, 12, 18, 24]);
         assert_eq!(settings.model_tool, 7);
         assert_eq!(settings.support_tool, Some(5));
         let mix = settings.cmyk_mix.expect("CMYK mix should be populated");

@@ -4072,3 +4072,66 @@ fn bridge_flow_scales_extrusion_per_segment() {
     let bridged = e_of("20.000");
     assert!((bridged - 0.5 * normal).abs() < 1.0e-4, "normal {normal}, bridged {bridged}");
 }
+
+#[test]
+fn pause_at_layers_parks_off_print_emits_m25_and_resets_extrusion() {
+    let mut layer0 = SliceLayer::new(0, 0.2, 0.2);
+    layer0.toolpaths.push(ToolpathSegment::new(
+        Vec2::new(-5.0, -5.0),
+        Vec2::new(5.0, -5.0),
+        MoveKind::OuterPerimeter,
+    ));
+    let mut layer1 = SliceLayer::new(1, 0.4, 0.2);
+    layer1.toolpaths.push(ToolpathSegment::new(
+        Vec2::new(-5.0, -5.0),
+        Vec2::new(5.0, -5.0),
+        MoveKind::OuterPerimeter,
+    ));
+    let mut layer2 = SliceLayer::new(2, 0.6, 0.2);
+    layer2.toolpaths.push(ToolpathSegment::new(
+        Vec2::new(-5.0, -5.0),
+        Vec2::new(5.0, -5.0),
+        MoveKind::OuterPerimeter,
+    ));
+
+    let mut profile = PrinterProfile::default();
+    profile.bed_width = 150.0;
+    profile.bed_depth = 150.0;
+    profile.origin_mode = OriginMode::Center;
+    profile.dialect = "flashforge-gx".into();
+    let mut settings = SliceSettings::default();
+    settings.purge_line = false;
+    // Layer 1 (index 0) is ignored; layer 2 (index 1) and layer 3 (index 2) pause.
+    settings.pause_layers = vec![1, 2, 3];
+
+    let gcode = GCodeEmitter::emit(&[layer0, layer1, layer2], &profile, &settings);
+    assert!(!gcode.contains(";PAUSE_AT_LAYER:1"));
+    assert!(gcode.contains(";PAUSE_AT_LAYER:2"));
+    assert!(gcode.contains(";PAUSE_AT_LAYER:3"));
+    assert_eq!(gcode.matches("\nM25\n").count(), 2);
+
+    // Pause raises Z safely, parks off the [-5..5] model onto the bed corner, emits M25,
+    // and re-asserts M82 + G92 E0 before dropping to the next layer.
+    assert!(gcode.contains(";PAUSE_AT_LAYER:2\n"));
+    let pause2_block = gcode
+        .split(";PAUSE_AT_LAYER:2\n")
+        .nth(1)
+        .unwrap()
+        .split(";LAYER:1\n")
+        .next()
+        .unwrap();
+    assert!(pause2_block.contains("Z5.400"), "expected +5mm Z lift:\n{pause2_block}");
+    assert!(
+        pause2_block.contains("X-71.000 Y-71.000"),
+        "expected front-left off-print park:\n{pause2_block}"
+    );
+    assert!(pause2_block.contains("M25\nM82\nG92 E0\n"), "{pause2_block}");
+    for line in gcode.lines() {
+        for tok in line.split_whitespace() {
+            if let Some(val) = tok.strip_prefix('E') {
+                let e: f64 = val.parse().unwrap();
+                assert!(e >= 0.0, "negative M82 E on line '{line}'");
+            }
+        }
+    }
+}

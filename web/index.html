@@ -203,6 +203,10 @@
                             <span>Standby Drop (°C)</span>
                             <input id="set-standby-drop" type="number" step="5" min="0" max="100" value="50" title="Temperature drop (°C) for idle nozzle during multi-tool prints (50 °C holds 240 °C PET-G at 190 °C standby; 0 = keep hot)">
                         </label>
+                        <label class="setting-field">
+                            <span>Pause at Layers</span>
+                            <input id="set-pause-layers" type="text" value="" placeholder="e.g. 6, 12, 18, 24" title="Comma-separated 1-based layer numbers (matching the Layer Preview slider) to park off the print and emit M25 for filament swaps">
+                        </label>
                     </div>
                 </div>
 

@@ -403,6 +403,8 @@ impl GCodeEmitter {
         let mut initial_tool: Option<u8> = None;
         let mut max_abs_x = 0.0_f64;
         let mut max_abs_y = 0.0_f64;
+        let mut print_min_x = f64::INFINITY;
+        let mut print_max_x = f64::NEG_INFINITY;
         let mut print_min_y = f64::INFINITY;
         let mut print_max_y = f64::NEG_INFINITY;
         let mut max_z = 0.0_f64;
@@ -411,6 +413,8 @@ impl GCodeEmitter {
             for s in &layer.toolpaths {
                 max_abs_x = max_abs_x.max(s.start.x.abs()).max(s.end.x.abs());
                 max_abs_y = max_abs_y.max(s.start.y.abs()).max(s.end.y.abs());
+                print_min_x = print_min_x.min(s.start.x).min(s.end.x);
+                print_max_x = print_max_x.max(s.start.x).max(s.end.x);
                 print_min_y = print_min_y.min(s.start.y).min(s.end.y);
                 print_max_y = print_max_y.max(s.start.y).max(s.end.y);
                 if s.kind != MoveKind::Travel {
@@ -641,6 +645,69 @@ impl GCodeEmitter {
         }
 
         for layer in layers {
+            let mut layer_last_f: Option<i32> = None;
+            let pause_layer_num = layer.index + 1;
+            if layer.index > 0 && settings.pause_layers.contains(&pause_layer_num) {
+                let _ = writeln!(out, ";PAUSE_AT_LAYER:{pause_layer_num}");
+                if !retracted && settings.retract_length > 0.0 {
+                    if profile.relative_extrusion {
+                        emit_retract(
+                            &mut out,
+                            -settings.retract_length,
+                            retract_f,
+                            is_flashforge,
+                            &mut layer_last_f,
+                        );
+                    } else {
+                        emit_m82_retract(
+                            &mut out,
+                            &mut e_pos,
+                            settings.retract_length,
+                            retract_f,
+                            is_flashforge,
+                            &mut layer_last_f,
+                        );
+                    }
+                }
+                let pause_z = (layer.z + 5.0).min(profile.bed_height);
+                let _ = writeln!(out, "{travel_cmd} Z{pause_z:.3} F1200");
+                let park_pt = pause_park_point(
+                    print_min_x,
+                    print_max_x,
+                    print_min_y,
+                    print_max_y,
+                    bed_min_x,
+                    bed_max_x,
+                    bed_min_y,
+                    bed_max_y,
+                );
+                emit_travel(
+                    &mut out,
+                    park_pt,
+                    travel_f,
+                    travel_cmd,
+                    is_flashforge,
+                    &mut layer_last_f,
+                );
+                cur_x = park_pt.x;
+                cur_y = park_pt.y;
+                prev_extrude_trail.clear();
+                let _ = writeln!(out, "M25");
+                // After a manual filament swap and purge, re-zero E so the resume does not
+                // un-retract onto a freshly primed nozzle.
+                e_pos = 0.0;
+                e_residual = 0.0;
+                e_since_retract = 0.0;
+                retracted = false;
+                tool_retracted[active_tool as usize] = false;
+                tool_retract_amt[active_tool as usize] = 0.0;
+                if profile.relative_extrusion {
+                    let _ = writeln!(out, "M83");
+                } else {
+                    let _ = writeln!(out, "M82");
+                    let _ = writeln!(out, "G92 E0");
+                }
+            }
             let target_z = if z_hopped { layer.z + z_hop } else { layer.z };
             let _ = writeln!(
                 out,
@@ -1446,6 +1513,39 @@ fn emit_retract(
         let _ = writeln!(out, "G1 E{e_val:.5} F{feedrate}");
     }
     *last_f = Some(feedrate);
+}
+
+fn pause_park_point(
+    print_min_x: f64,
+    print_max_x: f64,
+    print_min_y: f64,
+    print_max_y: f64,
+    bed_min_x: f64,
+    bed_max_x: f64,
+    bed_min_y: f64,
+    bed_max_y: f64,
+) -> Vec2 {
+    if print_min_y > print_max_y || print_min_x > print_max_x {
+        return Vec2::new(bed_min_x, bed_min_y);
+    }
+    let candidates = [
+        Vec2::new(bed_min_x, bed_min_y),
+        Vec2::new(bed_max_x, bed_min_y),
+        Vec2::new(bed_min_x, bed_max_y),
+        Vec2::new(bed_max_x, bed_max_y),
+    ];
+    let clearance = |p: Vec2| -> f64 {
+        let dx = (print_min_x - p.x).max(p.x - print_max_x).max(0.0);
+        let dy = (print_min_y - p.y).max(p.y - print_max_y).max(0.0);
+        (dx * dx + dy * dy).sqrt()
+    };
+    if clearance(candidates[0]) >= 8.0 {
+        return candidates[0];
+    }
+    candidates
+        .into_iter()
+        .max_by(|a, b| clearance(*a).total_cmp(&clearance(*b)))
+        .unwrap_or(candidates[0])
 }
 
 fn emit_m82_retract(
