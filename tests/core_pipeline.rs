@@ -4125,7 +4125,10 @@ fn pause_at_layers_parks_off_print_emits_m25_and_resets_extrusion() {
         pause2_block.contains("X-71.000 Y-71.000"),
         "expected front-left off-print park:\n{pause2_block}"
     );
-    assert!(pause2_block.contains("M25\nM82\nG92 E0\n"), "{pause2_block}");
+    assert!(
+        pause2_block.contains("M25\nG90\nG28 X Y\nM132 X Y A B\nM82\nG92 E0\n"),
+        "{pause2_block}"
+    );
     for line in gcode.lines() {
         for tok in line.split_whitespace() {
             if let Some(val) = tok.strip_prefix('E') {

@@ -693,6 +693,13 @@ impl GCodeEmitter {
                 cur_y = park_pt.y;
                 prev_extrude_trail.clear();
                 let _ = writeln!(out, "M25");
+                // Re-assert absolute XYZ and re-home X/Y while Z is still +5 mm above the print
+                // so bumps or LCD jogs during a manual filament swap cannot shift layers.
+                let _ = writeln!(out, "G90");
+                let _ = writeln!(out, "G28 X Y");
+                if is_flashforge {
+                    let _ = writeln!(out, "M132 X Y A B");
+                }
                 // After a manual filament swap and purge, re-zero E so the resume does not
                 // un-retract onto a freshly primed nozzle.
                 e_pos = 0.0;
